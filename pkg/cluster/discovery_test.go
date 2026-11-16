@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"bytes"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,5 +178,143 @@ func TestCluster_SWIM_SuspectAndRecovery(t *testing.T) {
 	time.Sleep(1100 * time.Millisecond)
 	if s := mesh1.PeerState("node-swim-2"); s != StateAlive {
 		t.Fatalf("expected node to recover to StateAlive, got %v", s)
+	}
+}
+
+func TestCluster_SeedRestartRecoveryAndEpochResync(t *testing.T) {
+	// 1. Seed ("node-a-seed") and survivor ("node-b-surv") where "node-b-surv" > "node-a-seed"
+	srv1 := &mockServer{delivered: make(chan *protocol.PublishPacket, 10)}
+	mesh1 := NewClusterMesh("node-a-seed", "127.0.0.1:29951", srv1)
+	if err := mesh1.Start(); err != nil {
+		t.Fatalf("mesh1 start failed: %v", err)
+	}
+
+	srv2 := &mockServer{delivered: make(chan *protocol.PublishPacket, 10)}
+	mesh2 := NewClusterMesh("node-b-surv", "127.0.0.1:29952", srv2)
+	if err := mesh2.Start(); err != nil {
+		t.Fatalf("mesh2 start failed: %v", err)
+	}
+	defer mesh2.Close()
+
+	if err := mesh2.Join([]string{"127.0.0.1:29951"}); err != nil {
+		t.Fatalf("Join failed: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	if len(mesh2.Peers()) != 1 {
+		t.Fatalf("expected mesh2 to have 1 peer, got %v", mesh2.Peers())
+	}
+
+	// Simulate ungraceful crash of seed (close listener and sockets without MsgPeerLeave)
+	mesh1.closeOnce.Do(func() {
+		close(mesh1.stopCh)
+		if mesh1.listener != nil {
+			_ = mesh1.listener.Close()
+		}
+		mesh1.mu.Lock()
+		mesh1.closed = true
+		for _, link := range mesh1.peers {
+			if link != nil && link.conn != nil {
+				_ = link.conn.Close()
+			}
+		}
+		mesh1.mu.Unlock()
+	})
+	time.Sleep(150 * time.Millisecond)
+
+	// Start fresh restarted seed on same address (with a pre-existing local route)
+	srv1New := &mockServer{delivered: make(chan *protocol.PublishPacket, 10)}
+	mesh1New := NewClusterMesh("node-a-seed", "127.0.0.1:29951", srv1New)
+	mesh1New.Router().AddLocalTopic("restarted/topic")
+	if err := mesh1New.Start(); err != nil {
+		t.Fatalf("mesh1New start failed: %v", err)
+	}
+	defer mesh1New.Close()
+
+	// Survivor ("node-b-surv" > "node-a-seed") should auto-reconnect after >3s disconnect window
+	deadline := time.Now().Add(6 * time.Second)
+	reconnected := false
+	for time.Now().Before(deadline) {
+		if len(mesh2.Peers()) == 1 && len(mesh1New.Peers()) == 1 {
+			reconnected = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !reconnected {
+		t.Fatalf("survivor failed to reconnect to restarted seed: mesh2 peers=%v, mesh1New peers=%v",
+			mesh2.Peers(), mesh1New.Peers())
+	}
+
+	// Wait briefly for route snapshot exchange and verify restarted/topic is synced
+	time.Sleep(200 * time.Millisecond)
+	matches := mesh2.Router().remoteTree.Match("restarted/topic")
+	if len(matches) == 0 {
+		t.Fatalf("expected restarted/topic synced after reconnection")
+	}
+
+	// 2. Epoch mismatch resync: add topic directly to router without BroadcastRoute,
+	// so next heartbeat carries a higher epoch and triggers MsgRouteSyncReq -> MsgRouteSnapshot.
+	mesh1New.Router().AddLocalTopic("late/epoch/topic")
+	deadline = time.Now().Add(3 * time.Second)
+	synced := false
+	for time.Now().Before(deadline) {
+		if m := mesh2.Router().remoteTree.Match("late/epoch/topic"); len(m) > 0 {
+			synced = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !synced {
+		t.Fatalf("expected epoch mismatch heartbeat to trigger route snapshot resync")
+	}
+}
+
+func TestCluster_SimultaneousConnectionCollisionTieBreak(t *testing.T) {
+	srv1 := &mockServer{delivered: make(chan *protocol.PublishPacket, 10)}
+	mesh1 := NewClusterMesh("coll-node-a", "127.0.0.1:29953", srv1)
+	if err := mesh1.Start(); err != nil {
+		t.Fatalf("mesh1 start failed: %v", err)
+	}
+	defer mesh1.Close()
+
+	srv2 := &mockServer{delivered: make(chan *protocol.PublishPacket, 10)}
+	mesh2 := NewClusterMesh("coll-node-b", "127.0.0.1:29954", srv2)
+	if err := mesh2.Start(); err != nil {
+		t.Fatalf("mesh2 start failed: %v", err)
+	}
+	defer mesh2.Close()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = mesh1.ConnectPeer("coll-node-b", "127.0.0.1:29954")
+	}()
+	go func() {
+		defer wg.Done()
+		_ = mesh2.ConnectPeer("coll-node-a", "127.0.0.1:29953")
+	}()
+	wg.Wait()
+
+	time.Sleep(250 * time.Millisecond)
+
+	if len(mesh1.Peers()) != 1 || len(mesh2.Peers()) != 1 {
+		t.Fatalf("expected exactly 1 peer on each side after simultaneous dial, got mesh1=%v mesh2=%v",
+			mesh1.Peers(), mesh2.Peers())
+	}
+
+	// Verify frame exchange still works cleanly over the surviving connection
+	_ = mesh1.BroadcastRoute("coll-node-a", "coll/test", 1)
+	time.Sleep(100 * time.Millisecond)
+	_ = mesh2.Router().RouteToCluster("coll/test", 1, []byte("ok"))
+
+	select {
+	case msg := <-srv1.delivered:
+		if msg.Topic != "coll/test" || string(msg.Payload) != "ok" {
+			t.Fatalf("unexpected msg: %+v", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for message after simultaneous dial tie-break")
 	}
 }

@@ -6,37 +6,39 @@ import (
 	"time"
 
 	"mqtt/pkg/protocol"
+	"mqtt/pkg/trie"
 )
 
 // Session represents the MQTT client state across network disconnects.
 type Session struct {
-	mu            sync.RWMutex
-	ClientID      string
-	CleanSession  bool
-	Subscriptions map[string]byte // TopicFilter -> Granted QoS
-	Inflight      *InflightQueue
-	PacketIDs     *PacketIDAllocator
-	QoS2Inflight  map[uint16]*protocol.PublishPacket // Incoming QoS 2 packets awaiting PUBREL
+	mu             sync.RWMutex
+	ClientID       string
+	CleanSession   bool
+	Subscriptions  map[string]byte // TopicFilter -> Granted QoS
+	subOpts        map[string]trie.SubOption
+	Inflight       *InflightQueue
+	PacketIDs      *PacketIDAllocator
+	QoS2Inflight   map[uint16]*protocol.PublishPacket // Incoming QoS 2 packets awaiting PUBREL
 	ConnectedAt    time.Time
 	LastActiveAt   time.Time
 	DisconnectedAt time.Time
 	ExpiryInterval uint32
 	IsConnected    bool
-	Conn           any // Network connection handle (e.g., gnet.Conn)
-	WillPacket     *protocol.PublishPacket
 }
 
 // NewSession creates an active or clean session for a client.
 func NewSession(clientID string, cleanSession bool) *Session {
+	now := time.Now()
 	return &Session{
 		ClientID:      clientID,
 		CleanSession:  cleanSession,
 		Subscriptions: make(map[string]byte),
+		subOpts:       make(map[string]trie.SubOption),
 		Inflight:      NewInflightQueue(1024),
 		PacketIDs:     NewPacketIDAllocator(),
 		QoS2Inflight:  make(map[uint16]*protocol.PublishPacket),
-		ConnectedAt:   time.Now(),
-		LastActiveAt:  time.Now(),
+		ConnectedAt:   now,
+		LastActiveAt:  now,
 		IsConnected:   true,
 	}
 }
@@ -67,8 +69,20 @@ func (s *Session) ReleaseQoS2Incoming(pid uint16) (*protocol.PublishPacket, bool
 
 // AddSubscription updates or records a topic subscription on the session.
 func (s *Session) AddSubscription(topic string, qos byte) {
+	s.AddSubscriptionOpt(topic, qos, trie.SubOption{})
+}
+
+// AddSubscriptionOpt updates or records a topic subscription with full MQTT 5.0 options.
+func (s *Session) AddSubscriptionOpt(topic string, qos byte, opt trie.SubOption) {
 	s.mu.Lock()
+	if s.Subscriptions == nil {
+		s.Subscriptions = make(map[string]byte)
+	}
+	if s.subOpts == nil {
+		s.subOpts = make(map[string]trie.SubOption)
+	}
 	s.Subscriptions[topic] = qos
+	s.subOpts[topic] = opt
 	s.mu.Unlock()
 }
 
@@ -76,6 +90,7 @@ func (s *Session) AddSubscription(topic string, qos byte) {
 func (s *Session) RemoveSubscription(topic string) {
 	s.mu.Lock()
 	delete(s.Subscriptions, topic)
+	delete(s.subOpts, topic)
 	s.mu.Unlock()
 }
 
@@ -90,10 +105,22 @@ func (s *Session) GetSubscriptions() map[string]byte {
 	return res
 }
 
+// GetSubscriptionOpts returns a snapshot of all active subscription options keyed by topic filter.
+func (s *Session) GetSubscriptionOpts() map[string]trie.SubOption {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	res := make(map[string]trie.SubOption, len(s.Subscriptions))
+	for k := range s.Subscriptions {
+		res[k] = s.subOpts[k]
+	}
+	return res
+}
+
 // SetConnected marks the session as actively connected.
 func (s *Session) SetConnected() {
 	s.mu.Lock()
 	s.IsConnected = true
+	s.LastActiveAt = time.Now()
 	s.DisconnectedAt = time.Time{}
 	s.mu.Unlock()
 }
@@ -157,22 +184,69 @@ func (sm *SessionManager) getShard(clientID string) *sessionShard {
 // GetOrSet retrieves an existing session or registers a new one.
 // Returns (session, sessionPresent).
 func (sm *SessionManager) GetOrSet(clientID string, cleanSession bool) (*Session, bool) {
+	expiry := uint32(0xFFFFFFFF)
+	if cleanSession {
+		expiry = 0
+	}
+	return sm.AcquireSession(clientID, cleanSession, !cleanSession, expiry)
+}
+
+// AcquireSession retrieves an existing non-expired session (unless cleanStart is true)
+// or registers a new session configured with the given persistence and expiry interval.
+// Returns (session, sessionPresent).
+func (sm *SessionManager) AcquireSession(clientID string, cleanStart bool, willPersist bool, expirySeconds uint32) (*Session, bool) {
 	shard := sm.getShard(clientID)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
+	now := time.Now()
 	existing, exists := shard.sessions[clientID]
-	if exists && !cleanSession && !existing.IsExpired(time.Now()) {
-		existing.CleanSession = cleanSession
-		existing.LastActiveAt = time.Now()
+	if exists && !cleanStart && !existing.IsExpired(now) {
+		existing.mu.Lock()
+		existing.CleanSession = !willPersist
+		existing.ExpiryInterval = expirySeconds
+		existing.LastActiveAt = now
 		existing.IsConnected = true
 		existing.DisconnectedAt = time.Time{}
+		existing.mu.Unlock()
 		return existing, true
 	}
 
-	newSess := NewSession(clientID, cleanSession)
+	newSess := NewSession(clientID, !willPersist)
+	newSess.mu.Lock()
+	newSess.ExpiryInterval = expirySeconds
+	newSess.mu.Unlock()
 	shard.sessions[clientID] = newSess
 	return newSess, false
+}
+
+// RestoreSession reloads a persisted session into the manager (typically at broker startup).
+func (sm *SessionManager) RestoreSession(sess *Session) {
+	if sess == nil || sess.ClientID == "" {
+		return
+	}
+	sess.mu.Lock()
+	if sess.Subscriptions == nil {
+		sess.Subscriptions = make(map[string]byte)
+	}
+	if sess.subOpts == nil {
+		sess.subOpts = make(map[string]trie.SubOption)
+	}
+	if sess.Inflight == nil {
+		sess.Inflight = NewInflightQueue(1024)
+	}
+	if sess.PacketIDs == nil {
+		sess.PacketIDs = NewPacketIDAllocator()
+	}
+	if sess.QoS2Inflight == nil {
+		sess.QoS2Inflight = make(map[uint16]*protocol.PublishPacket)
+	}
+	sess.mu.Unlock()
+
+	shard := sm.getShard(sess.ClientID)
+	shard.mu.Lock()
+	shard.sessions[sess.ClientID] = sess
+	shard.mu.Unlock()
 }
 
 // Get retrieves an existing session if present.

@@ -64,7 +64,7 @@ func NewBroker(opts ...Option) (*Broker, error) {
 	srv := server.NewServer(srvCfg, cfg.store, cfg.hookMgr, nil)
 
 	var pipe *pipeline.Pipeline
-	if cfg.pipelineConfig != nil {
+	if cfg.pipelineConfig != nil && cfg.pipelineConfig.driver != "" {
 		driver, err := pipeline.CreateSink(cfg.pipelineConfig.driver)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create pipeline sink '%s': %w", cfg.pipelineConfig.driver, err)
@@ -108,6 +108,9 @@ func NewBroker(opts ...Option) (*Broker, error) {
 	var mesh *cluster.ClusterMesh
 	if cfg.clusterConfig != nil && cfg.clusterConfig.nodeID != "" && cfg.clusterConfig.listenAddr != "" {
 		mesh = cluster.NewClusterMesh(cfg.clusterConfig.nodeID, cfg.clusterConfig.listenAddr, srv)
+		if cfg.clusterConfig.secret != "" {
+			mesh.SetSecret(cfg.clusterConfig.secret)
+		}
 		srv.SetClusterMesh(mesh)
 	}
 
@@ -173,11 +176,11 @@ func (b *Broker) Start() error {
 
 // Stop gracefully shuts down the broker and all active transport listeners, cluster mesh, and storage.
 func (b *Broker) Stop(ctx context.Context) error {
+	err := b.srv.Stop(ctx)
 	if b.clusterMesh != nil {
 		b.clusterMesh.BroadcastPeerLeave()
 		_ = b.clusterMesh.Close()
 	}
-	err := b.srv.Stop(ctx)
 	if b.store != nil {
 		_ = b.store.Close()
 	}

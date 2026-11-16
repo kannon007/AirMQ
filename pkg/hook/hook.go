@@ -43,6 +43,11 @@ type ConnectHook interface {
 	OnConnect(ctx *ClientContext, pkt *protocol.ConnectPacket) (bool, byte, error)
 }
 
+// AuthHook handles MQTT 5.0 enhanced authentication (AUTH packet) exchanges.
+type AuthHook interface {
+	OnAuth(ctx *ClientContext, pkt *protocol.AuthPacket) (*protocol.AuthPacket, bool, error)
+}
+
 // AuthorizeHook performs granular ACL checks on topic subscribe and publish actions.
 type AuthorizeHook interface {
 	OnAuthorize(ctx *ClientContext, action AuthAction, topic string) (bool, error)
@@ -61,6 +66,11 @@ type DeliveredHook interface {
 // DisconnectHook handles client disconnection events.
 type DisconnectHook interface {
 	OnDisconnect(ctx *ClientContext, err error)
+}
+
+// CloserHook allows hooks/plugins to release resources cleanly on shutdown.
+type CloserHook interface {
+	Close() error
 }
 
 // FullHook aggregates all hook interfaces for backward compatibility or monolithic plugins.
@@ -85,6 +95,9 @@ type NoopHook struct {
 
 func (n *NoopHook) OnConnect(ctx *ClientContext, pkt *protocol.ConnectPacket) (bool, byte, error) {
 	return true, 0, nil
+}
+func (n *NoopHook) OnAuth(ctx *ClientContext, pkt *protocol.AuthPacket) (*protocol.AuthPacket, bool, error) {
+	return nil, true, nil
 }
 func (n *NoopHook) OnAuthorize(ctx *ClientContext, action AuthAction, topic string) (bool, error) {
 	return true, nil

@@ -299,3 +299,137 @@ func TestMQTT5AuthAndDisconnect(t *testing.T) {
 		t.Errorf("Disconnect ReasonString mismatch: %+v", decDisc.Properties)
 	}
 }
+
+func TestMQTT5MultipleSubIDsAndClone(t *testing.T) {
+	alias := uint16(7)
+	willDelay := uint32(30)
+	orig := &Properties{
+		SubscriptionIdentifiers: []int{10, 205, 300},
+		TopicAlias:              &alias,
+		WillDelayInterval:       &willDelay,
+		ContentType:             "application/json",
+		CorrelationData:         []byte("corr"),
+	}
+	orig.AddUserProperty("k", "v")
+
+	enc := EncodeProperties(orig)
+	dec, consumed, err := DecodeProperties(enc)
+	if err != nil {
+		t.Fatalf("DecodeProperties failed: %v", err)
+	}
+	if consumed != len(enc) {
+		t.Fatalf("Consumed %d, want %d", consumed, len(enc))
+	}
+	if len(dec.SubscriptionIdentifiers) != 3 || dec.SubscriptionIdentifiers[0] != 10 || dec.SubscriptionIdentifiers[1] != 205 || dec.SubscriptionIdentifiers[2] != 300 {
+		t.Fatalf("SubscriptionIdentifiers mismatch: %+v", dec.SubscriptionIdentifiers)
+	}
+	if dec.SubscriptionIdentifier == nil || *dec.SubscriptionIdentifier != 10 {
+		t.Fatalf("SubscriptionIdentifier first-element sync mismatch: %v", dec.SubscriptionIdentifier)
+	}
+
+	// SubscriptionIdentifier == 0 must be rejected
+	zeroSubID := []byte{0x02, PropSubscriptionIdentifier, 0x00}
+	if _, _, err := DecodeProperties(zeroSubID); err != ErrProtocolViolation {
+		t.Fatalf("Expected ErrProtocolViolation for SubscriptionIdentifier=0, got %v", err)
+	}
+
+	// Invalid UTF-8 in property string must be rejected
+	badUTF8Prop := []byte{0x05, PropContentType, 0x00, 0x02, 0xff, 0xfe}
+	if _, _, err := DecodeProperties(badUTF8Prop); err != ErrProtocolViolation {
+		t.Fatalf("Expected ErrProtocolViolation for invalid UTF-8 property, got %v", err)
+	}
+
+	// CloneForForward clears TopicAlias and WillDelayInterval, deep-copies rest
+	fwd := dec.CloneForForward()
+	if fwd.TopicAlias != nil || fwd.WillDelayInterval != nil {
+		t.Fatalf("CloneForForward did not clear TopicAlias/WillDelayInterval: %+v", fwd)
+	}
+	if fwd.ContentType != "application/json" || len(fwd.SubscriptionIdentifiers) != 3 {
+		t.Fatalf("CloneForForward lost fields: %+v", fwd)
+	}
+	fwd.CorrelationData[0] = 'X'
+	if dec.CorrelationData[0] == 'X' {
+		t.Fatalf("CloneForForward aliased CorrelationData")
+	}
+}
+
+func TestMQTT5ConnectPublishSubackCompliance(t *testing.T) {
+	// ReceiveMaximum == 0 rejected in V5 CONNECT
+	zeroRecvMax := &ConnectPacket{
+		ProtocolName:  "MQTT",
+		ProtocolLevel: V50,
+		CleanStart:    true,
+		ClientID:      "c-rm0",
+		Properties: &Properties{
+			ReceiveMaximum: func() *uint16 { v := uint16(0); return &v }(),
+		},
+	}
+	raw, _ := zeroRecvMax.Encode()
+	if _, _, err := DecodePacket(raw, V50); err != ErrProtocolViolation {
+		t.Fatalf("Expected ErrProtocolViolation for ReceiveMaximum=0, got %v", err)
+	}
+
+	// MaximumPacketSize == 0 rejected in V5 CONNECT
+	zeroMaxPkt := &ConnectPacket{
+		ProtocolName:  "MQTT",
+		ProtocolLevel: V50,
+		CleanStart:    true,
+		ClientID:      "c-mp0",
+		Properties: &Properties{
+			MaximumPacketSize: func() *uint32 { v := uint32(0); return &v }(),
+		},
+	}
+	raw, _ = zeroMaxPkt.Encode()
+	if _, _, err := DecodePacket(raw, V50); err != ErrProtocolViolation {
+		t.Fatalf("Expected ErrProtocolViolation for MaximumPacketSize=0, got %v", err)
+	}
+
+	// V5 PUBLISH with empty topic and valid TopicAlias > 0 allowed
+	alias := uint16(3)
+	pubAlias := &PublishPacket{
+		ProtocolLevel: V50,
+		Topic:         "",
+		QoS:           QoS1,
+		PacketID:      9,
+		Properties:    &Properties{TopicAlias: &alias},
+		Payload:       []byte("aliased"),
+	}
+	rawPub, _ := pubAlias.Encode()
+	decPkt, _, err := DecodePacket(rawPub, V50)
+	if err != nil {
+		t.Fatalf("DecodePacket V5 TopicAlias empty topic failed: %v", err)
+	}
+	if dp := decPkt.(*PublishPacket); dp.Properties == nil || dp.Properties.TopicAlias == nil || *dp.Properties.TopicAlias != 3 {
+		t.Fatalf("TopicAlias decode mismatch: %+v", dp.Properties)
+	}
+
+	// V5 PUBLISH with empty topic and NO TopicAlias rejected
+	pubNoAlias := &PublishPacket{
+		ProtocolLevel: V50,
+		Topic:         "",
+		QoS:           QoS0,
+		Payload:       []byte("bad"),
+	}
+	rawBadPub, _ := pubNoAlias.Encode()
+	if _, _, err := DecodePacket(rawBadPub, V50); err != ErrProtocolViolation {
+		t.Fatalf("Expected ErrProtocolViolation for empty topic without TopicAlias, got %v", err)
+	}
+
+	// V5 PUBLISH with malformed properties must return error (not swallow into payload)
+	malformedPub := []byte{
+		0x00, 0x01, 'a', // topic "a"
+		0x02, 0xFD, 0x01, // propLen=2, unknown prop 0xFD
+	}
+	if _, err := DecodePublish(0x00, malformedPub, V50); err != ErrMalformedProperty {
+		t.Fatalf("Expected ErrMalformedProperty on V5 PUBLISH, got %v", err)
+	}
+
+	// V5 SUBACK / UNSUBACK propagate DecodeProperties errors
+	malformedSuback := []byte{0x00, 0x01, 0x02, 0xFD, 0x01, 0x00}
+	if _, err := DecodeSuback(malformedSuback, V50); err != ErrMalformedProperty {
+		t.Fatalf("Expected ErrMalformedProperty on V5 SUBACK, got %v", err)
+	}
+	if _, err := DecodeUnsuback(malformedSuback, V50); err != ErrMalformedProperty {
+		t.Fatalf("Expected ErrMalformedProperty on V5 UNSUBACK, got %v", err)
+	}
+}

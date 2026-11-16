@@ -90,7 +90,7 @@ func DecodePublish(flags byte, data []byte, protoLevel ...byte) (*PublishPacket,
 	qos := (flags >> 1) & 0x03
 	retain := (flags & 0x01) != 0
 
-	if qos > QoS2 {
+	if qos > QoS2 || (qos == QoS0 && dup) {
 		return nil, ErrProtocolViolation
 	}
 
@@ -107,7 +107,7 @@ func DecodePublish(flags byte, data []byte, protoLevel ...byte) (*PublishPacket,
 	}
 
 	topic := string(data[offset : offset+topicLen])
-	if !ValidatePublishTopic(topic) {
+	if topic != "" && !ValidatePublishTopic(topic) {
 		return nil, ErrProtocolViolation
 	}
 	offset += topicLen
@@ -118,16 +118,29 @@ func DecodePublish(flags byte, data []byte, protoLevel ...byte) (*PublishPacket,
 			return nil, ErrIncompletePacket
 		}
 		packetID = binary.BigEndian.Uint16(data[offset:])
+		if packetID == 0 {
+			return nil, ErrProtocolViolation
+		}
 		offset += 2
 	}
 
 	var props *Properties
 	isV5 := len(protoLevel) > 0 && protoLevel[0] == V50
-	if isV5 && offset < len(data) {
+	if isV5 {
+		if offset >= len(data) {
+			return nil, ErrIncompletePacket
+		}
 		p, consumed, err := DecodeProperties(data[offset:])
-		if err == nil && consumed > 0 {
-			props = p
-			offset += consumed
+		if err != nil {
+			return nil, err
+		}
+		props = p
+		offset += consumed
+	}
+
+	if topic == "" {
+		if !isV5 || props == nil || props.TopicAlias == nil || *props.TopicAlias == 0 {
+			return nil, ErrProtocolViolation
 		}
 	}
 

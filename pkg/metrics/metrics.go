@@ -3,6 +3,7 @@ package metrics
 import (
 	"fmt"
 	"io"
+	"math/bits"
 	"net/http"
 	"sync/atomic"
 )
@@ -53,11 +54,44 @@ type Registry struct {
 	// Cluster (Gauge & Counter)
 	ClusterNodesOnline     atomic.Int64
 	ClusterRoutedMsgsTotal atomic.Uint64
+
+	// Sampling configuration (bitmask = pow2(rate) - 1; 0 means 100% sampling)
+	sampleMask atomic.Uint64
+	sampleSeq  atomic.Uint64
 }
 
 // NewRegistry initializes a clean Registry.
 func NewRegistry() *Registry {
 	return &Registry{}
+}
+
+// SetSampleRate configures the sampling rate, rounding up to the nearest power of 2.
+// A rate <= 1 sets sampleMask to 0 (sample every event).
+func (r *Registry) SetSampleRate(rate uint64) {
+	if rate <= 1 {
+		r.sampleMask.Store(0)
+		return
+	}
+	if rate > 1<<63 {
+		r.sampleMask.Store((1 << 63) - 1)
+		return
+	}
+	pow2 := uint64(1) << bits.Len64(rate-1)
+	r.sampleMask.Store(pow2 - 1)
+}
+
+// SampleRate returns the effective power-of-2 sample rate (1 means 100% sampling).
+func (r *Registry) SampleRate() uint64 {
+	return r.sampleMask.Load() + 1
+}
+
+// ShouldSample returns true when the current event should be sampled according to sampleMask.
+func (r *Registry) ShouldSample() bool {
+	mask := r.sampleMask.Load()
+	if mask == 0 {
+		return true
+	}
+	return (r.sampleSeq.Add(1) & mask) == 0
 }
 
 // IncConnActive increments active connections by transport.

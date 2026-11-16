@@ -12,11 +12,11 @@ import (
 	"time"
 )
 
-// Bridge represents a unified external MQ connection resource (e.g. Kafka cluster, RabbitMQ).
+// Bridge represents a unified external MQ connection resource (e.g. Kafka, Redpanda, NATS).
 type Bridge struct {
 	ID      string         `json:"id"`      // Unique ID, e.g. "bridge_kafka_default"
-	Name    string         `json:"name"`    // Friendly display name, e.g. "Kafka 生产集群"
-	Type    string         `json:"type"`    // Driver type: "kafka", "stdout", "mock"
+	Name    string         `json:"name"`    // Friendly display name
+	Type    string         `json:"type"`    // Driver type: "kafka", "redpanda", "nats", "stdout", "mock"
 	Servers []string       `json:"servers"` // Target broker addresses: ["127.0.0.1:9092"]
 	Config  map[string]any `json:"config"`  // Driver specific configurations
 }
@@ -25,7 +25,7 @@ type Bridge struct {
 type BridgeStatus struct {
 	Bridge
 	Status         string `json:"status"`          // "connected", "disconnected"
-	CircuitBreaker string `json:"circuit_breaker"` // "Closed", "Open", "Half-Open"
+	CircuitBreaker string `json:"circuit_breaker"` // "closed", "open", "half-open"
 	DeliveredTotal uint64 `json:"delivered_total"`
 	PendingTotal   int    `json:"pending_total"`
 	DroppedTotal   uint64 `json:"dropped_total"`
@@ -46,14 +46,8 @@ type Rule struct {
 	Description   string       `json:"description"`    // Purpose or notes for operators
 	Enabled       bool         `json:"enabled"`        // Whether forwarding is active
 	TopicFilters  []string     `json:"topic_filters"`  // Which MQTT topics to match (e.g. ["telemetry/#"])
-	PayloadFormat string       `json:"payload_format"` // "raw" or "json"
+	PayloadFormat string       `json:"payload_format"` // "raw", "json", or "json_envelope"
 	Actions       []RuleAction `json:"actions"`        // Target actions forwarding to bridges
-
-	// Backward compatibility fields
-	TargetTopic string         `json:"target_topic,omitempty"`
-	KeyStrategy string         `json:"key_strategy,omitempty"`
-	SinkType    string         `json:"sink_type,omitempty"`
-	SinkConfig  map[string]any `json:"sink_config,omitempty"`
 }
 
 // RuleStatus represents runtime statistics for a rule.
@@ -75,14 +69,16 @@ type RulePingResult struct {
 	Message   string `json:"message"`
 }
 
-// CompiledRule encapsulates pre-computed lookup structures for zero-allocation matching.
+// CompiledRule encapsulates pre-computed lookup structures and atomic counters for zero-allocation matching.
 type CompiledRule struct {
-	Rule     Rule
-	allMatch bool
-	exactMap map[string]struct{}
-	prefixes []string
-	patterns []string
-	matched  atomic.Uint64
+	Rule      Rule
+	allMatch  bool
+	exactMap  map[string]struct{}
+	prefixes  []string
+	patterns  []string
+	matched   atomic.Uint64
+	delivered atomic.Uint64
+	dropped   atomic.Uint64
 }
 
 func compileRule(r Rule) *CompiledRule {
@@ -104,10 +100,10 @@ func compileRule(r Rule) *CompiledRule {
 		}
 		if f == "#" {
 			cr.allMatch = true
-		} else if strings.HasSuffix(f, "/#") {
+		} else if strings.HasSuffix(f, "/#") && !strings.Contains(f, "+") {
 			prefix := strings.TrimSuffix(f, "/#")
 			cr.prefixes = append(cr.prefixes, prefix)
-		} else if strings.Contains(f, "+") {
+		} else if strings.Contains(f, "+") || strings.Contains(f, "#") {
 			cr.patterns = append(cr.patterns, f)
 		} else {
 			cr.exactMap[f] = struct{}{}
@@ -122,7 +118,7 @@ func (cr *CompiledRule) Matches(topic string) bool {
 	if !cr.Rule.Enabled {
 		return false
 	}
-	if cr.allMatch {
+	if cr.allMatch && (len(topic) == 0 || topic[0] != '$') {
 		return true
 	}
 	if _, ok := cr.exactMap[topic]; ok {
@@ -137,87 +133,69 @@ func (cr *CompiledRule) Matches(topic string) bool {
 		}
 	}
 	for _, pat := range cr.patterns {
-		if matchPattern(pat, topic) {
+		if MatchTopicFilter(pat, topic) {
 			return true
 		}
 	}
 	return false
 }
 
-func matchPattern(filter, topic string) bool {
-	fParts := strings.Split(filter, "/")
-	tParts := strings.Split(topic, "/")
-	if len(fParts) != len(tParts) {
-		return false
+func formatActionTarget(targetTopicTpl, topic string) string {
+	if targetTopicTpl == "" || targetTopicTpl == "${topic}" {
+		return strings.ReplaceAll(topic, "/", ".")
 	}
-	for i := 0; i < len(fParts); i++ {
-		if fParts[i] == "+" {
-			continue
-		}
-		if fParts[i] != tParts[i] {
-			return false
-		}
+	if strings.Contains(targetTopicTpl, "${topic}") {
+		return strings.ReplaceAll(targetTopicTpl, "${topic}", strings.ReplaceAll(topic, "/", "."))
 	}
-	return true
+	return targetTopicTpl
 }
 
-// Format transforms MQTT metadata into target destination values.
-func (cr *CompiledRule) Format(clientID, topic string, payload []byte, qos byte) (targetTopic string, key []byte, value []byte) {
-	// 1. Determine destination topic and key strategy from primary action
-	targetTopicTpl := cr.Rule.TargetTopic
-	keyStrategy := cr.Rule.KeyStrategy
-	if len(cr.Rule.Actions) > 0 {
-		if cr.Rule.Actions[0].TargetTopic != "" {
-			targetTopicTpl = cr.Rule.Actions[0].TargetTopic
-		}
-		if cr.Rule.Actions[0].KeyStrategy != "" {
-			keyStrategy = cr.Rule.Actions[0].KeyStrategy
-		}
-	}
-
-	// 2. Destination Topic
-	if targetTopicTpl == "" || targetTopicTpl == "${topic}" {
-		targetTopic = strings.ReplaceAll(topic, "/", ".")
-	} else {
-		targetTopic = targetTopicTpl
-	}
-
-	// 3. Partition Key
+func resolveActionKey(keyStrategy, clientID, topic string) []byte {
 	switch keyStrategy {
 	case "client_id":
-		key = StringToBytes(clientID)
+		return StringToBytes(clientID)
 	case "topic":
-		key = StringToBytes(topic)
+		return StringToBytes(topic)
 	default:
-		key = nil
+		return nil
 	}
+}
 
-	// 4. Payload Format
-	if cr.Rule.PayloadFormat == "json" {
-		env := struct {
-			ClientID  string `json:"client_id"`
-			Topic     string `json:"topic"`
-			QoS       byte   `json:"qos"`
-			Payload   string `json:"payload"`
-			Timestamp int64  `json:"timestamp"`
-		}{
-			ClientID:  clientID,
-			Topic:     topic,
-			QoS:       qos,
-			Payload:   BytesToString(payload),
-			Timestamp: time.Now().UnixMilli(),
-		}
-		buf, err := json.Marshal(env)
-		if err == nil {
-			value = buf
-		} else {
-			value = payload
-		}
+func formatEnvelopeJSON(clientID, topic string, payload []byte, qos byte) []byte {
+	env := struct {
+		ClientID  string `json:"client_id"`
+		Topic     string `json:"topic"`
+		QoS       byte   `json:"qos"`
+		Payload   string `json:"payload"`
+		Timestamp int64  `json:"timestamp"`
+	}{
+		ClientID:  clientID,
+		Topic:     topic,
+		QoS:       qos,
+		Payload:   BytesToString(payload),
+		Timestamp: time.Now().UnixMilli(),
+	}
+	buf, err := json.Marshal(env)
+	if err != nil {
+		return payload
+	}
+	return buf
+}
+
+// Format transforms MQTT metadata into target destination values using the rule's primary action.
+func (cr *CompiledRule) Format(clientID, topic string, payload []byte, qos byte) (targetTopic string, key []byte, value []byte) {
+	var targetTopicTpl, keyStrategy string
+	if len(cr.Rule.Actions) > 0 {
+		targetTopicTpl = cr.Rule.Actions[0].TargetTopic
+		keyStrategy = cr.Rule.Actions[0].KeyStrategy
+	}
+	targetTopic = formatActionTarget(targetTopicTpl, topic)
+	key = resolveActionKey(keyStrategy, clientID, topic)
+	if cr.Rule.PayloadFormat == "json" || cr.Rule.PayloadFormat == "json_envelope" {
+		value = formatEnvelopeJSON(clientID, topic, payload, qos)
 	} else {
-		// "raw": zero-copy direct wire bytes
 		value = payload
 	}
-
 	return targetTopic, key, value
 }
 
@@ -231,15 +209,61 @@ type dataIntegrationPersist struct {
 	Rules   []Rule   `json:"rules"`
 }
 
+// legacyRulePersist handles migration of older rules.json formats on disk load.
+type legacyRulePersist struct {
+	ID            string         `json:"id"`
+	Name          string         `json:"name"`
+	Description   string         `json:"description"`
+	Enabled       bool           `json:"enabled"`
+	TopicFilters  []string       `json:"topic_filters"`
+	PayloadFormat string         `json:"payload_format"`
+	Actions       []RuleAction   `json:"actions"`
+	TargetTopic   string         `json:"target_topic,omitempty"`
+	KeyStrategy   string         `json:"key_strategy,omitempty"`
+	SinkType      string         `json:"sink_type,omitempty"`
+	SinkConfig    map[string]any `json:"sink_config,omitempty"`
+}
+
+func (lr legacyRulePersist) toRule() Rule {
+	r := Rule{
+		ID:            lr.ID,
+		Name:          lr.Name,
+		Description:   lr.Description,
+		Enabled:       lr.Enabled,
+		TopicFilters:  lr.TopicFilters,
+		PayloadFormat: lr.PayloadFormat,
+		Actions:       lr.Actions,
+	}
+	if len(r.Actions) == 0 && (lr.TargetTopic != "" || lr.KeyStrategy != "" || lr.SinkType != "") {
+		bridgeID := "bridge_kafka_default"
+		switch lr.SinkType {
+		case "nats":
+			bridgeID = "bridge_nats_default"
+		case "redpanda":
+			bridgeID = "bridge_redpanda_default"
+		}
+		r.Actions = []RuleAction{
+			{
+				BridgeID:    bridgeID,
+				TargetTopic: lr.TargetTopic,
+				KeyStrategy: lr.KeyStrategy,
+			},
+		}
+	}
+	return r
+}
+
 // RuleEngine coordinates topic matching, message formatting, and bridge associations.
 type RuleEngine struct {
 	mu          sync.RWMutex
+	saveMu      sync.Mutex
 	bridges     []Bridge
 	rules       []Rule
 	compiled    atomic.Pointer[CompiledRuleSet]
 	hasEnabled  atomic.Bool
 	persistFile string
 	seq         atomic.Uint64
+	idSeq       atomic.Uint64
 }
 
 // NewRuleEngine initializes the rule engine with optional persistence.
@@ -249,21 +273,49 @@ func NewRuleEngine(persistFile string, defaultRule *Rule) *RuleEngine {
 	}
 
 	loaded := false
+	shouldCreateDefaults := persistFile == ""
+
 	if persistFile != "" {
-		// Try data_integration.json or legacy rules.json
-		if data, err := os.ReadFile(persistFile); err == nil {
-			// First try unified struct
-			var unified dataIntegrationPersist
-			if err := json.Unmarshal(data, &unified); err == nil && (len(unified.Rules) > 0 || len(unified.Bridges) > 0) {
-				re.bridges = unified.Bridges
-				re.rules = unified.Rules
+		data, err := os.ReadFile(persistFile)
+		if err != nil {
+			if os.IsNotExist(err) {
+				shouldCreateDefaults = true
+			} else {
+				log.Printf("[RuleEngine] Failed to read %s: %v", persistFile, err)
+			}
+		} else {
+			type rawPersist struct {
+				Bridges *[]Bridge            `json:"bridges"`
+				Rules   *[]legacyRulePersist `json:"rules"`
+			}
+			var raw rawPersist
+			if err := json.Unmarshal(data, &raw); err == nil && (raw.Bridges != nil || raw.Rules != nil) {
+				if raw.Bridges != nil {
+					re.bridges = *raw.Bridges
+				} else {
+					re.bridges = []Bridge{}
+				}
+				if raw.Rules != nil {
+					re.rules = make([]Rule, 0, len(*raw.Rules))
+					for _, lr := range *raw.Rules {
+						re.rules = append(re.rules, lr.toRule())
+					}
+				} else {
+					re.rules = []Rule{}
+				}
 				loaded = true
 			} else {
-				// Fallback: try raw array of rules
-				var rList []Rule
-				if err := json.Unmarshal(data, &rList); err == nil && len(rList) > 0 {
-					re.rules = rList
+				// Fallback: try legacy array of rules
+				var rList []legacyRulePersist
+				if err := json.Unmarshal(data, &rList); err == nil {
+					re.rules = make([]Rule, 0, len(rList))
+					for _, lr := range rList {
+						re.rules = append(re.rules, lr.toRule())
+					}
+					re.bridges = []Bridge{DefaultBridge(), DefaultRedpandaBridge(), DefaultNATSBridge()}
 					loaded = true
+				} else {
+					log.Printf("[RuleEngine] Failed to parse %s: %v", persistFile, err)
 				}
 			}
 		}
@@ -276,27 +328,8 @@ func NewRuleEngine(persistFile string, defaultRule *Rule) *RuleEngine {
 		} else {
 			re.rules = []Rule{DefaultRule()}
 		}
-		re.saveToDisk()
-	} else {
-		// Ensure default bridges exist if bridges list is empty
-		if len(re.bridges) == 0 {
-			re.bridges = []Bridge{DefaultBridge(), DefaultRedpandaBridge(), DefaultNATSBridge()}
-		}
-		// Ensure rule actions point to a bridge
-		for i := range re.rules {
-			if len(re.rules[i].Actions) == 0 {
-				bridgeID := "bridge_kafka_default"
-				if len(re.bridges) > 0 {
-					bridgeID = re.bridges[0].ID
-				}
-				re.rules[i].Actions = []RuleAction{
-					{
-						BridgeID:    bridgeID,
-						TargetTopic: re.rules[i].TargetTopic,
-						KeyStrategy: re.rules[i].KeyStrategy,
-					},
-				}
-			}
+		if shouldCreateDefaults && persistFile != "" {
+			re.saveToDisk()
 		}
 	}
 
@@ -360,12 +393,6 @@ func DefaultRule() Rule {
 				KeyStrategy: "client_id",
 			},
 		},
-		TargetTopic: "mqtt_events",
-		KeyStrategy: "client_id",
-		SinkType:    "kafka",
-		SinkConfig: map[string]any{
-			"brokers": []string{"127.0.0.1:9092"},
-		},
 	}
 }
 
@@ -375,13 +402,27 @@ func (re *RuleEngine) recompile() {
 	copy(rulesCopy, re.rules)
 	re.mu.RUnlock()
 
-	var compiled []*CompiledRule
+	oldSet := re.compiled.Load()
+	oldByID := make(map[string]*CompiledRule)
+	if oldSet != nil {
+		for _, oldCR := range oldSet.rules {
+			oldByID[oldCR.Rule.ID] = oldCR
+		}
+	}
+
+	compiled := make([]*CompiledRule, 0, len(rulesCopy))
 	anyEnabled := false
 	for _, r := range rulesCopy {
 		if r.Enabled {
 			anyEnabled = true
 		}
-		compiled = append(compiled, compileRule(r))
+		cr := compileRule(r)
+		if oldCR, ok := oldByID[r.ID]; ok {
+			cr.matched.Store(oldCR.matched.Load())
+			cr.delivered.Store(oldCR.delivered.Load())
+			cr.dropped.Store(oldCR.dropped.Load())
+		}
+		compiled = append(compiled, cr)
 	}
 
 	set := &CompiledRuleSet{rules: compiled}
@@ -389,7 +430,55 @@ func (re *RuleEngine) recompile() {
 	re.hasEnabled.Store(anyEnabled)
 }
 
-// Evaluate performs zero-allocation rule matching on the Fast-Path.
+// RecordDelivered increments the per-rule delivered counter atomically.
+func (re *RuleEngine) RecordDelivered(ruleID string, n uint64) {
+	if ruleID == "" || n == 0 {
+		return
+	}
+	set := re.compiled.Load()
+	if set == nil {
+		return
+	}
+	for _, cr := range set.rules {
+		if cr.Rule.ID == ruleID {
+			cr.delivered.Add(n)
+			return
+		}
+	}
+}
+
+// RecordDropped increments the per-rule dropped counter atomically.
+func (re *RuleEngine) RecordDropped(ruleID string, n uint64) {
+	if ruleID == "" || n == 0 {
+		return
+	}
+	set := re.compiled.Load()
+	if set == nil {
+		return
+	}
+	for _, cr := range set.rules {
+		if cr.Rule.ID == ruleID {
+			cr.dropped.Add(n)
+			return
+		}
+	}
+}
+
+// GetRuleCounters returns the matched, delivered, and dropped counters for a rule.
+func (re *RuleEngine) GetRuleCounters(ruleID string) (matched, delivered, dropped uint64) {
+	set := re.compiled.Load()
+	if set == nil {
+		return 0, 0, 0
+	}
+	for _, cr := range set.rules {
+		if cr.Rule.ID == ruleID {
+			return cr.matched.Load(), cr.delivered.Load(), cr.dropped.Load()
+		}
+	}
+	return 0, 0, 0
+}
+
+// Evaluate performs zero-allocation rule matching and emits a Record per action across all matching rules.
 func (re *RuleEngine) Evaluate(clientID, topic string, payload []byte, qos byte) []*Record {
 	if !re.hasEnabled.Load() {
 		return nil
@@ -402,13 +491,36 @@ func (re *RuleEngine) Evaluate(clientID, topic string, payload []byte, qos byte)
 
 	var records []*Record
 	for _, cr := range set.rules {
-		if cr.Matches(topic) {
-			cr.matched.Add(1)
+		if !cr.Matches(topic) {
+			continue
+		}
+		if len(cr.Rule.Actions) == 0 {
+			continue
+		}
+
+		cr.matched.Add(1)
+
+		var formattedVal []byte
+		if cr.Rule.PayloadFormat == "json" || cr.Rule.PayloadFormat == "json_envelope" {
+			formattedVal = formatEnvelopeJSON(clientID, topic, payload, qos)
+		} else {
+			formattedVal = payload
+		}
+
+		now := time.Now()
+		for _, action := range cr.Rule.Actions {
 			rec := AcquireRecord()
 			rec.ID = re.seq.Add(1)
+			rec.RuleID = cr.Rule.ID
+			rec.BridgeID = action.BridgeID
 			rec.Topic = topic
-			rec.Target, rec.Key, rec.Value = cr.Format(clientID, topic, payload, qos)
-			rec.Timestamp = time.Now()
+			rec.Target = formatActionTarget(action.TargetTopic, topic)
+			keyBytes := resolveActionKey(action.KeyStrategy, clientID, topic)
+			if len(keyBytes) > 0 {
+				rec.Key = append(rec.Key[:0], keyBytes...)
+			}
+			rec.Value = append(rec.Value[:0], formattedVal...)
+			rec.Timestamp = now
 			rec.QoS = qos
 			records = append(records, rec)
 		}
@@ -445,7 +557,7 @@ func (re *RuleEngine) UpdateBridge(b Bridge) error {
 		b.Type = "kafka"
 	}
 	if b.ID == "" {
-		b.ID = fmt.Sprintf("bridge_%s_%d", b.Type, time.Now().Unix())
+		b.ID = fmt.Sprintf("bridge_%s_%d_%d", b.Type, time.Now().UnixNano(), re.idSeq.Add(1))
 	}
 	if b.Name == "" {
 		b.Name = b.ID
@@ -469,11 +581,9 @@ func (re *RuleEngine) UpdateBridge(b Bridge) error {
 	return nil
 }
 
-// DeleteBridge removes a bridge by ID.
+// DeleteBridge removes a bridge by ID without holding re.mu across disk persistence.
 func (re *RuleEngine) DeleteBridge(id string) error {
 	re.mu.Lock()
-	defer re.mu.Unlock()
-
 	idx := -1
 	for i, b := range re.bridges {
 		if b.ID == id {
@@ -482,10 +592,13 @@ func (re *RuleEngine) DeleteBridge(id string) error {
 		}
 	}
 	if idx < 0 {
+		re.mu.Unlock()
 		return fmt.Errorf("bridge %q not found", id)
 	}
 
 	re.bridges = append(re.bridges[:idx], re.bridges[idx+1:]...)
+	re.mu.Unlock()
+
 	re.saveToDisk()
 	return nil
 }
@@ -515,38 +628,10 @@ func (re *RuleEngine) GetRule(id string) (*Rule, error) {
 // UpdateRule updates or inserts a rule, re-compiling the matcher and saving to disk.
 func (re *RuleEngine) UpdateRule(r Rule) error {
 	if r.ID == "" {
-		r.ID = "rule_default"
+		r.ID = fmt.Sprintf("rule_%d_%d", time.Now().UnixNano(), re.idSeq.Add(1))
 	}
 	if r.Name == "" {
 		r.Name = r.ID
-	}
-	if len(r.Actions) == 0 {
-		// Auto-populate action for backwards compatibility
-		target := r.TargetTopic
-		if target == "" {
-			target = "mqtt_events"
-		}
-		keyStrat := r.KeyStrategy
-		if keyStrat == "" {
-			keyStrat = "client_id"
-		}
-		r.Actions = []RuleAction{
-			{
-				BridgeID:    "bridge_kafka_default",
-				TargetTopic: target,
-				KeyStrategy: keyStrat,
-			},
-		}
-	}
-
-	// Keep backward compatibility fields in sync
-	if len(r.Actions) > 0 {
-		if r.TargetTopic == "" {
-			r.TargetTopic = r.Actions[0].TargetTopic
-		}
-		if r.KeyStrategy == "" {
-			r.KeyStrategy = r.Actions[0].KeyStrategy
-		}
 	}
 
 	re.mu.Lock()
@@ -611,13 +696,25 @@ func (re *RuleEngine) saveToDisk() {
 		return
 	}
 
+	re.saveMu.Lock()
+	defer re.saveMu.Unlock()
+
 	re.mu.RLock()
+	bridgesSnap := make([]Bridge, len(re.bridges))
+	copy(bridgesSnap, re.bridges)
+	rulesSnap := make([]Rule, len(re.rules))
+	copy(rulesSnap, re.rules)
+	re.mu.RUnlock()
+
+	re.saveToDiskLocked(rulesSnap, bridgesSnap)
+}
+
+func (re *RuleEngine) saveToDiskLocked(rulesSnapshot []Rule, bridgesSnapshot []Bridge) {
 	payload := dataIntegrationPersist{
-		Bridges: re.bridges,
-		Rules:   re.rules,
+		Bridges: bridgesSnapshot,
+		Rules:   rulesSnapshot,
 	}
 	data, err := json.MarshalIndent(payload, "", "  ")
-	re.mu.RUnlock()
 	if err != nil {
 		log.Printf("[RuleEngine] Failed to marshal data integration config: %v", err)
 		return
@@ -626,27 +723,63 @@ func (re *RuleEngine) saveToDisk() {
 	dir := filepath.Dir(re.persistFile)
 	if dir != "" && dir != "." {
 		_ = os.MkdirAll(dir, 0755)
+	} else {
+		dir = "."
 	}
 
-	tmpFile := fmt.Sprintf("%s.tmp.%d", re.persistFile, time.Now().UnixNano())
-	if err := os.WriteFile(tmpFile, data, 0644); err != nil {
+	tmp, err := os.CreateTemp(dir, filepath.Base(re.persistFile)+".tmp.*")
+	if err != nil {
+		log.Printf("[RuleEngine] Failed to create temporary config file: %v", err)
+		return
+	}
+	tmpPath := tmp.Name()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
 		log.Printf("[RuleEngine] Failed to write temporary config file: %v", err)
 		return
 	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		log.Printf("[RuleEngine] Failed to close temporary config file: %v", err)
+		return
+	}
 
-	_ = os.Rename(tmpFile, re.persistFile)
+	if err := os.Rename(tmpPath, re.persistFile); err != nil {
+		_ = os.Remove(tmpPath)
+		log.Printf("[RuleEngine] Failed to replace config file: %v", err)
+	}
 }
 
-// MatchTopicFilter checks if topic matches a filter (utility function).
+// MatchTopicFilter checks if topic matches an MQTT topic filter with $-prefix isolation.
 func MatchTopicFilter(filter, topic string) bool {
+	if filter == "" || topic == "" {
+		return filter == topic
+	}
+	// MQTT §4.7.2: Filters starting with '+' or '#' must not match $-prefixed topics.
+	if topic[0] == '$' && (filter[0] == '#' || filter[0] == '+') {
+		return false
+	}
 	if filter == "#" || filter == topic {
 		return true
 	}
 	if strings.HasSuffix(filter, "/#") {
 		pfx := strings.TrimSuffix(filter, "/#")
-		if topic == pfx || (strings.HasPrefix(topic, pfx) && len(topic) > len(pfx) && topic[len(pfx)] == '/') {
-			return true
+		if !strings.Contains(pfx, "+") {
+			return topic == pfx || (len(topic) > len(pfx) && topic[len(pfx)] == '/' && strings.HasPrefix(topic, pfx))
 		}
+		fParts := strings.Split(pfx, "/")
+		tParts := strings.Split(topic, "/")
+		if len(tParts) < len(fParts) {
+			return false
+		}
+		for i := 0; i < len(fParts); i++ {
+			if fParts[i] != "+" && fParts[i] != tParts[i] {
+				return false
+			}
+		}
+		return true
 	}
 	if strings.Contains(filter, "+") {
 		return matchPattern(filter, topic)
@@ -654,36 +787,27 @@ func MatchTopicFilter(filter, topic string) bool {
 	return false
 }
 
-// ExtractBrokers is a helper to pull broker addresses from SinkConfig or slice.
-func ExtractBrokers(cfg map[string]any) []string {
-	if cfg == nil {
-		return nil
+func matchPattern(filter, topic string) bool {
+	fParts := strings.Split(filter, "/")
+	tParts := strings.Split(topic, "/")
+	if len(fParts) != len(tParts) {
+		return false
 	}
-	if raw, ok := cfg["brokers"]; ok {
-		switch v := raw.(type) {
-		case []string:
-			return v
-		case []any:
-			var res []string
-			for _, item := range v {
-				if s, ok := item.(string); ok && s != "" {
-					res = append(res, s)
-				}
-			}
-			return res
-		case string:
-			if v != "" {
-				parts := strings.Split(v, ",")
-				var res []string
-				for _, p := range parts {
-					p = strings.TrimSpace(p)
-					if p != "" {
-						res = append(res, p)
-					}
-				}
-				return res
-			}
+	for i := 0; i < len(fParts); i++ {
+		if fParts[i] == "+" {
+			continue
+		}
+		if fParts[i] != tParts[i] {
+			return false
 		}
 	}
-	return nil
+	return true
+}
+
+// ExtractBrokers is a helper to pull broker addresses from SinkConfig or slice.
+func ExtractBrokers(cfg map[string]any) []string {
+	if brokers := extractStringList(cfg, "brokers"); len(brokers) > 0 {
+		return brokers
+	}
+	return extractStringList(cfg, "servers")
 }

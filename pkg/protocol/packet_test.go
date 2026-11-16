@@ -97,3 +97,216 @@ func TestPingreqPingresp(t *testing.T) {
 		t.Fatalf("Expected PINGRESP, got type %d", pkt.Type())
 	}
 }
+
+func TestDecodePacketLimitAndFixedHeaderFlags(t *testing.T) {
+	// Incomplete packet whose declared length exceeds maxPacketSize must fail immediately
+	oversizeHeader := []byte{PUBLISH << 4, 0x80, 0x02, 0x00, 0x01} // remLen = 256, totalLen = 259, len(buf) = 5
+	_, _, err := DecodePacketLimit(oversizeHeader, 128, V311)
+	if err != ErrPacketTooLarge {
+		t.Fatalf("Expected ErrPacketTooLarge, got %v", err)
+	}
+
+	// Fixed header reserved flags checks
+	badZeroFlagTypes := []byte{CONNECT, CONNACK, PUBACK, PUBREC, PUBCOMP, SUBACK, UNSUBACK, PINGREQ, PINGRESP, DISCONNECT}
+	for _, pt := range badZeroFlagTypes {
+		_, _, err := DecodePacket([]byte{(pt << 4) | 0x01, 0x00}, V311)
+		if err != ErrProtocolViolation {
+			t.Errorf("packet type %d with non-zero flags: expected ErrProtocolViolation, got %v", pt, err)
+		}
+	}
+
+	badTwoFlagTypes := []byte{PUBREL, SUBSCRIBE, UNSUBSCRIBE}
+	for _, pt := range badTwoFlagTypes {
+		_, _, err := DecodePacket([]byte{(pt << 4) | 0x00, 0x00}, V311)
+		if err != ErrProtocolViolation {
+			t.Errorf("packet type %d with flags != 0x02: expected ErrProtocolViolation, got %v", pt, err)
+		}
+	}
+
+	// PUBLISH QoS 0 with DUP=1
+	if _, _, err := DecodePacket([]byte{(PUBLISH << 4) | 0x08, 0x04, 0x00, 0x01, 'a', 'b'}, V311); err != ErrProtocolViolation {
+		t.Fatalf("PUBLISH QoS0 DUP=1: expected ErrProtocolViolation, got %v", err)
+	}
+	// PUBLISH QoS 3
+	if _, _, err := DecodePacket([]byte{(PUBLISH << 4) | 0x06, 0x04, 0x00, 0x01, 'a', 'b'}, V311); err != ErrProtocolViolation {
+		t.Fatalf("PUBLISH QoS3: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// PINGREQ / PINGRESP with non-zero remLen
+	if _, _, err := DecodePacket([]byte{PINGREQ << 4, 0x01, 0x00}, V311); err != ErrProtocolViolation {
+		t.Fatalf("PINGREQ remLen!=0: expected ErrProtocolViolation, got %v", err)
+	}
+	if _, _, err := DecodePacket([]byte{PINGRESP << 4, 0x01, 0x00}, V311); err != ErrProtocolViolation {
+		t.Fatalf("PINGRESP remLen!=0: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// AUTH rejected on V3.1.1
+	if _, _, err := DecodePacket([]byte{AUTH << 4, 0x00}, V311); err != ErrProtocolViolation {
+		t.Fatalf("AUTH on V3.1.1: expected ErrProtocolViolation, got %v", err)
+	}
+}
+
+func TestConnectValidationAndDeepCopy(t *testing.T) {
+	// Valid CONNECT with Will and Password to verify deep-copy
+	pkt := &ConnectPacket{
+		ProtocolName:  "MQTT",
+		ProtocolLevel: V311,
+		CleanSession:  true,
+		WillFlag:      true,
+		WillQoS:       1,
+		WillTopic:     "status/c1",
+		WillMessage:   []byte("offline"),
+		UsernameFlag:  true,
+		Username:      "alice",
+		PasswordFlag:  true,
+		Password:      []byte("secret"),
+		ClientID:      "c1",
+	}
+	wire, err := pkt.Encode()
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+	buf := append([]byte(nil), wire...)
+	decoded, _, err := DecodePacket(buf, V311)
+	if err != nil {
+		t.Fatalf("DecodePacket failed: %v", err)
+	}
+	// Mutate backing buffer
+	for i := range buf {
+		buf[i] = 'X'
+	}
+	dc := decoded.(*ConnectPacket)
+	if string(dc.WillMessage) != "offline" {
+		t.Fatalf("WillMessage aliased decode buffer: got %q", string(dc.WillMessage))
+	}
+	if string(dc.Password) != "secret" {
+		t.Fatalf("Password aliased decode buffer: got %q", string(dc.Password))
+	}
+
+	// Reserved connect flag bit 0 must be 0
+	badReserved := []byte{
+		0x00, 0x04, 'M', 'Q', 'T', 'T', V311,
+		0x03, // reserved bit 0 set
+		0x00, 0x3C, 0x00, 0x02, 'c', '1',
+	}
+	if _, err := DecodeConnect(badReserved); err != ErrProtocolViolation {
+		t.Fatalf("Connect reserved flag bit 0: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// !willFlag with willQoS != 0 or willRetain
+	badWillFlags := []byte{
+		0x00, 0x04, 'M', 'Q', 'T', 'T', V311,
+		0x0A, // willFlag=0, willQoS=1
+		0x00, 0x3C, 0x00, 0x02, 'c', '1',
+	}
+	if _, err := DecodeConnect(badWillFlags); err != ErrProtocolViolation {
+		t.Fatalf("Connect !willFlag with willQoS!=0: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// V3.1.1 password without username
+	badPwdNoUser := []byte{
+		0x00, 0x04, 'M', 'Q', 'T', 'T', V311,
+		0x42, // passwordFlag=1, usernameFlag=0
+		0x00, 0x3C, 0x00, 0x02, 'c', '1', 0x00, 0x01, 'p',
+	}
+	if _, err := DecodeConnect(badPwdNoUser); err != ErrProtocolViolation {
+		t.Fatalf("Connect V3.1.1 password without username: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// Invalid UTF-8 in ClientID
+	badUTF8 := []byte{
+		0x00, 0x04, 'M', 'Q', 'T', 'T', V311,
+		0x02,
+		0x00, 0x3C, 0x00, 0x02, 0xff, 0xfe,
+	}
+	if _, err := DecodeConnect(badUTF8); err != ErrProtocolViolation {
+		t.Fatalf("Connect invalid UTF-8 ClientID: expected ErrProtocolViolation, got %v", err)
+	}
+}
+
+func TestConnackEncodeV3AndV5(t *testing.T) {
+	// V3.1.1 client must NEVER receive V5 properties or codes > 5, and SessionPresent must be 0 when code != 0
+	caV3 := &ConnackPacket{
+		ProtocolLevel:  V311,
+		SessionPresent: true,
+		ReasonCode:     ReasonNotAuthorized,
+		Properties:     &Properties{ReasonString: "denied"},
+	}
+	rawV3, err := caV3.Encode()
+	if err != nil {
+		t.Fatalf("V3 CONNACK encode failed: %v", err)
+	}
+	if !bytes.Equal(rawV3, []byte{CONNACK << 4, 2, 0, CodeNotAuthorized}) {
+		t.Fatalf("V3 CONNACK mismatch: got %x", rawV3)
+	}
+
+	// V5.0 client with V3 ReturnCode maps cleanly to V5 reason code and forces SessionPresent=false
+	caV5 := &ConnackPacket{
+		ProtocolLevel:  V50,
+		SessionPresent: true,
+		ReturnCode:     CodeBadUsernameOrPassword,
+	}
+	rawV5, err := caV5.Encode()
+	if err != nil {
+		t.Fatalf("V5 CONNACK encode failed: %v", err)
+	}
+	pkt, _, err := DecodePacket(rawV5, V50)
+	if err != nil {
+		t.Fatalf("V5 CONNACK decode failed: %v", err)
+	}
+	dec := pkt.(*ConnackPacket)
+	if dec.SessionPresent {
+		t.Fatalf("V5 CONNACK SessionPresent should be false when error code != 0")
+	}
+	if dec.ReasonCode != ReasonBadUserOrPassword {
+		t.Fatalf("V5 CONNACK ReasonCode mismatch: got 0x%02x, want 0x%02x", dec.ReasonCode, ReasonBadUserOrPassword)
+	}
+}
+
+func TestSubscribeAndPublishValidation(t *testing.T) {
+	// PUBLISH QoS 1 with PacketID 0 -> ErrProtocolViolation
+	if _, err := DecodePublish(0x02, []byte{0x00, 0x01, 'a', 0x00, 0x00}, V311); err != ErrProtocolViolation {
+		t.Fatalf("PUBLISH QoS1 PacketID=0: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// PUBLISH empty topic on V3 -> ErrProtocolViolation
+	if _, err := DecodePublish(0x00, []byte{0x00, 0x00, 'h', 'i'}, V311); err != ErrProtocolViolation {
+		t.Fatalf("PUBLISH empty topic V3: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// SUBSCRIBE PacketID 0 -> ErrProtocolViolation
+	if _, err := DecodeSubscribe([]byte{0x00, 0x00, 0x00, 0x01, 'a', 0x00}, V311); err != ErrProtocolViolation {
+		t.Fatalf("SUBSCRIBE PacketID=0: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// SUBSCRIBE reserved option bits -> ErrProtocolViolation
+	if _, err := DecodeSubscribe([]byte{0x00, 0x01, 0x00, 0x00, 0x01, 'a', 0x40}, V50); err != ErrProtocolViolation {
+		t.Fatalf("SUBSCRIBE reserved opts: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// SUBSCRIBE QoS 3 -> ErrProtocolViolation
+	if _, err := DecodeSubscribe([]byte{0x00, 0x01, 0x00, 0x01, 'a', 0x03}, V311); err != ErrProtocolViolation {
+		t.Fatalf("SUBSCRIBE QoS 3: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// SUBSCRIBE RetainHandling 3 -> ErrProtocolViolation
+	if _, err := DecodeSubscribe([]byte{0x00, 0x01, 0x00, 0x00, 0x01, 'a', 0x30}, V50); err != ErrProtocolViolation {
+		t.Fatalf("SUBSCRIBE RH 3: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// SUBSCRIBE shared + NoLocal -> ErrProtocolViolation
+	sharedNoLocal := []byte{
+		0x00, 0x01, // PacketID 1
+		0x00,       // V5 props len 0
+		0x00, 0x0A, '$', 's', 'h', 'a', 'r', 'e', '/', 'g', '/', 't',
+		0x04, // NoLocal=1
+	}
+	if _, err := DecodeSubscribe(sharedNoLocal, V50); err != ErrProtocolViolation {
+		t.Fatalf("SUBSCRIBE $share with NoLocal: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// UNSUBSCRIBE PacketID 0 -> ErrProtocolViolation
+	if _, err := DecodeUnsubscribe([]byte{0x00, 0x00, 0x00, 0x01, 'a'}, V311); err != ErrProtocolViolation {
+		t.Fatalf("UNSUBSCRIBE PacketID=0: expected ErrProtocolViolation, got %v", err)
+	}
+}

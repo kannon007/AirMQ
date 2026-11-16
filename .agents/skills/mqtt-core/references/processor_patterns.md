@@ -2,7 +2,7 @@
 
 在真实工业物联网（IIoT）、车联网（V2X）与智能硬件场景中，核心流水线（`Pipe`）承担着从消息接入、协议校验、边缘计算到多路分发的重要职责。
 
-本文档汇总了基于 `core.Processor` 接口（`Match(c)` + `Process(c)`）的 **5 大工业级经典设计范式**，提供开箱即用的代码蓝本与性能优化建议。
+本文档汇总了基于 `core.Processor` 接口（`Match(c)` + `Process(c)`）的 **6 大工业级经典设计范式**，提供开箱即用的代码蓝本与性能优化建议。
 
 ---
 
@@ -13,6 +13,7 @@
 3. [范式 3：边缘数据增强与协议规范化 (Normalization)](#3-范式-3边缘数据增强与协议规范化-normalization)
 4. [范式 4：双通道投递与外部 Kafka 异步桥接](#4-范式-4双通道投递与外部-kafka-异步桥接)
 5. [范式 5：滑动窗口告警防抖与频控 (Deduplication & Debounce)](#5-范式-5滑动窗口告警防抖与频控-deduplication--debounce)
+6. [范式 6：云边双向指令下发与回执闭环 (Bidirectional Command & ACK Closed-Loop)](#6-范式-6云边双向指令下发与回执闭环-bidirectional-command--ack-closed-loop)
 
 ---
 
@@ -291,6 +292,7 @@ func (p *KafkaBridgeProcessor) Process(c *core.Context) error {
 package main
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -300,12 +302,17 @@ import (
 type AlarmDebounceProcessor struct {
 	mu           sync.Mutex
 	window       time.Duration
+	maxEntries   int
 	lastAlarmMap map[string]time.Time
 }
 
-func NewAlarmDebounceProcessor(window time.Duration) *AlarmDebounceProcessor {
+func NewAlarmDebounceProcessor(window time.Duration, maxEntries int) *AlarmDebounceProcessor {
+	if maxEntries <= 0 {
+		maxEntries = 100000
+	}
 	return &AlarmDebounceProcessor{
 		window:       window,
+		maxEntries:   maxEntries,
 		lastAlarmMap: make(map[string]time.Time),
 	}
 }
@@ -315,19 +322,33 @@ func (p *AlarmDebounceProcessor) Match(c *core.Context) bool {
 	return c.Message != nil && strings.HasPrefix(c.Message.Topic, "alarms/")
 }
 
-// 2. Process: 检查是否处于防抖抑制窗口
+// 2. Process: 检查是否处于防抖抑制窗口，并在容量超限或过期时执行 TTL 淘汰
 func (p *AlarmDebounceProcessor) Process(c *core.Context) error {
 	alarmKey := c.Message.Topic // 或结合 clientID + 报警代码计算特征键
 
 	p.mu.Lock()
-	lastTime, exists := p.lastAlarmMap[alarmKey]
 	now := time.Now()
-
-	if exists && now.Sub(lastTime) < p.window {
+	if lastTime, exists := p.lastAlarmMap[alarmKey]; exists && now.Sub(lastTime) < p.window {
 		p.mu.Unlock()
 		// 在防抖窗口内，静默丢弃
 		c.Drop("alarm debounced (storm suppression)")
 		return nil
+	}
+
+	// 有界缓存与 TTL 淘汰，防止设备主题基数无限增长导致 OOM
+	if len(p.lastAlarmMap) >= p.maxEntries {
+		for k, ts := range p.lastAlarmMap {
+			if now.Sub(ts) >= p.window {
+				delete(p.lastAlarmMap, k)
+			}
+		}
+		if len(p.lastAlarmMap) >= p.maxEntries {
+			// 若窗口内条目仍满，淘汰一个条目或触发分片 LRU 清理
+			for k := range p.lastAlarmMap {
+				delete(p.lastAlarmMap, k)
+				break
+			}
+		}
 	}
 
 	p.lastAlarmMap[alarmKey] = now
@@ -457,3 +478,6 @@ func (t *UplinkAckTracker) Process(c *core.Context) error {
 2. **零拷贝共享**：如果多个下游处理器需要使用解析后的中间结构（如已解析的 JSON 结构体），应通过 `c.Set("parsed_data", obj)` 共享，避免下游重复序列化解析。
 3. **安全使用 Pool**：在自定义处理器内部如果衍生了新的异步 goroutine 处理逻辑，如需跨 goroutine 持有消息体，必须调用 `bytes.Clone(c.Message.Payload)` 制作拷贝，防止原消息在主链路中被 `ReleaseMessage` 回收后发生数据竞争。
 4. **双向指令隔离**：强烈建议将上行遥测主题（如 `telemetry/#`）与下行控制主题（如 `devices/+/cmd`）绑定独立的 `Pipe` 管道实例，保持上报通道与控制通道的物理隔离，避免上行高频遥测争抢下行实时控制指令的调度窗口。
+5. **有状态 `sync.Map` 处理器的 TTL 与有界缓存淘汰 (Bounded Eviction)**：当自定义处理器使用 `sync.Map` 或分片 Map 缓存设备状态（如去重窗口、限频计数、会话上下文、待确认回执 `pendingTasks`）时，**严禁只写不删导致内存无限膨胀**。生产级实现必须满足以下两点：
+   - **TTL 过期清理**：为每个缓存条目记录 `expiresAt`（或 `lastSeen`），在读取时惰性淘汰过期项，并配合后台低频 Ticker（或分片采样）定期 `Range`/`Delete` 清理超时条目；
+   - **容量上限保护 (Bounded Cache)**：设定 `maxEntries` 上限（或使用分片 LRU / 环形槽位），当并发设备数超出阈值时主动驱逐最旧/过期条目，确保 Broker 在百万设备动态上下线场景下内存占用严格可控。

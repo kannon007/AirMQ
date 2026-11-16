@@ -149,9 +149,7 @@ func (v *BinaryValidator) Validate(payload []byte) error {
 
 // JSONValidator validates that payloads conform to valid JSON formatting.
 type JSONValidator struct {
-	name   string
-	minLen int
-	maxLen int
+	name string
 }
 
 // NewJSONValidator creates a JSON syntax validator.

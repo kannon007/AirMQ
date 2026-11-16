@@ -17,9 +17,9 @@ description: >-
 
 在指导或编写基于 `core` 的代码时，必须牢记以下三大核心架构定律：
 
-1. **三层物理解耦，`core` 纯净独立**：
-   - `core` 是纯 Go 实现的独立内核（`import "mqtt/core"`），**绝不反向依赖 `dashboard` 或 `web`**；
-   - 任何第三方应用或微服务均可单依赖引入 `core`，无需启动任何 HTTP 控制台。
+1. **纯 Go 无头分层解耦，`core` 纯净独立**：
+   - `core` 是纯 Go (`CGO_ENABLED=0`) 实现的独立嵌入式内核（`import "mqtt/core"`），无任何 Web 前端或外部控制面依赖；
+   - 任何第三方应用或微服务均可单依赖引入 `core`，并通过 `core.Broker` 程序化遥测接口（`GetOverview`、`GetClients`、`GetRules`、`GetBridges` 等）查询与治理运行状态。
 2. **职责自洽的处理器契约 (`Processor`)**：
    - 处理器严格收敛为且仅为 2 个方法：
      - `Match(c *Context) bool`：**必须由处理器自主实现**。底层不干预业务，由处理器自己决定是否处理当前消息或事件；
@@ -204,7 +204,7 @@ kafka_sink         | 44500      | 44500      | 0          | 0          | 61ns   
 | ❌ 在 `Match()` 中执行沉重的网络 I/O 或复杂正则 | ✅ `Match()` 仅作轻量级前置判断（前缀/位运算/布尔） | `Match()` 属于第一级门禁，耗时必须控制在 10ns 级别。 |
 | ❌ 在热路径中频繁 `new(core.Message)` | ✅ 使用 `core.AcquireMessage()` 与 `ReleaseMessage()` | 避免在百万 QPS 下引发频繁的 Go 垃圾回收 (GC STW)。 |
 | ❌ 在 `Process()` 中抛出 panic | ✅ 遇到错误返回 `error` 或调用 `c.Abort(err)` / `c.Drop(reason)` | 管道内建优雅控制流，严禁破坏宿主进程稳定性。 |
-| ❌ 在自定义库中反向 `import "mqtt/dashboard"` | ✅ 仅引入 `import "mqtt/core"` | 保证微服务依赖的绝对轻量纯净。 |
+| ❌ 在业务代码中强耦合底层私有实现或跨包内部状态 | ✅ 仅引入 `import "mqtt/core"` | 保证微服务嵌入式依赖的纯净性与 API 稳定性。 |
 
 ---
 
@@ -214,5 +214,7 @@ kafka_sink         | 44500      | 44500      | 0          | 0          | 61ns   
 
 - [API 完整清单与 Options 配置项](references/api_reference.md)
 - [典型业务场景处理器设计范式](references/processor_patterns.md)
-- [AirMQ 核心算法与数据结构深度解析 (ART/Slab/Lock-Free)](../../docs/algorithms_and_data_structures.md)
-- [端到端物联网性能评测源码](../../examples/05_iot_scenarios_bench/main.go)
+- [Core Broker 门面源码 (`core/broker.go`)](../../../core/broker.go)
+- [Core Options 配置源码 (`core/options.go`)](../../../core/options.go)
+- [AirMQ 核心算法与数据结构深度解析](../../../docs/algorithms_and_data_structures.md)
+- [端到端物联网性能评测源码](../../../examples/05_iot_scenarios_bench/main.go)

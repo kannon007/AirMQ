@@ -8,9 +8,10 @@
 
 1. [Broker 核心与选项 (Broker & Options)](#1-broker-核心与选项-broker--options)
 2. [进程内通信 (In-Process Pub/Sub)](#2-进程内通信-in-process-pubsub)
-3. [管道编排与运行上下文 (Pipe & Context)](#3-管道编排与运行上下文-pipe--context)
-4. [消息信封与内存池 (Message & Pool)](#4-消息信封与内存池-message--pool)
-5. [开箱即用处理器与校验器 (Built-in Processors & Validators)](#5-开箱即用处理器与校验器-built-in-processors--validators)
+3. [程序化遥测、规则桥接与管理 API (Telemetry & Management)](#3-程序化遥测规则桥接与管理-api-telemetry--management)
+4. [管道编排与运行上下文 (Pipe & Context)](#4-管道编排与运行上下文-pipe--context)
+5. [消息信封与内存池 (Message & Pool)](#5-消息信封与内存池-message--pool)
+6. [开箱即用处理器与校验器 (Built-in Processors & Validators)](#6-开箱即用处理器与校验器-built-in-processors--validators)
 
 ---
 
@@ -35,20 +36,24 @@ func (b *Broker) Server() *server.Server
 | `WithTCP(addr)` | `string` | `":1883"` | 绑定 MQTT 监听地址，支持带协议格式（如 `tcp://0.0.0.0:1883`）。 |
 | `WithMulticore(multicore)` | `bool` | `true` | 是否启用 gnet 多核事件循环（Event-Loop）提高并发吞吐。 |
 | `WithReusePort(reusePort)` | `bool` | `true` | 是否开启系统底层套接字 `SO_REUSEPORT` 特性。 |
+| `WithStore(s)` | `store.MessageStore` | - | 注入开发者自定义实现的底层存储引擎。 |
 | `WithMemoryStore()` | - | 默认启用 | 内存级会话与 Retain 存储，纳秒级读写，重启不保留。 |
-| `WithPebbleStore(dataDir)` | `string` | - | 挂载基于 CockroachDB Pebble LSM-Tree 的工业级持久化存储引擎。 |
-| `WithBadgerStore(dataDir)` | `string` | - | 挂载 BadgerDB Key-Value 高性能嵌入式持久化存储。 |
-| `WithStore(s)` | `store.MessageStore`| - | 注入开发者自定义实现的底层存储引擎。 |
-| `WithPipe(topicFilter, pipe)` | `string, *Pipe` | - | 为指定主题通配符绑定一个预组装的 `Pipe` 管道。 |
-| `WithProcessor(topic, name, proc)` | `string, string, Processor` | - | 快速为指定主题绑定单个命名处理器。 |
+| `WithPebbleStore(dataDir)` | `string` | - | 挂载基于 CockroachDB Pebble LSM-Tree 的纯 Go 持久化存储引擎（支持会话/订阅恢复）。 |
+| `WithBadgerStore(dataDir)` | `string` | - | 挂载 BadgerDB WiscKey Key-Value 高性能嵌入式持久化存储。 |
+| `WithHookManager(mgr)` | `*hook.Manager` | - | 配置自定义生命周期与认证钩子管理器。 |
+| `WithHook(h)` | `Hook` | - | 注册单个认证、鉴权或消息生命周期钩子。 |
 | `WithWebSocket(addr, path)` | `string, string` | - | 开启 MQTT over WebSocket 监听（如 `":8083"`, `"/mqtt"`）。 |
-| `WithTLS(cfg)` | `server.TLSConfig` | - | 开启 TLS 监听，支持配置证书、私钥以及 mTLS 双向认证。 |
-| `WithQUIC(cfg)` | `server.QUICConfig`| - | 开启基于 UDP 的 MQTT over QUIC 传输协议监听。 |
+| `WithTLS(cfg)` | `server.TLSConfig` | - | 开启 TLS 1.2/1.3 监听，支持配置证书、私钥以及 mTLS 双向认证。 |
+| `WithQUIC(cfg)` | `server.QUICConfig` | - | 开启基于 UDP 的 MQTT over QUIC (RFC 9000) 传输协议监听，支持 0-RTT 与连接迁移。 |
 | `WithRateLimit(cRate, cBst, pRate, pBst)` | `float64...` | - | 细粒度令牌桶限流：连接建连速率/突发与发布 QPS/突发。 |
 | `WithMetrics(addr)` | `string` | - | 启用专用的 Prometheus HTTP 监控指标拉取端点（如 `":8080"`）。 |
-| `WithCluster(nodeID, addr, seeds)` | `string, string, []string` | - | 启动去中心化 Gossip 分布式集群网格。 |
+| `WithPipeline(driver, cfg, filters, spoolDir)` | `string, map[string]any, []string, string` | - | 启用纯 Go (`CGO_ENABLED=0`) 流式管道（支持 `kafka`、`redpanda`、`nats`、`stdout`、`mock`）。 |
+| `WithPipelineSpool(batchSize, flushMs, maxQuotaGB)` | `int, int, int` | `1000, 20, 5` | 调优管道批量落盘与磁盘削峰参数（批大小、刷新超时 ms、最大配额 GB）。 |
+| `WithCluster(nodeID, addr, seeds)` | `string, string, []string` | - | 启动去中心化 Gossip (PEX/SWIM) 分布式集群网格。 |
+| `WithClusterSecret(secret)` | `string` | `""` | 配置集群节点间 HMAC-SHA256 双向握手认证共享密钥。 |
 | `WithClusterPeers(peers)` | `[]string` | - | 指定静态集群节点（形如 `["node-2=192.168.1.12:19992"]`）。 |
-| `WithHook(h)` | `Hook` | - | 挂载传统 MQTT 事件生命周期 Hook（连接、断开、鉴权等）。 |
+| `WithPipe(topicFilter, pipe)` | `string, *Pipe` | - | 为指定主题通配符绑定一个预组装的 `Pipe` 管道。 |
+| `WithProcessor(topic, name, proc)` | `string, string, Processor` | - | 快速为指定主题绑定单个命名处理器。 |
 
 ---
 
@@ -59,6 +64,7 @@ func (b *Broker) Server() *server.Server
 ```go
 // 发布消息到 Broker，自动触发主题路由、规则管道、本地订阅者及集群广播
 func (b *Broker) Publish(topic string, payload []byte, qos byte, retain bool) error
+func (b *Broker) PublishMessage(topic string, qos byte, retain bool, payload []byte) error
 
 // 进程内订阅指定主题（支持 MQTT 通配符 '+' 和 '#'）
 // 返回一个取消订阅的闭包函数
@@ -73,7 +79,50 @@ func (b *Broker) UnsubscribeInternal(id string) error
 
 ---
 
-## 3. 管道编排与运行上下文 (Pipe & Context)
+## 3. 程序化遥测、规则桥接与管理 API (Telemetry & Management)
+
+`core.Broker` 直接暴露只读快照查询与动态治理接口，无需 HTTP Dashboard 即可在宿主 Go 服务中实现完整运维控制面：
+
+```go
+// 节点运行概览、客户端、订阅、保留消息、监听器与集群拓扑
+func (b *Broker) GetOverview() OverviewStats
+func (b *Broker) GetClients(page, limit int, query string) ([]ClientSummary, int)
+func (b *Broker) GetClientDetail(clientID string) (*ClientDetail, bool)
+func (b *Broker) KickClient(clientID string) error
+func (b *Broker) GetSubscriptions(page, limit int, query string) ([]SubscriptionSummary, int)
+func (b *Broker) UnsubscribeClient(clientID, topic string) error
+func (b *Broker) GetRetainedMessages() ([]RetainedSummary, error)
+func (b *Broker) DeleteRetainedMessage(topic string) error
+func (b *Broker) GetListeners() []ListenerSummary
+func (b *Broker) GetClusterNodes() ClusterSummary
+
+// 流式管道、多桥接资源 (Bridges) 与转发规则 (Rules) 动态治理
+func (b *Broker) GetPipelineStatus() *PipelineSummary
+func (b *Broker) GetRegisteredDrivers() []string
+func (b *Broker) GetBridges() []BridgeStatus
+func (b *Broker) GetBridge(id string) (*BridgeStatus, error)
+func (b *Broker) UpdateBridge(br Bridge) error
+func (b *Broker) DeleteBridge(id string) error
+func (b *Broker) PingBridge(ctx context.Context, id string) (*RulePingResult, error)
+func (b *Broker) GetRules() []RuleStatus
+func (b *Broker) GetRule(id string) (*RuleStatus, error)
+func (b *Broker) UpdateRule(r Rule) error
+func (b *Broker) DeleteRule(id string) error
+func (b *Broker) PingRule(ctx context.Context, id string) (*RulePingResult, error)
+func (b *Broker) TestMatchTopic(topic string) []string
+
+// 进程内管道动态热插拔
+func (b *Broker) AddProcessor(topicFilter, name string, proc Processor)
+func (b *Broker) AddProcessorFunc(topicFilter, name string, matchFn func(c *Context) bool, processFn func(c *Context) error)
+func (b *Broker) Handle(topicFilter string, p *Pipeline)
+func (b *Broker) RemovePipeline(topicFilter string) bool
+func (b *Broker) GetPipeline(topicFilter string) (*Pipeline, bool)
+func (b *Broker) PipelineRouter() *Router
+```
+
+---
+
+## 4. 管道编排与运行上下文 (Pipe & Context)
 
 ### 核心接口契约：`Processor`
 
@@ -152,7 +201,7 @@ func (c *Context) Get(key string) (any, bool)
 
 ---
 
-## 4. 消息信封与内存池 (Message & Pool)
+## 5. 消息信封与内存池 (Message & Pool)
 
 ### 数据结构 `Message`
 
@@ -189,7 +238,7 @@ msg.SetAttr("parsed_data", myStruct)
 
 ---
 
-## 5. 开箱即用处理器与校验器 (Built-in Processors & Validators)
+## 6. 开箱即用处理器与校验器 (Built-in Processors & Validators)
 
 ### 常用内置处理器
 
@@ -204,6 +253,7 @@ msg.SetAttr("parsed_data", myStruct)
    // core.WithAuthMatch(customMatchFn)
    ```
 2. **`ValidateProcessor`（格式校验）**：
+   > 注：`Match()` 仅跳过不匹配主题的消息；对于命中主题的 **0 字节空 Payload 也会进入 `Process()`**，以便 `JSONValidator`/`RawValidator`/`BinaryValidator` 拦截空包。
    ```go
    core.NewValidateProcessor(
        v Validator,

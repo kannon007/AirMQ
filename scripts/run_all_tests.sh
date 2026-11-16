@@ -8,16 +8,24 @@
 #   ./scripts/run_all_tests.sh -verbose     # 输出每个步骤的详细终端日志
 # ==============================================================================
 
-set -e
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 cd "${ROOT_DIR}"
 
-echo -e "\033[36m>>> 正在启动统一测试套件 (目录: ${ROOT_DIR}) ...\033[0m"
-go run ./tools/testsuite "$@"
-EXIT_CODE=$?
+export CGO_ENABLED=0
+
+cleanup() {
+    rm -f "${ROOT_DIR}/broker" "${ROOT_DIR}/bench" "${ROOT_DIR}/testsuite"
+}
+trap cleanup EXIT
+
+echo -e "\033[36m>>> 正在启动纯 Go (CGO_ENABLED=0) 统一测试套件 (目录: ${ROOT_DIR}) ...\033[0m"
+if go run ./tools/testsuite "$@"; then
+    EXIT_CODE=0
+else
+    EXIT_CODE=$?
+fi
 
 if [ $EXIT_CODE -eq 0 ]; then
     echo -e "\n\033[32m>>> [SUCCESS] 全量自动化测试顺利通过! 可以安全发布或合并版本! <<<\033[0m\n"

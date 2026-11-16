@@ -4,10 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net"
-	"strings"
 	"sync"
-	"time"
 )
 
 func init() {
@@ -40,9 +37,9 @@ func (r *RedpandaSink) Init(ctx context.Context, config map[string]any) error {
 	defer r.mu.Unlock()
 
 	if config != nil {
-		if bList, ok := config["brokers"].([]string); ok && len(bList) > 0 {
+		if bList := extractStringList(config, "brokers"); len(bList) > 0 {
 			r.brokers = bList
-		} else if sList, ok := config["servers"].([]string); ok && len(sList) > 0 {
+		} else if sList := extractStringList(config, "servers"); len(sList) > 0 {
 			r.brokers = sList
 		}
 		if topic, ok := config["topic"].(string); ok && topic != "" {
@@ -51,7 +48,10 @@ func (r *RedpandaSink) Init(ctx context.Context, config map[string]any) error {
 	}
 
 	if !r.customWriter {
-		r.writer = &tcpProbeKafkaWriter{brokers: r.brokers}
+		if r.writer != nil {
+			_ = r.writer.Close()
+		}
+		r.writer = newKafkaWireClient(r.brokers, r.defaultTopic, "airmq-redpanda")
 	}
 
 	log.Printf("[RedpandaSink] Initialized for brokers=%v, defaultTopic=%s", r.brokers, r.defaultTopic)
@@ -62,6 +62,9 @@ func (r *RedpandaSink) Init(ctx context.Context, config map[string]any) error {
 func (r *RedpandaSink) SetWriter(w KafkaBatchWriter) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.writer != nil && !r.customWriter {
+		_ = r.writer.Close()
+	}
 	r.writer = w
 	r.customWriter = true
 }
@@ -90,28 +93,14 @@ func (r *RedpandaSink) Ping(ctx context.Context) error {
 	r.mu.RLock()
 	brokers := make([]string, len(r.brokers))
 	copy(brokers, r.brokers)
+	defaultTopic := r.defaultTopic
+	w := r.writer
 	r.mu.RUnlock()
 
-	if len(brokers) == 0 {
-		return fmt.Errorf("no redpanda brokers configured")
+	if kw, ok := w.(*kafkaWireClient); ok && kw != nil {
+		return kw.Ping(ctx)
 	}
-
-	var lastErr error
-	var d net.Dialer
-	d.Timeout = 3 * time.Second
-	for _, b := range brokers {
-		addr := strings.TrimPrefix(b, "tcp://")
-		if !strings.Contains(addr, ":") {
-			addr = addr + ":9092"
-		}
-		conn, err := d.DialContext(ctx, "tcp", addr)
-		if err == nil {
-			_ = conn.Close()
-			return nil
-		}
-		lastErr = err
-	}
-	return fmt.Errorf("all redpanda brokers unreachable: %w", lastErr)
+	return newKafkaWireClient(brokers, defaultTopic, "airmq-redpanda-probe").Ping(ctx)
 }
 
 // GetBrokers returns configured broker endpoints.
@@ -128,9 +117,12 @@ func (r *RedpandaSink) UpdateBrokers(brokers []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(brokers) > 0 {
-		r.brokers = brokers
+		r.brokers = append([]string(nil), brokers...)
 		if !r.customWriter {
-			r.writer = &tcpProbeKafkaWriter{brokers: brokers}
+			if r.writer != nil {
+				_ = r.writer.Close()
+			}
+			r.writer = newKafkaWireClient(r.brokers, r.defaultTopic, "airmq-redpanda")
 		}
 	}
 }
@@ -139,7 +131,11 @@ func (r *RedpandaSink) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.writer != nil {
-		return r.writer.Close()
+		err := r.writer.Close()
+		if !r.customWriter {
+			r.writer = nil
+		}
+		return err
 	}
 	return nil
 }

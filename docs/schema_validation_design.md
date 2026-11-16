@@ -21,52 +21,50 @@
 
 ## 二、 核心架构：多格式校验抽象
 
-校验器在架构上不能仅局限于 JSON 文本，而是抽象为通用的 **`PayloadValidator`** 契约接口：
+校验器在架构上不能仅局限于 JSON 文本，而是抽象为通用的 **`Validator`** 契约接口（参见 `pkg/pipeline/validator.go`）：
 
 ```mermaid
 classDiagram
-    class PayloadValidator {
+    class Validator {
         <<interface>>
-        +Format() string
-        +Validate(topic string, payload []byte) error
+        +Name() string
+        +Format() PayloadFormat
+        +Validate(payload []byte) error
     }
-    class JSONSchemaValidator {
-        -schema *CompiledJSONSchema
-        -fastSyntaxCheck bool
-        +Validate(topic, payload) error
+    class JSONValidator {
+        -name string
+        +Validate(payload) error
     }
-    class ProtobufValidator {
-        -descriptor *MessageDescriptor
-        +Validate(topic, payload) error
+    class BinaryValidator {
+        -magic []byte
+        -minLen int
+        -maxLen int
+        -verifyTLV bool
+        +Validate(payload) error
     }
-    class BinaryTLVValidator {
-        -magicHeader []byte
-        -minPayloadLen int
-        -checkCRC bool
-        +Validate(topic, payload) error
+    class RawValidator {
+        -minLen int
+        -maxLen int
+        +Validate(payload) error
     }
 
-    PayloadValidator <|.. JSONSchemaValidator
-    PayloadValidator <|.. ProtobufValidator
-    PayloadValidator <|.. BinaryTLVValidator
+    Validator <|.. JSONValidator
+    Validator <|.. BinaryValidator
+    Validator <|.. RawValidator
 ```
 
-### 1. JSON Schema 校验器 (轻量内置 + 开放扩展)
-- **极速轻量校验 (内置)**：
-  1. `json.Valid` 快速语法校验；
-  2. 必填顶层字段检查（`RequiredFields: ["device_id", "ts"]`）；
-  3. 字段类型与物理量数值区间（如 `temperature` 限制在 `[-50, 120]`，超出判为异常离群脏数据）。
-- **完整 Draft-07 / 2020-12 校验 (开放挂载)**：
-  提供标准闭包挂载能力，允许业务按需引入成熟高性能引擎（如 `santhosh-tekuri/jsonschema`），核心库保持 0 沉重依赖。
+### 1. `JSONValidator` (极速内置 + 开放扩展)
+- **极速语法与空报文守卫**：先拒绝空报文（`len(payload) == 0` 返回 `ErrPayloadTooShort`），再通过 `json.Valid(payload)` 进行零堆分配语法校验；
+- **业务字段与区间扩展**：可通过自定义 `Processor`（如 `examples/03_data_validation`）或传入 `WithValidateOnFail` 进行必填字段、物理量数值区间（如 `temperature ∈ [-50, 120]`）或第三方完整 JSON Schema 检查。
 
-### 2. Protobuf 二进制校验器
-- 校验数据体是否满足指定 Proto 的 Wire-Format 规范；
-- 避免因设备端固件版本不一致导致的下游反序列化 Panic。
+### 2. `BinaryValidator` (二进制 / TLV / Protobuf)
+- 支持最小/最大长度检查（`minLen`, `maxLen`）；
+- 支持 `WithMagic([]byte)` 固定魔数报头检查（如 `0x56 0x32 0x58 0x01`）；
+- 支持 `WithTLVValidation()` 校验 `2B Type + 2B Length + NB Value` 帧长一致性；
+- 支持 `WithProtobufFormat()` 标记 Protobuf 二进制载荷格式。
 
-### 3. Binary / TLV 工业报文校验器
-- 固定魔数报头检查（如 `0xAA 0x55`）；
-- 报文最小长度校验；
-- 末尾硬件 CRC16 / CRC32 校验码比对。
+### 3. `RawValidator` (字节边界守卫)
+- 极简最小/最大字节长度边界校验，适用于透传二进制流或原始报文长度拦截。
 
 ---
 
@@ -83,33 +81,33 @@ flowchart TD
     D -->|"命中 (如 telemetry/#)"| E["执行栈上校验 (sync.Pool 0 堆分配)"]
     E --> F{"校验通过?"}
     F -->|"合规"| G["进入正常路由流转 / Kafka 转发"]
-    F -->|"不合规"| H{"处置策略 Action"}
-    H -->|"ActionDrop"| I["物理丢弃 (绝不污染下游)"]
-    H -->|"ActionDeadLetter"| J["投递至死信队列 $dlq/validation_failed/..."]
+    F -->|"不合规"| H{"处置策略 (OnFail)"}
+    H -->|"默认 c.Drop()"| I["物理丢弃 (绝不污染下游)"]
+    H -->|"WithValidateOnFail"| J["自定义审计 / 死信告警后丢弃"]
 ```
 
 1. **零旁路开销 (Zero-Bypass Fast-Path)**：
-   未配置校验的主题或全局未开启校验时，仅消耗 1 次 CPU L1 缓存的原子布尔判断（`< 1ns`），直接原路进入已有的 560,000 msg/s 裸流通道；
-2. **栈上连续执行，杜绝 Channel / Goroutine 切换**：
-   校验在当前事件处理函数栈上以连续纯函数方式执行，杜绝调度延迟与锁竞争；
-3. **零堆分配 (`0 allocs/op`)**：
-   校验上下文采用 `sync.Pool` 对象池复用，杜绝频繁创建临时结构体引发 GC Stop-The-World。
+   未绑定校验器的主题或全局未开启管道时，仅消耗 1 次原子加载判断（`~1.09ns`），直接原路进入裸流通道；
+2. **空报文严格拦截 (`ValidateProcessor.Match`)**：
+   `ValidateProcessor.Match(c)` 仅跳过不匹配主题过滤器的报文；对于命中主题的**空 Payload（0 字节）报文也会进入 `Process`**，确保 Schema / JSON / 二进制长度校验器能够主动拦截空包，绝不放行脏数据；
+3. **栈上连续执行与对象池复用 (`sync.Pool`)**：
+   管道内各处理器在当前栈上连续同步执行，配合 `messagePool` 与 `contextPool` 消除高频堆分配。
 
 ---
 
-## 四、 处置策略与死信告警机制 (Action Policies)
+## 四、 处置策略与告警扩展 (OnFail Policies)
 
-标杆 EMQX 5.0，校验失败时支持两种处置动作：
+通过 `NewValidateProcessor(v, core.WithValidateOnFail(...))` 支持灵活的失败处置动作：
 
-1. **`ActionDrop` (物理丢弃，默认)**：
-   在入口处直接丢弃报文，绝不进入主题树广播、不写入 Retained 存储、不投递给外部 MQ 桥接，彻底阻断脏数据污染下游；
-2. **`ActionDeadLetter` (死信队列 / 告警审计)**：
-   拦截原消息的同时，将 `{original_topic, client_id, reason, raw_payload, timestamp}` 格式化为告警结构，自动路由至 `$dlq/validation_failed/{topic}`，供运维或数据治理系统订阅审计。
+1. **默认静默丢弃 (`c.Drop(...)`)**：
+   未指定 `onFail` 回调时，校验失败自动调用 `c.Drop("validation failed: " + err.Error())`，在入口处直接物理拦截报文，绝不进入主题树广播、不写入 Retained 存储、不投递给外部 MQ 桥接；
+2. **自定义审计 / 死信扩展 (`WithValidateOnFail`)**：
+   业务可通过 `WithValidateOnFail(func(c *Context, err error))` 拦截失败报文，按需记录告警日志、更新指标或路由至自定义死信审计通道后执行 `c.Drop(...)`。
 
 ---
 
 ## 五、 落地与工程交付
 
-1. **统一管道底层 (`pkg/pipeline`)**：以标准 Idiomatic Go 函数切片与洋葱圈模型 (`type Handler func(c *Context) error`) 构建高性能统一管道底座，与业务完全解耦；
-2. **多格式校验器落地**：提供开箱即用的 `RawValidator`、`BinaryValidator`（支持魔数与 TLV 帧校验）和 `JSONValidator`，通过标准中间件 `pipeline.Validate(v)` 无缝插入管道；
-3. **零分配与极速旁路**：未配置管道的主题原子旁路耗时 `< 1.2ns`，管道热路径通过 `sync.Pool` 达成 `0 allocs/op`。
+1. **统一管道底层 (`pkg/pipeline` / `core`)**：以自洽处理器契约（`Match(c *Context) bool` + `Process(c *Context) error`）构建高性能统一管道底座，与业务完全解耦；
+2. **多格式校验器落地**：提供开箱即用的 `RawValidator`、`BinaryValidator`（支持 `WithMagic` 与 `WithTLVValidation` 帧校验）和 `JSONValidator`，通过标准 `core.NewValidateProcessor(v, opts...)` 无缝插入管道；
+3. **零分配与极速旁路**：未配置管道的主题原子旁路耗时 `~1.09ns`，管道热路径通过 `sync.Pool` 达成 `0 allocs/op`。

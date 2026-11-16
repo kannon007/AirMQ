@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 
 	"mqtt/pkg/protocol"
 )
+
+const defaultHandshakeTimeout = 10 * time.Second
 
 // TLSConfig defines the TLS server parameters.
 type TLSConfig struct {
@@ -52,10 +55,39 @@ func (t *tlsClientConn) RemoteAddr() net.Addr {
 
 // TLSServer manages a running TLS listener.
 type TLSServer struct {
-	server   *Server
-	listener net.Listener
-	stopCh   chan struct{}
-	wg       sync.WaitGroup
+	server           *Server
+	listener         net.Listener
+	stopCh           chan struct{}
+	wg               sync.WaitGroup
+	activeConns      sync.Map // ClientConn -> struct{}
+	handshakeTimeout time.Duration
+}
+
+func (ts *TLSServer) getHandshakeTimeout() time.Duration {
+	if ts.handshakeTimeout > 0 {
+		return ts.handshakeTimeout
+	}
+	return defaultHandshakeTimeout
+}
+
+type tlsTransportListener struct {
+	ts *TLSServer
+}
+
+func (l *tlsTransportListener) Name() string     { return "tls" }
+func (l *tlsTransportListener) Protocol() string { return "tls" }
+func (l *tlsTransportListener) Addr() net.Addr {
+	if l.ts == nil || l.ts.listener == nil {
+		return nil
+	}
+	return l.ts.listener.Addr()
+}
+func (l *tlsTransportListener) Start(_ PacketDispatcher) error { return nil }
+func (l *tlsTransportListener) Stop(_ context.Context) error {
+	if l.ts == nil {
+		return nil
+	}
+	return l.ts.Stop()
 }
 
 // StartTLS initializes and starts the TLS listener using file paths.
@@ -100,12 +132,16 @@ func (s *Server) StartTLSWithConfig(addr string, tlsCfg *tls.Config) (*TLSServer
 
 	tlsLn := tls.NewListener(ln, tlsCfg)
 	ts := &TLSServer{
-		server:   s,
-		listener: tlsLn,
-		stopCh:   make(chan struct{}),
+		server:           s,
+		listener:         tlsLn,
+		stopCh:           make(chan struct{}),
+		handshakeTimeout: s.cfg.HandshakeTimeout,
 	}
 
 	s.tlsServer = ts
+	if s.listeners != nil {
+		s.listeners.Register(&tlsTransportListener{ts: ts})
+	}
 
 	ts.wg.Add(1)
 	go ts.serve()
@@ -122,6 +158,12 @@ func (ts *TLSServer) Stop() error {
 		close(ts.stopCh)
 	}
 	err := ts.listener.Close()
+	ts.activeConns.Range(func(k, _ any) bool {
+		if c, ok := k.(ClientConn); ok {
+			_ = c.Close()
+		}
+		return true
+	})
 	ts.wg.Wait()
 	return err
 }
@@ -141,7 +183,12 @@ func (ts *TLSServer) serve() {
 				return
 			default:
 				log.Printf("TLS accept error: %v", err)
-				return
+				select {
+				case <-ts.stopCh:
+					return
+				case <-time.After(10 * time.Millisecond):
+					continue
+				}
 			}
 		}
 
@@ -160,17 +207,22 @@ func (ts *TLSServer) handleConn(rawConn net.Conn) {
 		return
 	}
 
-	// Perform TLS handshake
+	hsTimeout := ts.getHandshakeTimeout()
+	_ = rawConn.SetDeadline(time.Now().Add(hsTimeout))
+
+	// Perform TLS handshake with bounded timeout
 	if err := tlsConn.Handshake(); err != nil {
 		log.Printf("TLS handshake failed from %s: %v", rawConn.RemoteAddr(), err)
 		_ = rawConn.Close()
 		return
 	}
+	_ = rawConn.SetDeadline(time.Time{})
 
 	ctx := NewConnContext()
 	ctx.IsTLS = true
 	ctx.Transport = "tls"
 	ts.server.metrics.IncConnActive("tls")
+	ctx.connCounted.Store(true)
 
 	// Extract mTLS client certificate Subject Common Name if available
 	state := tlsConn.ConnectionState()
@@ -179,8 +231,12 @@ func (ts *TLSServer) handleConn(rawConn net.Conn) {
 	}
 
 	clientConn := &tlsClientConn{conn: rawConn}
+	ts.activeConns.Store(clientConn, struct{}{})
+
+	var connErr error
 	defer func() {
-		ts.server.closeClient(ctx, rawConn.RemoteAddr().String(), nil)
+		ts.activeConns.Delete(clientConn)
+		ts.server.closeClient(ctx, rawConn.RemoteAddr().String(), connErr)
 		_ = clientConn.Close()
 	}()
 
@@ -194,15 +250,19 @@ func (ts *TLSServer) handleConn(rawConn net.Conn) {
 		default:
 		}
 
-		if ctx.KeepAlive > 0 {
+		if !ctx.IsAuthed() {
+			_ = rawConn.SetReadDeadline(time.Now().Add(hsTimeout))
+		} else if ctx.KeepAlive > 0 {
 			timeout := (ctx.KeepAlive * 3) / 2
 			_ = rawConn.SetReadDeadline(time.Now().Add(timeout))
+		} else {
+			_ = rawConn.SetReadDeadline(time.Time{})
 		}
 
 		n, err := rawConn.Read(buf)
 		if err != nil {
 			if err != io.EOF {
-				ts.server.closeClient(ctx, rawConn.RemoteAddr().String(), err)
+				connErr = err
 			}
 			return
 		}
@@ -210,17 +270,22 @@ func (ts *TLSServer) handleConn(rawConn net.Conn) {
 			continue
 		}
 
-		ctx.LastActive = time.Now()
+		ctx.Touch()
 		readBuf = append(readBuf, buf[:n]...)
 
 		offset := 0
 		for offset < len(readBuf) {
-			pkt, consumed, err := protocol.DecodePacket(readBuf[offset:], ctx.ProtocolLevel)
+			maxIn := ts.server.maxInboundSize(ctx)
+			pkt, consumed, err := protocol.DecodePacketLimit(readBuf[offset:], maxIn, ctx.ProtocolLevel)
 			if err != nil {
 				log.Printf("TLS client %s packet decode error: %v", ctx.ClientID, err)
 				return
 			}
 			if consumed == 0 || pkt == nil {
+				if len(readBuf[offset:]) > maxIn {
+					log.Printf("TLS client %s exceeded max inbound size %d", ctx.ClientID, maxIn)
+					return
+				}
 				break
 			}
 			offset += consumed
@@ -232,7 +297,13 @@ func (ts *TLSServer) handleConn(rawConn net.Conn) {
 		}
 
 		if offset > 0 {
-			readBuf = readBuf[offset:]
+			remaining := len(readBuf) - offset
+			if remaining == 0 {
+				readBuf = readBuf[:0]
+			} else {
+				copy(readBuf, readBuf[offset:])
+				readBuf = readBuf[:remaining]
+			}
 		}
 	}
 }

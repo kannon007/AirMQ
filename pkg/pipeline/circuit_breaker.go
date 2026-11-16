@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,12 +35,13 @@ type CircuitBreakerConfig struct {
 
 // CircuitBreaker guards against cascading failures when an external sink is degraded.
 type CircuitBreaker struct {
-	mu             sync.RWMutex
-	cfg            CircuitBreakerConfig
-	state          CircuitState
-	consecFailures int
-	consecSuccess  int
-	openedAt       time.Time
+	mu              sync.RWMutex
+	cfg             CircuitBreakerConfig
+	state           CircuitState
+	consecFailures  int
+	consecSuccess   int
+	openedAt        time.Time
+	halfOpenProbing atomic.Bool
 }
 
 func NewCircuitBreaker(cfg CircuitBreakerConfig) *CircuitBreaker {
@@ -75,13 +77,14 @@ func (cb *CircuitBreaker) Allow() bool {
 			// Transition to Half-Open probe
 			cb.state = CircuitHalfOpen
 			cb.consecSuccess = 0
+			cb.halfOpenProbing.Store(true)
 			return true
 		}
 		return false
 
 	case CircuitHalfOpen:
-		// In Half-Open, allow single probe attempt
-		return true
+		// In Half-Open, allow only a single concurrent probe attempt
+		return cb.halfOpenProbing.CompareAndSwap(false, true)
 
 	default:
 		return false
@@ -102,6 +105,7 @@ func (cb *CircuitBreaker) RecordSuccess() {
 			cb.consecSuccess = 0
 		}
 	}
+	cb.halfOpenProbing.Store(false)
 }
 
 // RecordFailure records a delivery failure or timeout to the sink.
@@ -116,6 +120,7 @@ func (cb *CircuitBreaker) RecordFailure() {
 		cb.state = CircuitOpen
 		cb.openedAt = time.Now()
 	}
+	cb.halfOpenProbing.Store(false)
 }
 
 // State returns the current circuit state.

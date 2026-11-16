@@ -123,3 +123,54 @@ func BenchmarkMetrics_Inc(b *testing.B) {
 		}
 	})
 }
+
+func TestMetrics_SetSampleRate(t *testing.T) {
+	reg := NewRegistry()
+
+	cases := []struct {
+		rate     uint64
+		wantMask uint64
+		wantRate uint64
+	}{
+		{0, 0, 1},
+		{1, 0, 1},
+		{2, 1, 2},
+		{3, 3, 4},
+		{4, 3, 4},
+		{5, 7, 8},
+		{16, 15, 16},
+		{17, 31, 32},
+		{1 << 63, (1 << 63) - 1, 1 << 63},
+		{^uint64(0), (1 << 63) - 1, 1 << 63},
+	}
+
+	for _, tc := range cases {
+		reg.SetSampleRate(tc.rate)
+		if got := reg.sampleMask.Load(); got != tc.wantMask {
+			t.Errorf("SetSampleRate(%d): sampleMask=%d, want %d", tc.rate, got, tc.wantMask)
+		}
+		if got := reg.SampleRate(); got != tc.wantRate {
+			t.Errorf("SetSampleRate(%d): SampleRate()=%d, want %d", tc.rate, got, tc.wantRate)
+		}
+	}
+
+	// Verify ShouldSample rate=4 samples 1 in 4 events
+	reg.SetSampleRate(3) // rounds up to 4
+	sampled := 0
+	for i := 0; i < 400; i++ {
+		if reg.ShouldSample() {
+			sampled++
+		}
+	}
+	if sampled != 100 {
+		t.Fatalf("Expected 100/400 samples for rate=4, got %d", sampled)
+	}
+
+	// rate=1 samples 100%
+	reg.SetSampleRate(1)
+	for i := 0; i < 10; i++ {
+		if !reg.ShouldSample() {
+			t.Fatalf("Expected ShouldSample=true when rate<=1")
+		}
+	}
+}

@@ -4,10 +4,20 @@ import (
 	"fmt"
 )
 
-// DecodePacket tries to parse a complete MQTT packet from the buffer.
+// DefaultMaxPacketSize defines the default maximum wire packet size (4 MiB).
+const DefaultMaxPacketSize = 4 * 1024 * 1024
+
+// DecodePacket tries to parse a complete MQTT packet from the buffer using DefaultMaxPacketSize.
 // It returns the parsed packet, the total bytes consumed, and any error.
 // If the buffer doesn't yet contain a full packet, it returns (nil, 0, nil).
 func DecodePacket(buf []byte, protoLevel ...byte) (Packet, int, error) {
+	return DecodePacketLimit(buf, DefaultMaxPacketSize, protoLevel...)
+}
+
+// DecodePacketLimit tries to parse a complete MQTT packet from the buffer enforcing maxPacketSize.
+// If maxPacketSize > 0 and totalLen exceeds maxPacketSize, ErrPacketTooLarge is returned immediately
+// after decoding the remaining length, before waiting for the full packet body.
+func DecodePacketLimit(buf []byte, maxPacketSize int, protoLevel ...byte) (Packet, int, error) {
 	if len(buf) < 2 {
 		return nil, 0, nil // need more data
 	}
@@ -15,6 +25,32 @@ func DecodePacket(buf []byte, protoLevel ...byte) (Packet, int, error) {
 	headerByte := buf[0]
 	packetType := headerByte >> 4
 	flags := headerByte & 0x0F
+
+	switch packetType {
+	case CONNECT, CONNACK, PUBACK, PUBREC, PUBCOMP, SUBACK, UNSUBACK, PINGREQ, PINGRESP, DISCONNECT:
+		if flags != 0x00 {
+			return nil, 0, ErrProtocolViolation
+		}
+	case AUTH:
+		if flags != 0x00 {
+			return nil, 0, ErrProtocolViolation
+		}
+		if len(protoLevel) > 0 && protoLevel[0] != V50 {
+			return nil, 0, ErrProtocolViolation
+		}
+	case PUBREL, SUBSCRIBE, UNSUBSCRIBE:
+		if flags != 0x02 {
+			return nil, 0, ErrProtocolViolation
+		}
+	case PUBLISH:
+		qos := (flags >> 1) & 0x03
+		dup := (flags & 0x08) != 0
+		if qos == 3 || (qos == 0 && dup) {
+			return nil, 0, ErrProtocolViolation
+		}
+	default:
+		return nil, 0, fmt.Errorf("%w: %d", ErrInvalidPacketType, packetType)
+	}
 
 	remLen, lenBytes, err := DecodeRemainingLength(buf[1:])
 	if err != nil {
@@ -25,6 +61,14 @@ func DecodePacket(buf []byte, protoLevel ...byte) (Packet, int, error) {
 	}
 
 	totalLen := 1 + lenBytes + remLen
+	if maxPacketSize > 0 && totalLen > maxPacketSize {
+		return nil, 0, ErrPacketTooLarge
+	}
+
+	if (packetType == PINGREQ || packetType == PINGRESP) && remLen != 0 {
+		return nil, 0, ErrProtocolViolation
+	}
+
 	if len(buf) < totalLen {
 		return nil, 0, nil // need more data
 	}

@@ -11,7 +11,8 @@ import (
 )
 
 var (
-	ErrCorruptRecord = errors.New("pipeline: corrupt record CRC mismatch")
+	ErrCorruptRecord     = errors.New("pipeline: corrupt record CRC mismatch")
+	ErrInvalidRecordSize = errors.New("pipeline: invalid record size")
 )
 
 // Zero-copy string to byte-slice helper (Go 1.20+)
@@ -30,6 +31,8 @@ func BytesToString(b []byte) string {
 // Record represents a single unified streaming event to be delivered to an external Sink.
 type Record struct {
 	ID        uint64            `json:"id"`
+	RuleID    string            `json:"rule_id,omitempty"`
+	BridgeID  string            `json:"bridge_id,omitempty"`
 	Topic     string            `json:"topic"`     // Original MQTT topic
 	Target    string            `json:"target"`    // Target topic / table in the sink (e.g. Kafka Topic)
 	Key       []byte            `json:"key"`       // Routing / Partition key (e.g. ClientID)
@@ -53,12 +56,19 @@ var recordPool = sync.Pool{
 func AcquireRecord() *Record {
 	r := recordPool.Get().(*Record)
 	r.ID = 0
+	r.RuleID = ""
+	r.BridgeID = ""
 	r.Topic = ""
 	r.Target = ""
 	r.Key = r.Key[:0]
 	r.Value = r.Value[:0]
+	r.Timestamp = time.Time{}
 	r.QoS = 0
-	clear(r.Headers)
+	if r.Headers == nil {
+		r.Headers = make(map[string]string, 4)
+	} else {
+		clear(r.Headers)
+	}
 	return r
 }
 
@@ -97,17 +107,25 @@ func releaseBuffer(b *[]byte) {
 func (r *Record) Encode(dest []byte) []byte {
 	topicBytes := StringToBytes(r.Topic)
 	targetBytes := StringToBytes(r.Target)
+	bridgeBytes := StringToBytes(r.BridgeID)
+	ruleBytes := StringToBytes(r.RuleID)
 
 	headersLen := 2
 	for k, v := range r.Headers {
 		headersLen += 2 + len(k) + 2 + len(v)
 	}
 
-	bodyLen := 8 + 8 + 1 + 2 + len(topicBytes) + 2 + len(targetBytes) + 4 + len(r.Key) + 4 + len(r.Value) + headersLen
+	bodyLen := 8 + 8 + 1 + 2 + len(topicBytes) + 2 + len(targetBytes) + 2 + len(bridgeBytes) + 2 + len(ruleBytes) + 4 + len(r.Key) + 4 + len(r.Value) + headersLen
 	totalLen := 4 + bodyLen + 4 // 4-byte len prefix + body + 4-byte CRC32
 
 	startIdx := len(dest)
-	dest = append(dest, make([]byte, totalLen)...)
+	if cap(dest)-startIdx >= totalLen {
+		dest = dest[:startIdx+totalLen]
+	} else {
+		grown := make([]byte, startIdx+totalLen)
+		copy(grown, dest)
+		dest = grown
+	}
 	buf := dest[startIdx:]
 
 	binary.BigEndian.PutUint32(buf[:4], uint32(bodyLen))
@@ -131,6 +149,16 @@ func (r *Record) Encode(dest []byte) []byte {
 	offset += 2
 	copy(buf[offset:], targetBytes)
 	offset += len(targetBytes)
+
+	binary.BigEndian.PutUint16(buf[offset:offset+2], uint16(len(bridgeBytes)))
+	offset += 2
+	copy(buf[offset:], bridgeBytes)
+	offset += len(bridgeBytes)
+
+	binary.BigEndian.PutUint16(buf[offset:offset+2], uint16(len(ruleBytes)))
+	offset += 2
+	copy(buf[offset:], ruleBytes)
+	offset += len(ruleBytes)
 
 	binary.BigEndian.PutUint32(buf[offset:offset+4], uint32(len(r.Key)))
 	offset += 4
@@ -173,7 +201,7 @@ func DecodeRecord(r io.Reader) (*Record, int, error) {
 	}
 	bodyLen := int(binary.BigEndian.Uint32(lenBuf[:]))
 	if bodyLen <= 0 || bodyLen > 64*1024*1024 { // max 64MB single record sanity check
-		return nil, 4, errors.New("pipeline: invalid record size")
+		return nil, 4, ErrInvalidRecordSize
 	}
 
 	data := make([]byte, bodyLen+4) // body + CRC32
@@ -185,6 +213,11 @@ func DecodeRecord(r io.Reader) (*Record, int, error) {
 	actualCRC := crc32.ChecksumIEEE(data[:bodyLen])
 	if expectedCRC != actualCRC {
 		return nil, 4 + bodyLen + 4, ErrCorruptRecord
+	}
+
+	totalBytes := 4 + bodyLen + 4
+	if bodyLen < 8+8+1+2+2+2+2+4+4+2 {
+		return nil, totalBytes, ErrCorruptRecord
 	}
 
 	rec := &Record{}
@@ -202,16 +235,45 @@ func DecodeRecord(r io.Reader) (*Record, int, error) {
 
 	topLen := int(binary.BigEndian.Uint16(data[offset : offset+2]))
 	offset += 2
+	if offset+topLen+2 > bodyLen {
+		return nil, totalBytes, ErrCorruptRecord
+	}
 	rec.Topic = string(data[offset : offset+topLen])
 	offset += topLen
 
 	tgtLen := int(binary.BigEndian.Uint16(data[offset : offset+2]))
 	offset += 2
+	if offset+tgtLen+2 > bodyLen {
+		return nil, totalBytes, ErrCorruptRecord
+	}
 	rec.Target = string(data[offset : offset+tgtLen])
 	offset += tgtLen
 
+	bridgeLen := int(binary.BigEndian.Uint16(data[offset : offset+2]))
+	offset += 2
+	if offset+bridgeLen+2 > bodyLen {
+		return nil, totalBytes, ErrCorruptRecord
+	}
+	if bridgeLen > 0 {
+		rec.BridgeID = string(data[offset : offset+bridgeLen])
+		offset += bridgeLen
+	}
+
+	ruleLen := int(binary.BigEndian.Uint16(data[offset : offset+2]))
+	offset += 2
+	if offset+ruleLen+4 > bodyLen {
+		return nil, totalBytes, ErrCorruptRecord
+	}
+	if ruleLen > 0 {
+		rec.RuleID = string(data[offset : offset+ruleLen])
+		offset += ruleLen
+	}
+
 	keyLen := int(binary.BigEndian.Uint32(data[offset : offset+4]))
 	offset += 4
+	if keyLen < 0 || offset+keyLen+4 > bodyLen {
+		return nil, totalBytes, ErrCorruptRecord
+	}
 	if keyLen > 0 {
 		rec.Key = make([]byte, keyLen)
 		copy(rec.Key, data[offset:offset+keyLen])
@@ -220,6 +282,9 @@ func DecodeRecord(r io.Reader) (*Record, int, error) {
 
 	valLen := int(binary.BigEndian.Uint32(data[offset : offset+4]))
 	offset += 4
+	if valLen < 0 || offset+valLen+2 > bodyLen {
+		return nil, totalBytes, ErrCorruptRecord
+	}
 	if valLen > 0 {
 		rec.Value = make([]byte, valLen)
 		copy(rec.Value, data[offset:offset+valLen])
@@ -231,13 +296,22 @@ func DecodeRecord(r io.Reader) (*Record, int, error) {
 	if hCount > 0 {
 		rec.Headers = make(map[string]string, hCount)
 		for i := 0; i < hCount; i++ {
+			if offset+2 > bodyLen {
+				return nil, totalBytes, ErrCorruptRecord
+			}
 			kLen := int(binary.BigEndian.Uint16(data[offset : offset+2]))
 			offset += 2
+			if offset+kLen+2 > bodyLen {
+				return nil, totalBytes, ErrCorruptRecord
+			}
 			k := string(data[offset : offset+kLen])
 			offset += kLen
 
 			vLen := int(binary.BigEndian.Uint16(data[offset : offset+2]))
 			offset += 2
+			if offset+vLen > bodyLen {
+				return nil, totalBytes, ErrCorruptRecord
+			}
 			v := string(data[offset : offset+vLen])
 			offset += vLen
 
@@ -245,6 +319,5 @@ func DecodeRecord(r io.Reader) (*Record, int, error) {
 		}
 	}
 
-	totalBytes := 4 + bodyLen + 4
 	return rec, totalBytes, nil
 }

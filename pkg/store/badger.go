@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,9 +14,11 @@ import (
 
 // BadgerStore implements MessageStore on top of BadgerDB for crash-resilient persistence.
 type BadgerStore struct {
-	db     *badger.DB
-	seq    uint64
-	stopGC chan struct{}
+	db        *badger.DB
+	seq       uint64
+	stopGC    chan struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewBadgerStore opens or creates a BadgerDB at the specified directory.
@@ -33,11 +36,31 @@ func NewBadgerStore(dir string) (*BadgerStore, error) {
 		db:     db,
 		stopGC: make(chan struct{}),
 	}
+	bs.initSeq()
 
 	// Start background ValueLog GC ticker (every 10 minutes)
 	go bs.startGCLoop()
 
 	return bs, nil
+}
+
+func (b *BadgerStore) initSeq() {
+	maxSeq := uint64(time.Now().UnixNano())
+	prefix := []byte("off:")
+	_ = b.db.View(func(txn *badger.Txn) error {
+		itOpts := badger.DefaultIteratorOptions
+		itOpts.PrefetchValues = false
+		it := txn.NewIterator(itOpts)
+		defer it.Close()
+
+		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			if s, ok := parseOfflineSeq(it.Item().Key()); ok && s > maxSeq {
+				maxSeq = s
+			}
+		}
+		return nil
+	})
+	atomic.StoreUint64(&b.seq, maxSeq)
 }
 
 func (b *BadgerStore) startGCLoop() {
@@ -59,6 +82,9 @@ func (b *BadgerStore) startGCLoop() {
 }
 
 func (b *BadgerStore) SetRetained(topic string, msg *protocol.PublishPacket) error {
+	if msg == nil {
+		return nil
+	}
 	stored := StoredMessage{
 		Topic:      msg.Topic,
 		Payload:    msg.Payload,
@@ -66,6 +92,7 @@ func (b *BadgerStore) SetRetained(topic string, msg *protocol.PublishPacket) err
 		Retain:     msg.Retain,
 		PacketID:   msg.PacketID,
 		Properties: msg.Properties,
+		SavedAt:    time.Now().Unix(),
 	}
 	data, err := json.Marshal(stored)
 	if err != nil {
@@ -81,6 +108,8 @@ func (b *BadgerStore) SetRetained(topic string, msg *protocol.PublishPacket) err
 func (b *BadgerStore) GetRetained(topic string) (*protocol.PublishPacket, error) {
 	key := []byte(fmt.Sprintf("ret:%s", topic))
 	var pkt *protocol.PublishPacket
+	expired := false
+	now := time.Now().Unix()
 
 	err := b.db.View(func(txn *badger.Txn) error {
 		item, err := txn.Get(key)
@@ -96,18 +125,26 @@ func (b *BadgerStore) GetRetained(topic string) (*protocol.PublishPacket, error)
 			if err := json.Unmarshal(val, &stored); err != nil {
 				return err
 			}
-			pkt = &protocol.PublishPacket{
-				Topic:    stored.Topic,
-				Payload:  stored.Payload,
-				QoS:      stored.QoS,
-				Retain:   stored.Retain,
-				PacketID: stored.PacketID,
+			p, valid := FilterAndDecrementExpiry(&stored, now)
+			if !valid {
+				expired = true
+				return nil
 			}
+			pkt = p
 			return nil
 		})
 	})
+	if err != nil {
+		return nil, err
+	}
+	if expired {
+		_ = b.db.Update(func(txn *badger.Txn) error {
+			return txn.Delete(key)
+		})
+		return nil, nil
+	}
 
-	return pkt, err
+	return pkt, nil
 }
 
 func (b *BadgerStore) DeleteRetained(topic string) error {
@@ -119,7 +156,9 @@ func (b *BadgerStore) DeleteRetained(topic string) error {
 
 func (b *BadgerStore) GetAllRetained() ([]*protocol.PublishPacket, error) {
 	var result []*protocol.PublishPacket
+	var expiredKeys [][]byte
 	prefix := []byte("ret:")
+	now := time.Now().Unix()
 
 	err := b.db.View(func(txn *badger.Txn) error {
 		it := txn.NewIterator(badger.DefaultIteratorOptions)
@@ -130,30 +169,45 @@ func (b *BadgerStore) GetAllRetained() ([]*protocol.PublishPacket, error) {
 			_ = item.Value(func(val []byte) error {
 				var stored StoredMessage
 				if err := json.Unmarshal(val, &stored); err == nil {
-					result = append(result, &protocol.PublishPacket{
-						Topic:    stored.Topic,
-						Payload:  stored.Payload,
-						QoS:      stored.QoS,
-						Retain:   stored.Retain,
-						PacketID: stored.PacketID,
-					})
+					if pkt, valid := FilterAndDecrementExpiry(&stored, now); valid {
+						result = append(result, pkt)
+					} else {
+						expiredKeys = append(expiredKeys, item.KeyCopy(nil))
+					}
 				}
 				return nil
 			})
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
 
-	return result, err
+	if len(expiredKeys) > 0 {
+		_ = b.db.Update(func(txn *badger.Txn) error {
+			for _, k := range expiredKeys {
+				_ = txn.Delete(k)
+			}
+			return nil
+		})
+	}
+
+	return result, nil
 }
 
 func (b *BadgerStore) StoreOffline(clientID string, msg *protocol.PublishPacket) error {
+	if msg == nil {
+		return nil
+	}
 	stored := StoredMessage{
-		Topic:    msg.Topic,
-		Payload:  msg.Payload,
-		QoS:      msg.QoS,
-		Retain:   msg.Retain,
-		PacketID: msg.PacketID,
+		Topic:      msg.Topic,
+		Payload:    msg.Payload,
+		QoS:        msg.QoS,
+		Retain:     msg.Retain,
+		PacketID:   msg.PacketID,
+		Properties: msg.Properties,
+		SavedAt:    time.Now().Unix(),
 	}
 	data, err := json.Marshal(stored)
 	if err != nil {
@@ -161,7 +215,7 @@ func (b *BadgerStore) StoreOffline(clientID string, msg *protocol.PublishPacket)
 	}
 
 	seq := atomic.AddUint64(&b.seq, 1)
-	key := []byte(fmt.Sprintf("off:%s:%020d_%010d", clientID, time.Now().UnixNano(), seq))
+	key := offlineKey(clientID, seq)
 	return b.db.Update(func(txn *badger.Txn) error {
 		return txn.Set(key, data)
 	})
@@ -169,7 +223,8 @@ func (b *BadgerStore) StoreOffline(clientID string, msg *protocol.PublishPacket)
 
 func (b *BadgerStore) FetchOffline(clientID string) ([]*protocol.PublishPacket, error) {
 	var result []*protocol.PublishPacket
-	prefix := []byte(fmt.Sprintf("off:%s:", clientID))
+	prefix := offlinePrefix(clientID)
+	now := time.Now().Unix()
 
 	err := b.db.Update(func(txn *badger.Txn) error {
 		it := txn.NewIterator(badger.DefaultIteratorOptions)
@@ -184,13 +239,9 @@ func (b *BadgerStore) FetchOffline(clientID string) ([]*protocol.PublishPacket, 
 			_ = item.Value(func(val []byte) error {
 				var stored StoredMessage
 				if err := json.Unmarshal(val, &stored); err == nil {
-					result = append(result, &protocol.PublishPacket{
-						Topic:    stored.Topic,
-						Payload:  stored.Payload,
-						QoS:      stored.QoS,
-						Retain:   stored.Retain,
-						PacketID: stored.PacketID,
-					})
+					if pkt, valid := FilterAndDecrementExpiry(&stored, now); valid {
+						result = append(result, pkt)
+					}
 				}
 				return nil
 			})
@@ -206,7 +257,7 @@ func (b *BadgerStore) FetchOffline(clientID string) ([]*protocol.PublishPacket, 
 }
 
 func (b *BadgerStore) ClearOffline(clientID string) error {
-	prefix := []byte(fmt.Sprintf("off:%s:", clientID))
+	prefix := offlinePrefix(clientID)
 	return b.db.Update(func(txn *badger.Txn) error {
 		it := txn.NewIterator(badger.DefaultIteratorOptions)
 		defer it.Close()
@@ -223,7 +274,51 @@ func (b *BadgerStore) ClearOffline(clientID string) error {
 	})
 }
 
+func (b *BadgerStore) SaveSession(sess *PersistedSession) error {
+	if sess == nil {
+		return nil
+	}
+	data, err := json.Marshal(sess)
+	if err != nil {
+		return err
+	}
+	return b.db.Update(func(txn *badger.Txn) error {
+		return txn.Set(sessionKey(sess.ClientID), data)
+	})
+}
+
+func (b *BadgerStore) DeleteSession(clientID string) error {
+	return b.db.Update(func(txn *badger.Txn) error {
+		return txn.Delete(sessionKey(clientID))
+	})
+}
+
+func (b *BadgerStore) LoadAllSessions() ([]*PersistedSession, error) {
+	var res []*PersistedSession
+	prefix := []byte("sess:")
+
+	err := b.db.View(func(txn *badger.Txn) error {
+		it := txn.NewIterator(badger.DefaultIteratorOptions)
+		defer it.Close()
+
+		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			_ = it.Item().Value(func(val []byte) error {
+				var sess PersistedSession
+				if err := json.Unmarshal(val, &sess); err == nil {
+					res = append(res, &sess)
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	return res, err
+}
+
 func (b *BadgerStore) Close() error {
-	close(b.stopGC)
-	return b.db.Close()
+	b.closeOnce.Do(func() {
+		close(b.stopGC)
+		b.closeErr = b.db.Close()
+	})
+	return b.closeErr
 }

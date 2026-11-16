@@ -63,10 +63,58 @@ func subscribeTopic(conn net.Conn, topic string, qos byte) error {
 	return nil
 }
 
+// readPublishStream reads MQTT packets from a TCP stream, preserving residual unread bytes across reads,
+// decoding all coalesced packets, replying PUBACK for QoS 1 deliveries, and invoking onPublish for each PUBLISH.
+func readPublishStream(conn net.Conn, readBufSize int, onPublish func(pub *protocol.PublishPacket)) {
+	if readBufSize <= 0 {
+		readBufSize = 16384
+	}
+	readBuf := make([]byte, readBufSize)
+	var streamBuf []byte
+
+	for {
+		n, err := conn.Read(readBuf)
+		if n > 0 {
+			streamBuf = append(streamBuf, readBuf[:n]...)
+			offset := 0
+			for offset < len(streamBuf) {
+				pkt, consumed, decErr := protocol.DecodePacket(streamBuf[offset:])
+				if decErr != nil {
+					return
+				}
+				if consumed == 0 || pkt == nil {
+					break
+				}
+				offset += consumed
+
+				if pub, ok := pkt.(*protocol.PublishPacket); ok {
+					if pub.QoS == protocol.QoS1 {
+						ack := [4]byte{0x40, 0x02, byte(pub.PacketID >> 8), byte(pub.PacketID & 0xFF)}
+						if _, writeErr := conn.Write(ack[:]); writeErr != nil {
+							return
+						}
+					}
+					onPublish(pub)
+				}
+			}
+			if offset > 0 {
+				rem := copy(streamBuf, streamBuf[offset:])
+				streamBuf = streamBuf[:rem]
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
 // -----------------------------------------------------------------------------
 // Scenario 1: Fan-Out Broadcast (1-to-N 广播风暴)
 // -----------------------------------------------------------------------------
 func RunFanout(brokerAddr string, subCount int, pubRate int, durationSec int, localIPs []string) {
+	if pubRate <= 0 {
+		pubRate = 100
+	}
 	log.Printf("[Fan-Out 广播压测] 启动 %d 个订阅者监听 'bench/fanout'，发布频率: %d msg/s，持续: %d 秒",
 		subCount, pubRate, durationSec)
 
@@ -102,25 +150,14 @@ func RunFanout(brokerAddr string, subCount int, pubRate int, durationSec int, lo
 			atomic.AddInt64(&stats.Active, 1)
 			atomic.AddInt64(&readyCount, 1)
 
-			// Reader loop
-			buf := make([]byte, 4096)
-			for {
-				n, err := conn.Read(buf)
-				if err != nil {
-					return
+			readPublishStream(conn, 16384, func(pub *protocol.PublishPacket) {
+				if len(pub.Payload) >= 8 {
+					sentNanos := int64(binary.BigEndian.Uint64(pub.Payload[:8]))
+					diff := time.Duration(time.Now().UnixNano() - sentNanos)
+					lat.Record(diff)
 				}
-				// Parse incoming publish packet
-				pkt, _, err := protocol.DecodePacket(buf[:n])
-				if err == nil && pkt != nil && pkt.Type() == protocol.PUBLISH {
-					pub := pkt.(*protocol.PublishPacket)
-					if len(pub.Payload) >= 8 {
-						sentNanos := int64(binary.BigEndian.Uint64(pub.Payload[:8]))
-						diff := time.Duration(time.Now().UnixNano() - sentNanos)
-						lat.Record(diff)
-					}
-					atomic.AddInt64(&stats.PubRecv, 1)
-				}
-			}
+				atomic.AddInt64(&stats.PubRecv, 1)
+			})
 		}(cid, localIP)
 	}
 
@@ -186,6 +223,9 @@ func RunFanout(brokerAddr string, subCount int, pubRate int, durationSec int, lo
 // Scenario 2: N-to-N Telemetry (海量设备遥测并发上报与通配符聚合)
 // -----------------------------------------------------------------------------
 func RunTelemetry(brokerAddr string, deviceCount int, msgRatePerDev int, durationSec int, localIPs []string) {
+	if msgRatePerDev <= 0 {
+		msgRatePerDev = 10
+	}
 	log.Printf("[遥测并发上报压测] 启动 %d 台虚拟设备，各自上报独立主题 'devices/{id}/data'，持续: %d 秒",
 		deviceCount, durationSec)
 
@@ -203,22 +243,13 @@ func RunTelemetry(brokerAddr string, deviceCount int, msgRatePerDev int, duratio
 	}
 
 	go func() {
-		buf := make([]byte, 16384)
-		for {
-			n, err := collectorConn.Read(buf)
-			if err != nil {
-				return
+		readPublishStream(collectorConn, 32768, func(pub *protocol.PublishPacket) {
+			if len(pub.Payload) >= 8 {
+				sent := int64(binary.BigEndian.Uint64(pub.Payload[:8]))
+				lat.Record(time.Duration(time.Now().UnixNano() - sent))
 			}
-			pkt, _, err := protocol.DecodePacket(buf[:n])
-			if err == nil && pkt != nil && pkt.Type() == protocol.PUBLISH {
-				pub := pkt.(*protocol.PublishPacket)
-				if len(pub.Payload) >= 8 {
-					sent := int64(binary.BigEndian.Uint64(pub.Payload[:8]))
-					lat.Record(time.Duration(time.Now().UnixNano() - sent))
-				}
-				atomic.AddInt64(&stats.PubRecv, 1)
-			}
-		}
+			atomic.AddInt64(&stats.PubRecv, 1)
+		})
 	}()
 
 	// 2. Spawn device publishers
@@ -313,17 +344,9 @@ func RunSharedSub(brokerAddr string, workerCount int, totalMsgs int) {
 
 			_ = subscribeTopic(conn, "$share/workers/jobs/+", 0)
 
-			buf := make([]byte, 4096)
-			for {
-				n, err := conn.Read(buf)
-				if err != nil {
-					return
-				}
-				pkt, _, _ := protocol.DecodePacket(buf[:n])
-				if pkt != nil && pkt.Type() == protocol.PUBLISH {
-					atomic.AddInt64(&workerCounts[idx], 1)
-				}
-			}
+			readPublishStream(conn, 16384, func(pub *protocol.PublishPacket) {
+				atomic.AddInt64(&workerCounts[idx], 1)
+			})
 		}(cid, workerIdx)
 	}
 
@@ -675,6 +698,10 @@ func RunSpeed200K(brokerAddr string, totalMessages int, pubCount, subCount, batc
 
 			var streamBuf []byte
 			readBuf := make([]byte, 262144)
+			var ackWriter *bufio.Writer
+			if qos > 0 {
+				ackWriter = bufio.NewWriterSize(conn, 65536)
+			}
 
 			go func() {
 				<-doneCh
@@ -701,9 +728,11 @@ func RunSpeed200K(brokerAddr string, totalMessages int, pubCount, subCount, batc
 					remLen := 0
 					offset := 1
 					malformed := false
+					incomplete := false
 
 					for {
 						if offset >= len(remBuf) {
+							incomplete = true
 							break // wait for more stream bytes
 						}
 						digit := remBuf[offset]
@@ -719,6 +748,9 @@ func RunSpeed200K(brokerAddr string, totalMessages int, pubCount, subCount, batc
 						}
 					}
 
+					if incomplete {
+						break
+					}
 					if malformed {
 						consumedTotal++
 						continue
@@ -732,8 +764,22 @@ func RunSpeed200K(brokerAddr string, totalMessages int, pubCount, subCount, batc
 					pktType := remBuf[0] >> 4
 					if pktType == protocol.PUBLISH {
 						atomic.AddInt64(&totalRecv, 1)
+						if ackWriter != nil {
+							pubQoS := (remBuf[0] >> 1) & 0x03
+							if pubQoS == protocol.QoS1 && offset+2 <= totalLen {
+								topicLen := int(binary.BigEndian.Uint16(remBuf[offset : offset+2]))
+								pidPos := offset + 2 + topicLen
+								if pidPos+2 <= totalLen {
+									ack := [4]byte{0x40, 0x02, remBuf[pidPos], remBuf[pidPos+1]}
+									_, _ = ackWriter.Write(ack[:])
+								}
+							}
+						}
 					}
 					consumedTotal += totalLen
+				}
+				if ackWriter != nil && ackWriter.Buffered() > 0 {
+					_ = ackWriter.Flush()
 				}
 				if consumedTotal > 0 {
 					rem := copy(streamBuf, streamBuf[consumedTotal:])
@@ -783,25 +829,83 @@ func RunSpeed200K(brokerAddr string, totalMessages int, pubCount, subCount, batc
 			if err != nil {
 				log.Fatalf("Publisher %s connect error: %v", cid, err)
 			}
-			defer conn.Close()
+			go func() {
+				<-doneCh
+				_ = conn.Close()
+			}()
+
+			var writeMu sync.Mutex
+			if qos > 0 {
+				// Drain PUBACK / PUBREC / PUBCOMP so TCP receive buffers do not stall at high throughput.
+				go func() {
+					readBuf := make([]byte, 65536)
+					var ackStream []byte
+					for {
+						n, readErr := conn.Read(readBuf)
+						if n > 0 {
+							ackStream = append(ackStream, readBuf[:n]...)
+							offset := 0
+							for offset < len(ackStream) {
+								pkt, consumed, decErr := protocol.DecodePacket(ackStream[offset:])
+								if decErr != nil {
+									return
+								}
+								if consumed == 0 || pkt == nil {
+									break
+								}
+								offset += consumed
+								if pkt.Type() == protocol.PUBREC {
+									pubrec := pkt.(*protocol.PubrecPacket)
+									pubrel := [4]byte{0x62, 0x02, byte(pubrec.PacketID >> 8), byte(pubrec.PacketID & 0xFF)}
+									writeMu.Lock()
+									_, _ = conn.Write(pubrel[:])
+									writeMu.Unlock()
+								}
+							}
+							if offset > 0 {
+								rem := copy(ackStream, ackStream[offset:])
+								ackStream = ackStream[:rem]
+							}
+						}
+						if readErr != nil {
+							return
+						}
+					}
+				}()
+			}
 
 			bufWriter := bufio.NewWriterSize(conn, 262144)
 
 			pubPkt := &protocol.PublishPacket{
-				Topic:   pubTopic,
-				Payload: payload,
-				QoS:     qos,
+				Topic:    pubTopic,
+				Payload:  payload,
+				QoS:      qos,
+				PacketID: 1,
 			}
 			encoded, _ := pubPkt.Encode()
+			pidOffset := len(encoded) - len(payload) - 2
 
 			for m := 0; m < msgsPerPub; m++ {
-				_, _ = bufWriter.Write(encoded)
-				if (m+1)%batchSize == 0 {
-					_ = bufWriter.Flush()
+				if qos > 0 {
+					pktID := uint16((m % 65535) + 1)
+					binary.BigEndian.PutUint16(encoded[pidOffset:pidOffset+2], pktID)
+					writeMu.Lock()
+					_, _ = bufWriter.Write(encoded)
+					if (m+1)%batchSize == 0 {
+						_ = bufWriter.Flush()
+					}
+					writeMu.Unlock()
+				} else {
+					_, _ = bufWriter.Write(encoded)
+					if (m+1)%batchSize == 0 {
+						_ = bufWriter.Flush()
+					}
 				}
 				atomic.AddInt64(&totalSent, 1)
 			}
+			writeMu.Lock()
 			_ = bufWriter.Flush()
+			writeMu.Unlock()
 		}(pubID, topic)
 	}
 

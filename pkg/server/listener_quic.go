@@ -42,13 +42,14 @@ type QUICConfig struct {
 // QUICListener implements TransportListener for MQTT over QUIC (RFC 9000 over UDP).
 type QUICListener struct {
 	cfg        QUICConfig
-	tlsConfig  *tls.Config
-	quicConfig *quic.Config
-	listener   *quic.Listener
-	dispatcher PacketDispatcher
-	stopCh     chan struct{}
-	closeOnce  sync.Once
-	wg         sync.WaitGroup
+	tlsConfig   *tls.Config
+	quicConfig  *quic.Config
+	listener    *quic.Listener
+	dispatcher  PacketDispatcher
+	stopCh      chan struct{}
+	closeOnce   sync.Once
+	wg          sync.WaitGroup
+	activeConns sync.Map // *quic.Conn -> struct{}
 }
 
 // NewQUICListener creates a new QUIC UDP transport listener.
@@ -145,6 +146,12 @@ func (ql *QUICListener) Stop(ctx context.Context) error {
 		if ql.listener != nil {
 			_ = ql.listener.Close()
 		}
+		ql.activeConns.Range(func(k, _ any) bool {
+			if sess, ok := k.(*quic.Conn); ok {
+				_ = sess.CloseWithError(0, "server shutting down")
+			}
+			return true
+		})
 	})
 
 	done := make(chan struct{})
@@ -161,6 +168,20 @@ func (ql *QUICListener) Stop(ctx context.Context) error {
 	}
 }
 
+func (ql *QUICListener) handshakeTimeout() time.Duration {
+	if srv, ok := ql.dispatcher.(*Server); ok && srv.cfg.HandshakeTimeout > 0 {
+		return srv.cfg.HandshakeTimeout
+	}
+	return defaultHandshakeTimeout
+}
+
+func (ql *QUICListener) maxInboundSize(ctx *ConnContext) int {
+	if srv, ok := ql.dispatcher.(*Server); ok {
+		return srv.maxInboundSize(ctx)
+	}
+	return protocol.DefaultMaxPacketSize
+}
+
 func (ql *QUICListener) acceptLoop() {
 	defer ql.wg.Done()
 
@@ -172,7 +193,12 @@ func (ql *QUICListener) acceptLoop() {
 				return
 			default:
 				log.Printf("[QUIC] Accept error: %v", err)
-				return
+				select {
+				case <-ql.stopCh:
+					return
+				case <-time.After(10 * time.Millisecond):
+					continue
+				}
 			}
 		}
 
@@ -185,39 +211,69 @@ func (ql *QUICListener) acceptLoop() {
 }
 
 func (ql *QUICListener) handleConnection(sess *quic.Conn) {
+	ql.activeConns.Store(sess, struct{}{})
+	defer ql.activeConns.Delete(sess)
+
 	// Loop to accept streams.
 	// In Single-Stream mode: first bidirectional stream carries all MQTT packets.
 	// In Multi-Stream mode: additional streams (e.g. data streams) share the same connection context.
-	var connCtx *ConnContext
+	connCtx := NewConnContext()
+	connCtx.Transport = "quic"
+	if srv, ok := ql.dispatcher.(*Server); ok {
+		srv.metrics.IncConnActive("quic")
+		connCtx.connCounted.Store(true)
+	}
+
 	var mainConn *quicClientConn
+	var streamWG sync.WaitGroup
+	var connErr error
+
+	defer func() {
+		if mainConn != nil {
+			_ = mainConn.Close()
+		} else {
+			_ = sess.CloseWithError(0, "connection closed")
+		}
+		streamWG.Wait()
+		ql.dispatcher.OnConnClosed(connCtx, sess.RemoteAddr().String(), connErr)
+	}()
+
+	hsTimeout := ql.handshakeTimeout()
+	firstStream := true
 
 	for {
-		stream, err := sess.AcceptStream(context.Background())
+		var acceptCtx context.Context
+		var cancel context.CancelFunc
+		if firstStream && !connCtx.IsAuthed() {
+			acceptCtx, cancel = context.WithTimeout(context.Background(), hsTimeout)
+		} else {
+			acceptCtx = context.Background()
+		}
+
+		stream, err := sess.AcceptStream(acceptCtx)
+		if cancel != nil {
+			cancel()
+		}
 		if err != nil {
-			// Connection closed or timed out
-			if mainConn != nil && connCtx != nil {
-				ql.dispatcher.OnConnClosed(connCtx, mainConn.RemoteAddr().String(), err)
-				_ = mainConn.Close()
-			}
+			connErr = err
 			return
 		}
 
-		if connCtx == nil {
+		if firstStream {
+			firstStream = false
 			// Stream 0: Initial Control Stream
-			connCtx = NewConnContext()
-			connCtx.Transport = "quic"
 			mainConn = NewQUICClientConn(sess, stream)
-			ql.wg.Add(1)
+			streamWG.Add(1)
 			go func(c *quicClientConn, ctx *ConnContext) {
-				defer ql.wg.Done()
+				defer streamWG.Done()
 				ql.handleStream(c, ctx)
 			}(mainConn, connCtx)
 		} else {
 			// Stream 1..N: Data Streams sharing existing session context
 			streamConn := NewQUICClientConn(sess, stream)
-			ql.wg.Add(1)
+			streamWG.Add(1)
 			go func(c *quicClientConn, ctx *ConnContext) {
-				defer ql.wg.Done()
+				defer streamWG.Done()
 				ql.handleStream(c, ctx)
 			}(streamConn, connCtx)
 		}
@@ -226,7 +282,9 @@ func (ql *QUICListener) handleConnection(sess *quic.Conn) {
 
 func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContext) {
 	defer func() {
+		clientConn.mu.Lock()
 		_ = clientConn.Stream().Close()
+		clientConn.mu.Unlock()
 	}()
 
 	bufPtr := quicBufferPool.Get().(*[]byte)
@@ -234,6 +292,7 @@ func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContex
 
 	rawBuf := *bufPtr
 	var readBuf []byte
+	hsTimeout := ql.handshakeTimeout()
 
 	for {
 		select {
@@ -244,15 +303,19 @@ func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContex
 		default:
 		}
 
-		if ctx.KeepAlive > 0 {
+		if !ctx.IsAuthed() {
+			_ = clientConn.Stream().SetReadDeadline(time.Now().Add(hsTimeout))
+		} else if ctx.KeepAlive > 0 {
 			timeout := (ctx.KeepAlive * 3) / 2
 			_ = clientConn.Stream().SetReadDeadline(time.Now().Add(timeout))
+		} else {
+			_ = clientConn.Stream().SetReadDeadline(time.Time{})
 		}
 
 		n, err := clientConn.Stream().Read(rawBuf)
 		if err != nil {
-			if err != io.EOF && !errors.Is(err, net.ErrClosed) {
-				ql.dispatcher.OnConnClosed(ctx, clientConn.RemoteAddr().String(), err)
+			if (!ctx.IsAuthed() && !errors.Is(err, net.ErrClosed)) || (err != io.EOF && !errors.Is(err, net.ErrClosed)) {
+				_ = clientConn.Close()
 			}
 			return
 		}
@@ -260,18 +323,30 @@ func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContex
 			continue
 		}
 
-		ctx.LastActive = time.Now()
+		ctx.Touch()
+		maxIn := ql.maxInboundSize(ctx)
+		if len(readBuf)+n > maxIn*2 {
+			log.Printf("[QUIC] Client %s exceeded max inbound buffer %d", clientConn.RemoteAddr(), maxIn)
+			_ = clientConn.Close()
+			return
+		}
 		readBuf = append(readBuf, rawBuf[:n]...)
 
 		offset := 0
 		for offset < len(readBuf) {
-			pkt, consumed, err := protocol.DecodePacket(readBuf[offset:], ctx.ProtocolLevel)
+			curMaxIn := ql.maxInboundSize(ctx)
+			pkt, consumed, err := protocol.DecodePacketLimit(readBuf[offset:], curMaxIn, ctx.ProtocolLevel)
 			if err != nil {
 				log.Printf("[QUIC] Packet decode error from %s: %v", clientConn.RemoteAddr(), err)
 				_ = clientConn.Close()
 				return
 			}
 			if consumed == 0 || pkt == nil {
+				if len(readBuf[offset:]) > curMaxIn {
+					log.Printf("[QUIC] Packet from %s exceeded max inbound size %d", clientConn.RemoteAddr(), curMaxIn)
+					_ = clientConn.Close()
+					return
+				}
 				break
 			}
 			offset += consumed
@@ -284,7 +359,13 @@ func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContex
 		}
 
 		if offset > 0 {
-			readBuf = readBuf[offset:]
+			remaining := len(readBuf) - offset
+			if remaining == 0 {
+				readBuf = readBuf[:0]
+			} else {
+				copy(readBuf, readBuf[offset:])
+				readBuf = readBuf[:remaining]
+			}
 		}
 	}
 }
@@ -303,7 +384,7 @@ func generateSelfSignedQUICCert() (tls.Certificate, error) {
 			Organization: []string{"MQTT Broker QUIC"},
 		},
 		NotBefore:             time.Now().Add(-1 * time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
+		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
 		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,

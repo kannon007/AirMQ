@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"mqtt/pkg/protocol"
 )
@@ -98,5 +99,137 @@ func TestPebbleStoreRetainedAndOffline(t *testing.T) {
 	fetchedAgain, err := store.FetchOffline(clientID)
 	if err != nil || len(fetchedAgain) != 0 {
 		t.Fatalf("Expected empty fetchedAgain, got %d", len(fetchedAgain))
+	}
+}
+
+func TestPebbleStore_PrefixCollisionExpirySessionsAndDoubleClose(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "pebble_adv_test_*")
+	if err != nil {
+		t.Fatalf("Failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	dbPath := filepath.Join(tempDir, "pebble_data")
+	s, err := NewPebbleStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewPebbleStore failed: %v", err)
+	}
+
+	// 1. ClientID prefix collision: dev:1 vs dev:1:sensor
+	if err := s.StoreOffline("dev:1", &protocol.PublishPacket{Topic: "t1", Payload: []byte("m1"), QoS: 1}); err != nil {
+		t.Fatalf("StoreOffline dev:1 failed: %v", err)
+	}
+	if err := s.StoreOffline("dev:1:sensor", &protocol.PublishPacket{Topic: "t2", Payload: []byte("m2"), QoS: 1}); err != nil {
+		t.Fatalf("StoreOffline dev:1:sensor failed: %v", err)
+	}
+
+	gotDev1, err := s.FetchOffline("dev:1")
+	if err != nil || len(gotDev1) != 1 || string(gotDev1[0].Payload) != "m1" {
+		t.Fatalf("dev:1 offline mismatch: err=%v, got=%+v", err, gotDev1)
+	}
+	gotSensor, err := s.FetchOffline("dev:1:sensor")
+	if err != nil || len(gotSensor) != 1 || string(gotSensor[0].Payload) != "m2" {
+		t.Fatalf("dev:1:sensor offline mismatch (collision!): err=%v, got=%+v", err, gotSensor)
+	}
+
+	// 2. V5 Properties & MessageExpiryInterval
+	expShort := uint32(1)
+	expLong := uint32(10)
+	if err := s.SetRetained("exp/short", &protocol.PublishPacket{
+		Topic: "exp/short", Payload: []byte("gone"), QoS: 1, Retain: true,
+		Properties: &protocol.Properties{MessageExpiryInterval: &expShort},
+	}); err != nil {
+		t.Fatalf("SetRetained short failed: %v", err)
+	}
+	if err := s.SetRetained("exp/long", &protocol.PublishPacket{
+		Topic: "exp/long", Payload: []byte("keep"), QoS: 1, Retain: true,
+		Properties: &protocol.Properties{
+			MessageExpiryInterval: &expLong,
+			ContentType:           "application/json",
+		},
+	}); err != nil {
+		t.Fatalf("SetRetained long failed: %v", err)
+	}
+	if err := s.StoreOffline("exp-client", &protocol.PublishPacket{
+		Topic: "exp/off", Payload: []byte("off-gone"), QoS: 1,
+		Properties: &protocol.Properties{MessageExpiryInterval: &expShort},
+	}); err != nil {
+		t.Fatalf("StoreOffline expired failed: %v", err)
+	}
+
+	time.Sleep(2100 * time.Millisecond)
+
+	if got, err := s.GetRetained("exp/short"); err != nil || got != nil {
+		t.Fatalf("expected exp/short to be expired and nil, got=%+v, err=%v", got, err)
+	}
+	gotLong, err := s.GetRetained("exp/long")
+	if err != nil || gotLong == nil || gotLong.Properties == nil || gotLong.Properties.MessageExpiryInterval == nil {
+		t.Fatalf("expected exp/long to remain with properties, got=%+v, err=%v", gotLong, err)
+	}
+	if *gotLong.Properties.MessageExpiryInterval >= 10 {
+		t.Fatalf("expected decremented MessageExpiryInterval < 10, got %d", *gotLong.Properties.MessageExpiryInterval)
+	}
+	allRet, err := s.GetAllRetained()
+	if err != nil || len(allRet) != 1 || allRet[0].Topic != "exp/long" {
+		t.Fatalf("expected only exp/long in GetAllRetained, got=%+v, err=%v", allRet, err)
+	}
+	offExp, err := s.FetchOffline("exp-client")
+	if err != nil || len(offExp) != 0 {
+		t.Fatalf("expected expired offline message filtered out, got=%+v, err=%v", offExp, err)
+	}
+
+	// 3. Session persistence across reopen + offline seq ordering across reopen
+	sess := &PersistedSession{
+		ClientID:       "p-sess-1",
+		CleanSession:   false,
+		ExpiryInterval: 120,
+		DisconnectedAt: time.Now().Unix(),
+		Subscriptions: map[string]PersistedSub{
+			"sensors/#": {QoS: 2, NoLocal: true, RetainAsPublished: true, RetainHandling: 1, SubscriptionID: 42},
+		},
+	}
+	if err := s.SaveSession(sess); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+	if err := s.StoreOffline("order-c", &protocol.PublishPacket{Topic: "o", Payload: []byte("first"), QoS: 1}); err != nil {
+		t.Fatalf("StoreOffline first failed: %v", err)
+	}
+
+	// Double Close safety
+	if err := s.Close(); err != nil {
+		t.Fatalf("First Close failed: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Second Close failed: %v", err)
+	}
+
+	// Reopen and verify session & chronological ordering
+	s2, err := NewPebbleStore(dbPath)
+	if err != nil {
+		t.Fatalf("Reopen NewPebbleStore failed: %v", err)
+	}
+	defer s2.Close()
+
+	sessions, err := s2.LoadAllSessions()
+	if err != nil || len(sessions) != 1 || sessions[0].ClientID != "p-sess-1" {
+		t.Fatalf("LoadAllSessions mismatch: err=%v, sessions=%+v", err, sessions)
+	}
+	if sub := sessions[0].Subscriptions["sensors/#"]; sub.QoS != 2 || !sub.NoLocal || sub.SubscriptionID != 42 {
+		t.Fatalf("Loaded subscription mismatch: %+v", sub)
+	}
+	if err := s2.DeleteSession("p-sess-1"); err != nil {
+		t.Fatalf("DeleteSession failed: %v", err)
+	}
+	sessionsAfter, _ := s2.LoadAllSessions()
+	if len(sessionsAfter) != 0 {
+		t.Fatalf("expected 0 sessions after delete, got %d", len(sessionsAfter))
+	}
+
+	if err := s2.StoreOffline("order-c", &protocol.PublishPacket{Topic: "o", Payload: []byte("second"), QoS: 1}); err != nil {
+		t.Fatalf("StoreOffline second failed: %v", err)
+	}
+	ordered, err := s2.FetchOffline("order-c")
+	if err != nil || len(ordered) != 2 || string(ordered[0].Payload) != "first" || string(ordered[1].Payload) != "second" {
+		t.Fatalf("expected [first, second] across reopen, got %+v (err=%v)", ordered, err)
 	}
 }

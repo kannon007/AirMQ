@@ -23,13 +23,6 @@ pebble_data/
 badger_data/
 pipeline_spool/
 
-# Frontend build & dependencies
-web/node_modules/
-web/.pnpm-store/
-.npm/
-.pnpm-debug.log*
-web/.vite/
-
 # IDE & OS files
 .idea/
 .vscode/

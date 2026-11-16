@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -57,10 +56,10 @@ func main() {
 	}
 
 	// -------------------------------------------------------------------------
-	// Stage 2: Unit Tests (pkg/...)
+	// Stage 2: Unit Tests (core & pkg/...)
 	// -------------------------------------------------------------------------
 	fmt.Println()
-	fmt.Println(colorBold + "[2/4] 阶段二: 核心组件单元测试 (Trie, Session, Store, Protocol, Cluster)" + colorReset)
+	fmt.Println(colorBold + "[2/4] 阶段二: 核心组件单元测试 (Core, Trie, Session, Store, Protocol, Cluster, Pipeline, Auth)" + colorReset)
 	res2 := runUnitTests(*verbose)
 	results = append(results, res2)
 	if !res2.Passed {
@@ -68,10 +67,10 @@ func main() {
 	}
 
 	// -------------------------------------------------------------------------
-	// Stage 3: MQTT 3.1.1 & 5.0 Protocol Conformance Tests
+	// Stage 3: Full Server, Protocol & Transport Integration Tests
 	// -------------------------------------------------------------------------
 	fmt.Println()
-	fmt.Println(colorBold + "[3/4] 阶段三: MQTT 3.1.1 & 5.0 完整协议一致性矩阵测试" + colorReset)
+	fmt.Println(colorBold + "[3/4] 阶段三: pkg/server 全量协议一致性 (MQTT 3.1.1/5.0)、传输加密 (TLS/WS/QUIC) 与集群测试" + colorReset)
 	res3 := runProtocolTests(*verbose)
 	results = append(results, res3)
 	if !res3.Passed {
@@ -137,19 +136,28 @@ func main() {
 
 func runBuildCheck(verbose bool) StageResult {
 	start := time.Now()
-	tempDir := os.TempDir()
+	tempDir, err := os.MkdirTemp("", "airmq-build-*")
+	if err != nil {
+		return StageResult{
+			Name:     "阶段一: 静态构建编译检查",
+			Passed:   false,
+			Duration: time.Since(start),
+			Details:  fmt.Sprintf("创建临时构建目录失败: %v", err),
+		}
+	}
+	defer os.RemoveAll(tempDir)
 
+	outDir := tempDir + string(os.PathSeparator)
 	targets := []string{
 		"./cmd/broker",
 		"./tools/bench",
+		"./examples/...",
 	}
 
 	for _, target := range targets {
-		binName := filepath.Join(tempDir, fmt.Sprintf("test_build_%d.exe", time.Now().UnixNano()))
-		cmd := exec.Command("go", "build", "-o", binName, target)
+		cmd := exec.Command("go", "build", "-o", outDir, target)
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 		out, err := cmd.CombinedOutput()
-		_ = os.Remove(binName)
 
 		if err != nil {
 			if verbose {
@@ -168,24 +176,27 @@ func runBuildCheck(verbose bool) StageResult {
 		Name:     "阶段一: 静态构建编译检查",
 		Passed:   true,
 		Duration: time.Since(start),
-		Details:  "cmd/broker & tools/bench 编译通过",
+		Details:  "cmd/broker, tools/bench & examples/... 编译通过",
 	}
 }
 
 func runUnitTests(verbose bool) StageResult {
 	start := time.Now()
-	pkgs := []string{
+	unitPkgs := []string{
 		"./core",
-		"./dashboard",
+		"./pkg/cluster",
+		"./pkg/hook",
+		"./pkg/limiter",
+		"./pkg/metrics",
+		"./pkg/pipeline",
+		"./pkg/plugin/auth_http",
 		"./pkg/protocol",
 		"./pkg/session",
-		"./pkg/trie",
 		"./pkg/store",
-		"./pkg/cluster",
-		"./pkg/pipeline",
+		"./pkg/trie",
 	}
 
-	args := append([]string{"test"}, pkgs...)
+	args := append([]string{"test", "-count=1"}, unitPkgs...)
 	cmd := exec.Command("go", args...)
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	out, err := cmd.CombinedOutput()
@@ -208,13 +219,13 @@ func runUnitTests(verbose bool) StageResult {
 		Name:     "阶段二: 核心组件单元测试",
 		Passed:   true,
 		Duration: time.Since(start),
-		Details:  "core/dashboard/protocol/session/trie/store/cluster/pipeline 100% 通过",
+		Details:  "core/cluster/hook/limiter/metrics/pipeline/auth_http/protocol/session/store/trie 100% 通过",
 	}
 }
 
 func runProtocolTests(verbose bool) StageResult {
 	start := time.Now()
-	cmd := exec.Command("go", "test", "-v", "./pkg/server", "-run", "TestMQTT")
+	cmd := exec.Command("go", "test", "-v", "-count=1", "./pkg/server")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	out, err := cmd.CombinedOutput()
 	outStr := string(out)
@@ -223,22 +234,27 @@ func runProtocolTests(verbose bool) StageResult {
 		fmt.Println(outStr)
 	}
 
-	passCount := strings.Count(outStr, "--- PASS: TestMQTT")
+	passCount := 0
+	for _, line := range strings.Split(outStr, "\n") {
+		if strings.HasPrefix(line, "--- PASS: Test") {
+			passCount++
+		}
+	}
 
 	if err != nil {
 		return StageResult{
-			Name:     "阶段三: MQTT 协议一致性矩阵",
+			Name:     "阶段三: pkg/server 全量集成与协议测试",
 			Passed:   false,
 			Duration: time.Since(start),
-			Details:  fmt.Sprintf("协议测试失败 (已通过 %d 项): %v", passCount, err),
+			Details:  fmt.Sprintf("测试失败 (已通过 %d 项): %v", passCount, err),
 		}
 	}
 
 	return StageResult{
-		Name:     "阶段三: MQTT 协议一致性矩阵",
+		Name:     "阶段三: pkg/server 全量集成与协议测试",
 		Passed:   true,
 		Duration: time.Since(start),
-		Details:  fmt.Sprintf("MQTT 3.1.1 & 5.0 全部 %d 个测试项 100%% 通过", passCount),
+		Details:  fmt.Sprintf("pkg/server 全部 %d 个协议与传输集成测试 100%% 通过", passCount),
 	}
 }
 
@@ -294,6 +310,7 @@ func runBenchSmoke(verbose bool) StageResult {
 		"-batch", "25",
 		"-qos", "0",
 	)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 
 	out, err := cmd.CombinedOutput()
 	outStr := string(out)

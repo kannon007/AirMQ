@@ -12,7 +12,7 @@ AirMQ 能够实现单机 **627万+ QPS 吞吐**、**9,600 万次/秒主题匹配
 2. [O(1) 读无锁快速路径：Copy-On-Write 与原子指针快照](#2-o1-读无锁快速路径copy-on-write-与原子指针快照)
 3. [硬件级 O(1) 报文标识分配：65536 位图与 TZCNT 汇编指令](#3-硬件级-o1-报文标识分配65536-位图与-tzcnt-汇编指令)
 4. [缓存行对齐无伪共享环形队列：Sharded RingBuffer](#4-缓存行对齐无伪共享环形队列sharded-ringbuffer)
-5. [零内存碎片分级 Slab 池与 1-to-N 引用计数广播](#5-零内存碎片分级-slab-池与-1-to-n-引用计数广播)
+5. [零冗余拷贝缓冲池复用与 1-to-N 共享编码扇出](#5-零冗余拷贝缓冲池复用与-1-to-n-共享编码扇出)
 6. [会话飞行窗口：环形索引与懒惰压紧滑动队列](#6-会话飞行窗口环形索引与懒惰压紧滑动队列)
 7. [预分配连续段文件磁盘削峰引擎：Segmented Spooler](#7-预分配连续段文件磁盘削峰引擎segmented-spooler)
 8. [纳秒级令牌桶流控与位运算探针采样算法](#8-纳秒级令牌桶流控与位运算探针采样算法)
@@ -26,7 +26,7 @@ AirMQ 能够实现单机 **627万+ QPS 吞吐**、**9,600 万次/秒主题匹配
 在传统 MQTT Broker 中，主题树（Topic Tree）通常采用字符逐级分裂的 Trie 树。每一级节点存储一段 `string`，匹配时频繁进行字符串截断、哈希运算与内存分配。当面临万级订阅与复杂通配符（如 `sensor/+/temp/#`）时，CPU 频繁遭遇 L1/L2 Cache Miss，导致推流吞吐严重劣化。
 
 ### 1.2 Token Interning 字典双向映射
-AirMQ 引入了编译器级的 **Token Interning（词元驻留）** 算法（参见 [`pkg/trie/token.go`](file:///d:/gowork/mqtt/pkg/trie/token.go)）：
+AirMQ 引入了编译器级的 **Token Interning（词元驻留）** 算法（参见 [`pkg/trie/token.go`](../pkg/trie/token.go)）：
 - 将所有出现的字符串主题分段，动态映射并双向固化为一个唯一的 32 位整型（`uint32`）；
 - 保留特殊词元：`0: TokenRoot`, `1: TokenPlus (+)` , `2: TokenHash (#)`；
 - 自定义主题词元从 `3` 开始单调原子自增。
@@ -38,7 +38,7 @@ Token 字典: [ 102 ]     [ 103 ]        [ 104 ]       [ 105 ]
 ```
 
 ### 1.3 紧凑基数树结构与自适应剪枝
-在基数树节点 [`Node`](file:///d:/gowork/mqtt/pkg/trie/trie.go) 中，子节点索引全部退化为以 `uint32` 为键的紧凑哈希或紧凑数组：
+在基数树节点 [`Node`](../pkg/trie/trie.go) 中，子节点索引全部退化为以 `uint32` 为键的紧凑哈希或紧凑数组：
 
 ```go
 type Node struct {
@@ -62,7 +62,7 @@ type Node struct {
 ### 2.1 读写极端不平衡模型
 物联网消息流转具有典型特征：**消息发布（读订阅关系）频率极高（每秒数百万次），而客户端订阅/退订（写订阅关系）频率极低（每分钟数十次）**。
 
-AirMQ 设计了 **Fast-Path 读写分离架构**（参见 [`pkg/trie/fastpath.go`](file:///d:/gowork/mqtt/pkg/trie/fastpath.go)）：
+AirMQ 设计了 **Fast-Path 读写分离架构**（参见 [`pkg/trie/fastpath.go`](../pkg/trie/fastpath.go)）：
 
 ```mermaid
 flowchart TD
@@ -106,7 +106,7 @@ MQTT 规范要求 QoS 1 和 QoS 2 必须携带 16 位整型报文标识符 `Pack
 - 刚释放的 ID 若立即复用，易与网络延迟漂移的旧 ACK 产生冲突。
 
 ### 3.2 连续紧凑位图与硬件指令加速
-AirMQ 设计了基于位图与 CPU 硬件内建指令的分配器（参见 [`pkg/session/packet_id.go`](file:///d:/gowork/mqtt/pkg/session/packet_id.go)）：
+AirMQ 设计了基于位图与 CPU 硬件内建指令的分配器（参见 [`pkg/session/packet_id.go`](../pkg/session/packet_id.go)）：
 
 ```go
 type PacketIDAllocator struct {
@@ -161,7 +161,7 @@ func (a *PacketIDAllocator) Allocate() (uint16, error) {
 在多核并发推流时，如果多个 Goroutine 同时更新内存上紧挨着的结构体字段，即使业务上毫不相干，也会导致 CPU 核心之间频繁发送 Cache Invalidate 消息，产生严重的总线伪共享颠簸（Cache Ping-Pong）。
 
 ### 4.2 64 字节缓存行填充（Padding）
-AirMQ 在异步分片队列 [`shard`](file:///d:/gowork/mqtt/pkg/pipeline/ringbuffer.go) 结构体中加入了物理隔离填充：
+AirMQ 在异步分片队列 [`shard`](../pkg/pipeline/ringbuffer.go) 结构体中加入了物理隔离填充：
 
 ```go
 type shard struct {
@@ -194,40 +194,27 @@ type shard struct {
 
 ---
 
-## 5. 零内存碎片分级 Slab 池与 1-to-N 引用计数广播
+## 5. 零冗余拷贝缓冲池复用与 1-to-N 共享编码扇出
 
-### 5.1 阶梯分级 SlabPool
-不同物联网场景的数据包大小差异极大（心跳包仅数十字节，而车载 CAN 帧或工业快照可达数 KB）。如果统一用大 Buffer，会耗尽内存；如果动态 `make([]byte)`，会拖垮 Go GC。
+### 5.1 基于 `sync.Pool` 的零碎片对象与缓冲复用池
+高并发物联网路由与落盘链路极易因频繁申请临时缓冲区而触发 Go GC 压力。AirMQ 在关键热路径全面采用 `sync.Pool` 复用底层物理切片与信封结构体：
+- **流水线记录与批量落盘缓冲池**（参见 [`pkg/pipeline/record.go`](../pkg/pipeline/record.go)）：`recordPool` 预分配 `Record` 的 `Key`（64B）、`Value`（256B）和 `Headers` 容量；`bufferPool` 预分配 **256 KB** 块写缓冲区，并在归还时对异常膨胀（`> 1 MB`）的缓冲自动丢弃防内存泄漏；
+- **管道消息与上下文对象池**（参见 [`pkg/pipeline/message.go`](../pkg/pipeline/message.go)、[`pkg/pipeline/context.go`](../pkg/pipeline/context.go)）：`messagePool` 与 `contextPool` 通过 `AcquireMessage` / `ReleaseMessage` 实现管道执行 **0 allocs/op**；
+- **QUIC 读缓冲池**（参见 [`pkg/server/listener_quic.go`](../pkg/server/listener_quic.go)）：`quicBufferPool` 复用 **64 KB** 读缓冲切片，消除流读取时的堆内存分配。
 
-AirMQ 构建了阶梯式 Slab 内存分配器（参见 [`pkg/buffer/buffer.go`](file:///d:/gowork/mqtt/pkg/buffer/buffer.go)）：
-- **Slab Small (512 B)**：适配轻量心跳、状态上报与小型控制帧；
-- **Slab Medium (4 KB)**：契合标准 OS 页大小与常规 JSON 遥测报文；
-- **Slab Large (64 KB)**：适配大块音视频元数据、固件分段与批量数据同步。
-
-### 5.2 引用计数零拷贝扇出（1-to-N Broadcast）
-当单个设备发布一条遥测数据，同时被 1,000 个监控端订阅消费时，常规实现会拷贝 1,000 份 `[]byte`，瞬间造成上兆字节的内存暴增与 GC 负担。
-
-AirMQ 采用类似 Linux 内核 `sk_buff` 的引用计数结构：
-
-```go
-type RefCountedBytes struct {
-    Data   []byte
-    pool   *SlabPool
-    rawPtr *[]byte
-    refCnt int32 // 原子引用计数器
-}
-```
+### 5.2 1-to-N 共享编码零冗余广播（Shared Wire Fan-Out）
+当单条 QoS 0 遥测消息同时命中 1,000 个订阅者时，常规实现会为每个订阅者重复构造并序列化 1,000 次报文。AirMQ 在 [`dispatchPublish`](../pkg/server/server.go) 中按协议版本与 Retain 标志缓存编码结果（`qos0BytesV3[2]` / `qos0BytesV5[2]`）：
 
 ```text
-[Publisher 产生 1 个底层物理 Buffer]
+[Publisher 产生 1 条 PUBLISH 消息]
                  │
-                 ├── 扇出前原子累加: atomic.AddInt32(&refCnt, 1000)
+                 ├── 首次命中 MQTT 3.1.1 订阅者 -> 编码 1 次并缓存至 qos0BytesV3[rIdx]
+                 ├── 首次命中 MQTT 5.0 订阅者   -> 编码 1 次并缓存至 qos0BytesV5[rIdx]
                  │
-                 ├──> [Subscriber 1] ──> 发送完成 ──> atomic.AddInt32(&refCnt, -1)
-                 ├──> [Subscriber 2] ──> 发送完成 ──> atomic.AddInt32(&refCnt, -1)
-                 └──> [Subscriber N] ──> 发送完成 ──> refCnt 归零! 自动还回 SlabPool
+                 ├──> [Subscriber 1..K (V3)] ──> 直接写入共享 只读 wireBytes (0 重复编码)
+                 └──> [Subscriber K+1..N (V5)] -> 直接写入共享 只读 wireBytes (0 重复编码)
 ```
-**性能收益**：单消息千路广播场景下，**网络下发内存开销降低 99.9%**，真正做到零内存冗余拷贝。
+**性能收益**：单消息千路扇出场景下，**避免重复序列化与重复堆分配**，实现微秒级广播分发。
 
 ---
 
@@ -238,7 +225,7 @@ type RefCountedBytes struct {
 如果使用普通切片动态增删，每次收到 ACK 都要做复杂的数组搬移（$O(N)$），开销巨大。
 
 ### 6.2 环形存储 + 哈希辅助索引
-AirMQ 实现了组合式飞行窗口结构 [`InflightQueue`](file:///d:/gowork/mqtt/pkg/session/inflight.go)：
+AirMQ 实现了组合式飞行窗口结构 [`InflightQueue`](../pkg/session/inflight.go)：
 1. **环形物理数组（RingBuffer）**：预分配固定容量，按序放入消息；
 2. **辅助映射 `map[uint16]int`**：记录 `packetID -> bufferIndex`。收到 PUBACK/PUBCOMP 时，通过该 Map 在 **$O(1)$ 时间内** 定位并置空槽位：`entries[slot] = nil`；
 3. **懒惰压紧（Lazy Compaction）推进**：
@@ -259,7 +246,7 @@ AirMQ 实现了组合式飞行窗口结构 [`InflightQueue`](file:///d:/gowork/m
 传统磁盘写入（如追加写 `Append`）每次跨越磁盘 Block 时，操作系统必须同步修改文件大小（Inode 元数据），在高并发小数据写时引发频繁的文件系统元数据锁争用。
 
 ### 7.2 16MB 段预分配与 WriteAt 单系统调用
-AirMQ 的磁盘段文件引擎（参见 [`pkg/pipeline/spooler.go`](file:///d:/gowork/mqtt/pkg/pipeline/spooler.go)）在创建段文件（`.seg`）时：
+AirMQ 的磁盘段文件引擎（参见 [`pkg/pipeline/spooler.go`](../pkg/pipeline/spooler.go)）在创建段文件（`.seg`）时：
 1. **预拓展空间**：使用 `file.Truncate(16 * 1024 * 1024)` 瞬间预分配 16MB 连续物理磁盘块；
 2. **定长定位写**：通过原子偏移使用 `file.WriteAt(buf, offset)` 进行单次系统调用入盘，**完全不触发 OS 元数据更新锁**；
 3. **严格配额自愈**：双指针（`ActiveWriteSeg` 与 `ActiveReadSeg`）滚动，下游 Kafka/MQ 消费完后自动解除旧段引用并物理回收，坚守 5GB 配额红线。
@@ -269,7 +256,7 @@ AirMQ 的磁盘段文件引擎（参见 [`pkg/pipeline/spooler.go`](file:///d:/g
 ## 8. 纳秒级令牌桶流控与位运算探针采样算法
 
 ### 8.1 纳秒时间插值令牌桶
-AirMQ 令牌桶算法（[`pkg/limiter/limiter.go`](file:///d:/gowork/mqtt/pkg/limiter/limiter.go)）摒弃了起后台定时器（Timer）发令牌的重开销模式，改用**时间差插值数学模型**：
+AirMQ 令牌桶算法（[`pkg/limiter/limiter.go`](../pkg/limiter/limiter.go)）摒弃了起后台定时器（Timer）发令牌的重开销模式，改用**时间差插值数学模型**：
 $$\text{Tokens}_{\text{new}} = \min(\text{Burst}, \text{Tokens}_{\text{current}} + \Delta t \times \text{Rate})$$
 每次判断仅需计算当前时间戳差值 $\Delta t$，在微秒内完成令牌平滑供给。
 
@@ -292,7 +279,7 @@ $$\text{Tokens}_{\text{new}} = \min(\text{Burst}, \text{Tokens}_{\text{current}}
 简单的 Keep-Alive 心跳极易受到网络短暂抖动或 GC STW 的影响，导致节点被错误剔除并引发级联订阅震荡。
 
 ### 9.2 SWIM 三态状态机
-AirMQ 集群模块（[`pkg/cluster/mesh.go`](file:///d:/gowork/mqtt/pkg/cluster/mesh.go)）实现了基于 SWIM 论文思想的节点三态转换模型：
+AirMQ 集群模块（[`pkg/cluster/mesh.go`](../pkg/cluster/mesh.go)）实现了基于 SWIM 论文思想的节点三态转换模型：
 
 ```mermaid
 stateDiagram-v2
@@ -354,7 +341,7 @@ sequenceDiagram
 | **COW FastPath** | `pkg/trie` | `atomic.Pointer[map]` | 匹配速度提升至 **12.18ns**，读路径 **0 互斥锁、0 堆内存分配** |
 | **硬件级 PacketID** | `pkg/session` | `[1024]uint64` 位图 + **TZCNT 指令** | 8KB 固定内存，单周期找空闲 ID，避免 Map 动态分配 |
 | **缓存行隔离队列** | `pkg/pipeline` | `shard` + `[40]byte` Padding | **100% 消除多核 CPU False Sharing**，总线颠簸归零 |
-| **分级 Slab + 引用计数** | `pkg/buffer` | 512B/4KB/64KB 池 + `refCnt int32` | 1-to-N 广播场景下，数据扇出**内存拷贝降低 99.9%** |
+| **对象池 + 共享编码扇出** | `pkg/pipeline` / `pkg/server` | `sync.Pool` (`recordPool`, `bufferPool`, `messagePool`, `quicBufferPool`) + `qos0BytesV3/V5` | 1-to-N 广播只编码 1 次并零冗余共享，热路径实现 **0 堆分配** |
 | **飞行窗口环形索引** | `pkg/session` | `RingBuffer` + `map[uint16]int` 索引 | 面对乱序 ACK 依然保持 **$O(1)$ 查找与懒惰压紧清除** |
 | **预分配连续磁盘段** | `pkg/pipeline` | 16MB Truncated 段文件 + `WriteAt` | 消除 OS 文件系统 Inode 元数据锁，写削峰冲刺数百万吞吐 |
 | **插值令牌桶 & 掩码采样**| `pkg/limiter` | 纳秒时间差数学模型 + 位与掩码 | 免去后台定时轮询，探针采集开销降至极限 |

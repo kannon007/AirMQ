@@ -187,3 +187,72 @@ func TestManager_Rejection(t *testing.T) {
 		t.Fatalf("expected publish drop, got drop=%v, err=%v", drop, err)
 	}
 }
+
+type dummyEnhancedAuthHook struct {
+	BaseHook
+	resp  *protocol.AuthPacket
+	allow bool
+	err   error
+}
+
+func (d *dummyEnhancedAuthHook) OnAuth(ctx *ClientContext, pkt *protocol.AuthPacket) (*protocol.AuthPacket, bool, error) {
+	return d.resp, d.allow, d.err
+}
+
+type dummyCloserHook struct {
+	BaseHook
+	closed bool
+	err    error
+}
+
+func (d *dummyCloserHook) Close() error {
+	d.closed = true
+	return d.err
+}
+
+func TestManager_DeliveredAuthAndCloserHooks(t *testing.T) {
+	mgr := NewManager()
+
+	if mgr.HasDeliveredHooks() {
+		t.Fatal("expected HasDeliveredHooks to be false initially")
+	}
+	if mgr.HasAuthHooks() {
+		t.Fatal("expected HasAuthHooks to be false initially")
+	}
+
+	deliv := &dummyDeliveredHook{}
+	mgr.Register(deliv)
+	if !mgr.HasDeliveredHooks() {
+		t.Fatal("expected HasDeliveredHooks to be true after Register")
+	}
+
+	challenge := &protocol.AuthPacket{ReasonCode: protocol.ReasonContinueAuth}
+	authH := &dummyEnhancedAuthHook{resp: challenge, allow: true}
+	mgr.Register(authH)
+	if !mgr.HasAuthHooks() {
+		t.Fatal("expected HasAuthHooks to be true after Register")
+	}
+
+	ctx := NewClientContext("c1", "u1", "127.0.0.1:1234")
+	resp, ok, err := mgr.FireAuth(ctx, &protocol.AuthPacket{ReasonCode: protocol.ReasonContinueAuth})
+	if err != nil || !ok || resp != challenge {
+		t.Fatalf("FireAuth challenge failed: resp=%+v ok=%v err=%v", resp, ok, err)
+	}
+
+	// Rejection case
+	authH.allow = false
+	authH.resp = &protocol.AuthPacket{ReasonCode: protocol.ReasonNotAuthorized}
+	resp, ok, err = mgr.FireAuth(ctx, &protocol.AuthPacket{})
+	if ok || err != nil || resp == nil || resp.ReasonCode != protocol.ReasonNotAuthorized {
+		t.Fatalf("FireAuth rejection mismatch: resp=%+v ok=%v err=%v", resp, ok, err)
+	}
+
+	// Closer hooks
+	c1 := &dummyCloserHook{}
+	c2 := &dummyCloserHook{err: errors.New("close err")}
+	mgr.Register(c1)
+	mgr.Register(c2)
+	if err := mgr.Close(); err == nil || !c1.closed || !c2.closed {
+		t.Fatalf("Close failed to invoke all closers or propagate error: c1=%v c2=%v err=%v", c1.closed, c2.closed, err)
+	}
+}

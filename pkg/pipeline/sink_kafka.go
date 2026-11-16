@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net"
 	"sync"
 )
 
@@ -13,13 +12,12 @@ func init() {
 }
 
 // KafkaBatchWriter defines the interface for delivering batches to a Kafka cluster.
-// Decoupled from specific Kafka client libraries (e.g. segmentio/kafka-go or sarama).
 type KafkaBatchWriter interface {
 	WriteMessages(ctx context.Context, records []*Record) error
 	Close() error
 }
 
-// KafkaSink delivers records to an Apache Kafka cluster.
+// KafkaSink delivers records to an Apache Kafka cluster via pure-Go Kafka wire protocol.
 type KafkaSink struct {
 	mu           sync.RWMutex
 	brokers      []string
@@ -44,8 +42,10 @@ func (k *KafkaSink) Init(ctx context.Context, config map[string]any) error {
 	defer k.mu.Unlock()
 
 	if config != nil {
-		if bList, ok := config["brokers"].([]string); ok && len(bList) > 0 {
+		if bList := extractStringList(config, "brokers"); len(bList) > 0 {
 			k.brokers = bList
+		} else if sList := extractStringList(config, "servers"); len(sList) > 0 {
+			k.brokers = sList
 		}
 		if topic, ok := config["topic"].(string); ok && topic != "" {
 			k.defaultTopic = topic
@@ -53,7 +53,10 @@ func (k *KafkaSink) Init(ctx context.Context, config map[string]any) error {
 	}
 
 	if !k.customWriter {
-		k.writer = &tcpProbeKafkaWriter{brokers: k.brokers}
+		if k.writer != nil {
+			_ = k.writer.Close()
+		}
+		k.writer = newKafkaWireClient(k.brokers, k.defaultTopic, "airmq-kafka")
 	}
 
 	log.Printf("[KafkaSink] Initialized for brokers=%v, defaultTopic=%s", k.brokers, k.defaultTopic)
@@ -64,6 +67,9 @@ func (k *KafkaSink) Init(ctx context.Context, config map[string]any) error {
 func (k *KafkaSink) SetWriter(w KafkaBatchWriter) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.writer != nil && !k.customWriter {
+		_ = k.writer.Close()
+	}
 	k.writer = w
 	k.customWriter = true
 }
@@ -92,23 +98,14 @@ func (k *KafkaSink) Ping(ctx context.Context) error {
 	k.mu.RLock()
 	brokers := make([]string, len(k.brokers))
 	copy(brokers, k.brokers)
+	defaultTopic := k.defaultTopic
+	w := k.writer
 	k.mu.RUnlock()
 
-	if len(brokers) == 0 {
-		return fmt.Errorf("no kafka brokers configured")
+	if kw, ok := w.(*kafkaWireClient); ok && kw != nil {
+		return kw.Ping(ctx)
 	}
-
-	var lastErr error
-	var d net.Dialer
-	for _, b := range brokers {
-		conn, err := d.DialContext(ctx, "tcp", b)
-		if err == nil {
-			_ = conn.Close()
-			return nil
-		}
-		lastErr = err
-	}
-	return fmt.Errorf("all kafka brokers unreachable: %w", lastErr)
+	return newKafkaWireClient(brokers, defaultTopic, "airmq-kafka-probe").Ping(ctx)
 }
 
 // GetBrokers returns configured broker endpoints.
@@ -125,9 +122,12 @@ func (k *KafkaSink) UpdateBrokers(brokers []string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if len(brokers) > 0 {
-		k.brokers = brokers
+		k.brokers = append([]string(nil), brokers...)
 		if !k.customWriter {
-			k.writer = &tcpProbeKafkaWriter{brokers: brokers}
+			if k.writer != nil {
+				_ = k.writer.Close()
+			}
+			k.writer = newKafkaWireClient(k.brokers, k.defaultTopic, "airmq-kafka")
 		}
 	}
 }
@@ -136,21 +136,11 @@ func (k *KafkaSink) Close() error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.writer != nil {
-		return k.writer.Close()
+		err := k.writer.Close()
+		if !k.customWriter {
+			k.writer = nil
+		}
+		return err
 	}
-	return nil
-}
-
-// tcpProbeKafkaWriter is the default lightweight pure Go transport for Kafka batching.
-type tcpProbeKafkaWriter struct {
-	brokers []string
-}
-
-func (t *tcpProbeKafkaWriter) WriteMessages(ctx context.Context, records []*Record) error {
-	// Simulated or lightweight probe delivery
-	return nil
-}
-
-func (t *tcpProbeKafkaWriter) Close() error {
 	return nil
 }

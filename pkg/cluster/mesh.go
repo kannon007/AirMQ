@@ -1,6 +1,9 @@
 package cluster
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -9,53 +12,130 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mqtt/pkg/metrics"
+	"mqtt/pkg/protocol"
+)
+
+const (
+	maxClusterFrameSize  = 16 * 1024 * 1024
+	maxHandshakeFieldLen = 1024
+	handshakeTimeout     = 5 * time.Second
+	peerReadTimeout      = 8 * time.Second
+	peerWriteTimeout     = 3 * time.Second
 )
 
 var (
-	ErrPeerNotFound = errors.New("cluster peer connection not found")
+	ErrPeerNotFound      = errors.New("cluster peer connection not found")
+	ErrClusterAuthFailed = errors.New("cluster peer authentication failed")
 )
 
 type LocalDispatcher interface {
 	DeliverFromCluster(topic string, qos byte, payload []byte)
 }
 
+// ClusterPacketDispatcher is an optional extension of LocalDispatcher for full MQTT 5.0
+// packet delivery and retained message replication across cluster nodes.
+type ClusterPacketDispatcher interface {
+	DeliverPacketFromCluster(pkt *protocol.PublishPacket)
+	SyncRetainedFromCluster(pkt *protocol.PublishPacket, deleted bool)
+}
+
+// ExtendedClusterRPC is an optional extension of ClusterRPC for forwarding full PublishPackets.
+type ExtendedClusterRPC interface {
+	ForwardPublishPacket(targetNodeID string, pkt *protocol.PublishPacket) error
+}
+
+type peerLink struct {
+	conn    net.Conn
+	writeMu sync.Mutex
+}
+
+func (p *peerLink) writeFrame(frame []byte) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	_ = p.conn.SetWriteDeadline(time.Now().Add(peerWriteTimeout))
+	written := 0
+	for written < len(frame) {
+		n, err := p.conn.Write(frame[written:])
+		if err != nil {
+			return err
+		}
+		written += n
+	}
+	return nil
+}
+
 // ClusterMesh manages peer TCP connections, SWIM-inspired 3-state health,
 // PEX decentralized discovery, route propagation, and message forwarding.
 type ClusterMesh struct {
-	mu           sync.RWMutex
-	nodeID       string
-	listenAddr   string
-	listener     net.Listener
-	peers        map[string]net.Conn  // peerNodeID -> TCP Conn
-	peerAddrs    map[string]string    // peerNodeID -> cluster listen addr
-	peerStates   map[string]PeerState // peerNodeID -> StateAlive / StateSuspect / StateDead
-	peerLastSeen map[string]time.Time // peerNodeID -> last heartbeat timestamp
-	knownAddrs   map[string]string    // peerNodeID -> known cluster listen addr (for auto-reconnect)
-	connecting   map[string]bool      // peerNodeID or addr -> in-flight dial protection
-	router       *ClusterRouter
-	dispatcher   LocalDispatcher
-	stopCh       chan struct{}
-	closeOnce    sync.Once
+	mu                 sync.RWMutex
+	nodeID             string
+	listenAddr         string
+	listener           net.Listener
+	secret             string
+	closed             bool
+	peers              map[string]*peerLink // peerNodeID -> synchronized peer connection
+	peerAddrs          map[string]string    // peerNodeID -> cluster listen addr
+	peerStates         map[string]PeerState // peerNodeID -> StateAlive / StateSuspect / StateDead
+	peerLastSeen       map[string]time.Time // peerNodeID -> last heartbeat timestamp
+	peerDisconnectTime map[string]time.Time // peerNodeID -> last disconnect timestamp
+	knownAddrs         map[string]string    // peerNodeID -> known cluster listen addr (for auto-reconnect)
+	connecting         map[string]bool      // peerNodeID or addr -> in-flight dial protection
+	router             *ClusterRouter
+	dispatcher         LocalDispatcher
+	metricsReg         atomic.Pointer[metrics.Registry]
+	stopCh             chan struct{}
+	closeOnce          sync.Once
 }
 
 func NewClusterMesh(nodeID, listenAddr string, dispatcher LocalDispatcher) *ClusterMesh {
 	mesh := &ClusterMesh{
-		nodeID:       nodeID,
-		listenAddr:   listenAddr,
-		peers:        make(map[string]net.Conn),
-		peerAddrs:    make(map[string]string),
-		peerStates:   make(map[string]PeerState),
-		peerLastSeen: make(map[string]time.Time),
-		knownAddrs:   make(map[string]string),
-		connecting:   make(map[string]bool),
-		dispatcher:   dispatcher,
-		stopCh:       make(chan struct{}),
+		nodeID:             nodeID,
+		listenAddr:         listenAddr,
+		peers:              make(map[string]*peerLink),
+		peerAddrs:          make(map[string]string),
+		peerStates:         make(map[string]PeerState),
+		peerLastSeen:       make(map[string]time.Time),
+		peerDisconnectTime: make(map[string]time.Time),
+		knownAddrs:         make(map[string]string),
+		connecting:         make(map[string]bool),
+		dispatcher:         dispatcher,
+		stopCh:             make(chan struct{}),
 	}
+	mesh.metricsReg.Store(metrics.Default)
 	mesh.router = NewClusterRouter(nodeID, mesh)
 	return mesh
+}
+
+// SetSecret configures a shared cluster secret for HMAC-SHA256 peer authentication.
+func (m *ClusterMesh) SetSecret(secret string) {
+	m.mu.Lock()
+	m.secret = secret
+	m.mu.Unlock()
+}
+
+func (m *ClusterMesh) getSecret() string {
+	m.mu.RLock()
+	s := m.secret
+	m.mu.RUnlock()
+	return s
+}
+
+// SetMetrics overrides the metrics registry used by this mesh instance.
+func (m *ClusterMesh) SetMetrics(reg *metrics.Registry) {
+	if reg != nil {
+		m.metricsReg.Store(reg)
+	}
+}
+
+func (m *ClusterMesh) getMetrics() *metrics.Registry {
+	if reg := m.metricsReg.Load(); reg != nil {
+		return reg
+	}
+	return metrics.Default
 }
 
 func (m *ClusterMesh) Router() *ClusterRouter {
@@ -67,6 +147,8 @@ func (m *ClusterMesh) NodeID() string {
 }
 
 func (m *ClusterMesh) ListenAddr() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.listenAddr
 }
 
@@ -104,7 +186,7 @@ func (m *ClusterMesh) GetPeersDetails() []PeerDetail {
 	res := make([]PeerDetail, 0, len(m.knownAddrs)+len(m.peers))
 	seen := make(map[string]bool)
 
-	for id, conn := range m.peers {
+	for id, link := range m.peers {
 		seen[id] = true
 		state := "alive"
 		if s, ok := m.peerStates[id]; ok {
@@ -120,8 +202,8 @@ func (m *ClusterMesh) GetPeersDetails() []PeerDetail {
 		addr := ""
 		if a, ok := m.peerAddrs[id]; ok {
 			addr = a
-		} else if conn != nil {
-			addr = conn.RemoteAddr().String()
+		} else if link != nil && link.conn != nil {
+			addr = link.conn.RemoteAddr().String()
 		}
 		res = append(res, PeerDetail{
 			NodeID:   id,
@@ -145,13 +227,37 @@ func (m *ClusterMesh) GetPeersDetails() []PeerDetail {
 	return res
 }
 
+func (m *ClusterMesh) snapshotPeers(excludeID string) []*peerLink {
+	m.mu.RLock()
+	links := make([]*peerLink, 0, len(m.peers))
+	for id, link := range m.peers {
+		if id != excludeID && link != nil {
+			links = append(links, link)
+		}
+	}
+	m.mu.RUnlock()
+	return links
+}
+
+func (m *ClusterMesh) getPeerLink(nodeID string) (*peerLink, bool) {
+	m.mu.RLock()
+	link, ok := m.peers[nodeID]
+	m.mu.RUnlock()
+	return link, ok && link != nil
+}
+
 // Start begins listening for peer broker connections and starts the heartbeat loop.
 func (m *ClusterMesh) Start() error {
 	ln, err := net.Listen("tcp", m.listenAddr)
 	if err != nil {
 		return fmt.Errorf("failed to bind cluster mesh on %s: %w", m.listenAddr, err)
 	}
+	m.mu.Lock()
 	m.listener = ln
+	if strings.HasSuffix(m.listenAddr, ":0") {
+		m.listenAddr = ln.Addr().String()
+	}
+	m.mu.Unlock()
 	go m.acceptLoop()
 	go m.heartbeatLoop()
 	return nil
@@ -180,6 +286,15 @@ func (m *ClusterMesh) heartbeatLoop() {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
+	type peerWriteTarget struct {
+		id   string
+		link *peerLink
+	}
+	type dialTarget struct {
+		id   string
+		addr string
+	}
+
 	for {
 		select {
 		case <-m.stopCh:
@@ -187,21 +302,7 @@ func (m *ClusterMesh) heartbeatLoop() {
 		case now := <-ticker.C:
 			m.mu.Lock()
 
-			// 1. Send heartbeat carrying 8-byte local route generation epoch
-			localEpoch := m.router.LocalEpoch()
-			hbFrame := make([]byte, 5+8)
-			hbFrame[0] = MsgHeartbeat
-			binary.BigEndian.PutUint32(hbFrame[1:5], 8)
-			binary.BigEndian.PutUint64(hbFrame[5:13], localEpoch)
-
-			for peerID, conn := range m.peers {
-				_, err := conn.Write(hbFrame)
-				if err != nil {
-					log.Printf("[ClusterMesh] Peer %s write heartbeat failed: %v", peerID, err)
-				}
-			}
-
-			// 2. SWIM 3-State Health Evaluation
+			// 1. SWIM 3-State Health Evaluation
 			for peerID, last := range m.peerLastSeen {
 				duration := now.Sub(last)
 				currState := m.peerStates[peerID]
@@ -209,13 +310,16 @@ func (m *ClusterMesh) heartbeatLoop() {
 				if duration > 4*time.Second {
 					// Transition to StateDead: evict node and route
 					log.Printf("[ClusterMesh] Peer %s confirmed DEAD (>4s timeout, %v), evicting from cluster", peerID, duration)
-					if conn, ok := m.peers[peerID]; ok {
-						_ = conn.Close()
+					if link, ok := m.peers[peerID]; ok {
+						_ = link.conn.Close()
 						delete(m.peers, peerID)
 					}
 					delete(m.peerLastSeen, peerID)
 					delete(m.peerStates, peerID)
 					delete(m.peerAddrs, peerID)
+					if _, known := m.knownAddrs[peerID]; known {
+						m.peerDisconnectTime[peerID] = now
+					}
 					m.router.EvictNode(peerID)
 				} else if duration > 2*time.Second {
 					// Transition to StateSuspect: suspecting failure, but retain routes
@@ -226,19 +330,46 @@ func (m *ClusterMesh) heartbeatLoop() {
 				}
 			}
 
-			// 3. Auto-reconnect: if known peer is missing and m.nodeID < peerID (tie-breaking)
+			// 2. Snapshot active peer links for lock-free heartbeat writes
+			targets := make([]peerWriteTarget, 0, len(m.peers))
+			for peerID, link := range m.peers {
+				if link != nil {
+					targets = append(targets, peerWriteTarget{id: peerID, link: link})
+				}
+			}
+
+			// 3. Auto-reconnect: dial if m.nodeID < peerID OR disconnected for > 3s (seed restart recovery)
+			var toDial []dialTarget
 			for peerID, addr := range m.knownAddrs {
 				if peerID != m.nodeID && m.peers[peerID] == nil && !m.connecting[peerID] {
-					if m.nodeID < peerID {
-						go m.ConnectPeer(peerID, addr)
+					discAt, hasDisc := m.peerDisconnectTime[peerID]
+					if m.nodeID < peerID || (hasDisc && now.Sub(discAt) > 3*time.Second) {
+						toDial = append(toDial, dialTarget{id: peerID, addr: addr})
 					}
 				}
 			}
 
 			onlineCount := int64(len(m.peers))
+			localEpoch := m.router.LocalEpoch()
 			m.mu.Unlock()
 
-			metrics.Default.SetClusterNodesOnline(onlineCount)
+			// Send heartbeats outside m.mu
+			hbFrame := make([]byte, 5+8)
+			hbFrame[0] = MsgHeartbeat
+			binary.BigEndian.PutUint32(hbFrame[1:5], 8)
+			binary.BigEndian.PutUint64(hbFrame[5:13], localEpoch)
+
+			for _, t := range targets {
+				if err := t.link.writeFrame(hbFrame); err != nil {
+					log.Printf("[ClusterMesh] Peer %s write heartbeat failed: %v", t.id, err)
+				}
+			}
+
+			m.getMetrics().SetClusterNodesOnline(onlineCount)
+
+			for _, d := range toDial {
+				go m.ConnectPeer(d.id, d.addr)
+			}
 		}
 	}
 }
@@ -259,9 +390,59 @@ func (m *ClusterMesh) acceptLoop() {
 	}
 }
 
-// ConnectPeer dials a peer broker node with deduplication and tie-breaking.
+func computeClusterHMAC(secret string, nonce []byte, nodeID, listenAddr string) []byte {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(nonce)
+	mac.Write([]byte{0})
+	mac.Write([]byte(nodeID))
+	mac.Write([]byte{0})
+	mac.Write([]byte(listenAddr))
+	return mac.Sum(nil)
+}
+
+func (m *ClusterMesh) authenticatePeer(conn net.Conn, remoteNodeID, remoteListenAddr string) error {
+	secret := m.getSecret()
+	if secret == "" {
+		return nil
+	}
+
+	var myChallenge [16]byte
+	if _, err := rand.Read(myChallenge[:]); err != nil {
+		return err
+	}
+	if _, err := conn.Write(myChallenge[:]); err != nil {
+		return err
+	}
+
+	var peerChallenge [16]byte
+	if _, err := io.ReadFull(conn, peerChallenge[:]); err != nil {
+		return err
+	}
+
+	myProof := computeClusterHMAC(secret, peerChallenge[:], m.nodeID, m.listenAddr)
+	if _, err := conn.Write(myProof); err != nil {
+		return err
+	}
+
+	var peerProof [32]byte
+	if _, err := io.ReadFull(conn, peerProof[:]); err != nil {
+		return err
+	}
+
+	expected := computeClusterHMAC(secret, myChallenge[:], remoteNodeID, remoteListenAddr)
+	if !hmac.Equal(peerProof[:], expected) {
+		return ErrClusterAuthFailed
+	}
+	return nil
+}
+
+// ConnectPeer dials a peer broker node with deduplication and deterministic tie-breaking.
 func (m *ClusterMesh) ConnectPeer(peerID, peerAddr string) error {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return errors.New("cluster mesh closed")
+	}
 	if peerID != "" && m.peers[peerID] != nil {
 		m.mu.Unlock()
 		return nil
@@ -288,6 +469,8 @@ func (m *ClusterMesh) ConnectPeer(peerID, peerAddr string) error {
 		return fmt.Errorf("failed to dial peer %s at %s: %w", peerID, peerAddr, err)
 	}
 
+	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
+
 	// 1. Send our extended handshake:
 	// [2-byte NodeID len][NodeID][2-byte Addr len][ClusterListenAddr]
 	handshake := encodeHandshake(m.nodeID, m.listenAddr)
@@ -302,16 +485,40 @@ func (m *ClusterMesh) ConnectPeer(peerID, peerAddr string) error {
 		conn.Close()
 		return fmt.Errorf("handshake with %s failed: %w", peerAddr, err)
 	}
-
-	m.mu.Lock()
-	if existing, ok := m.peers[remoteNodeID]; ok && existing != nil {
-		// Connection collision resolved: keep existing, discard new
-		m.mu.Unlock()
+	if remoteNodeID == "" || remoteNodeID == m.nodeID {
 		conn.Close()
-		return nil
+		return fmt.Errorf("invalid remote node ID %q from %s", remoteNodeID, peerAddr)
 	}
 
-	m.peers[remoteNodeID] = conn
+	// 3. Authenticate when cluster secret is configured
+	if err := m.authenticatePeer(conn, remoteNodeID, remoteListenAddr); err != nil {
+		conn.Close()
+		return fmt.Errorf("cluster auth with %s failed: %w", peerAddr, err)
+	}
+
+	_ = conn.SetDeadline(time.Time{})
+
+	link := &peerLink{conn: conn}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		conn.Close()
+		return errors.New("cluster mesh closed")
+	}
+	if existing, ok := m.peers[remoteNodeID]; ok && existing != nil {
+		if m.nodeID < remoteNodeID {
+			// Outbound initiated by smaller nodeID wins; replace existing inbound
+			_ = existing.conn.Close()
+		} else {
+			// Smaller peer's inbound connection wins; drop duplicate outbound
+			m.mu.Unlock()
+			conn.Close()
+			return nil
+		}
+	}
+
+	m.peers[remoteNodeID] = link
 	if remoteListenAddr != "" {
 		m.peerAddrs[remoteNodeID] = remoteListenAddr
 		m.knownAddrs[remoteNodeID] = remoteListenAddr
@@ -321,10 +528,13 @@ func (m *ClusterMesh) ConnectPeer(peerID, peerAddr string) error {
 	}
 	m.peerStates[remoteNodeID] = StateAlive
 	m.peerLastSeen[remoteNodeID] = time.Now()
-	metrics.Default.SetClusterNodesOnline(int64(len(m.peers)))
+	delete(m.peerDisconnectTime, remoteNodeID)
+	onlineCount := int64(len(m.peers))
 	m.mu.Unlock()
 
-	// 3. Immediately exchange route snapshot with newly connected peer
+	m.getMetrics().SetClusterNodesOnline(onlineCount)
+
+	// 4. Immediately exchange route snapshot with newly connected peer
 	_ = m.SendRouteSnapshot(remoteNodeID, m.router.LocalTopics())
 
 	go m.handlePeerConn(conn, true)
@@ -338,11 +548,12 @@ func (m *ClusterMesh) handlePeerConn(conn net.Conn, isOutbound bool) {
 	var remoteListenAddr string
 
 	if !isOutbound {
-		// Inbound connection:
+		_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
+
 		// 1. Read remote handshake
 		var err error
 		remoteNodeID, remoteListenAddr, err = decodeHandshake(conn)
-		if err != nil {
+		if err != nil || remoteNodeID == "" || remoteNodeID == m.nodeID {
 			return
 		}
 
@@ -352,24 +563,42 @@ func (m *ClusterMesh) handlePeerConn(conn net.Conn, isOutbound bool) {
 			return
 		}
 
+		// 3. Authenticate when cluster secret is configured
+		if err := m.authenticatePeer(conn, remoteNodeID, remoteListenAddr); err != nil {
+			return
+		}
+
+		_ = conn.SetDeadline(time.Time{})
+
+		link := &peerLink{conn: conn}
+
 		m.mu.Lock()
-		if existing, ok := m.peers[remoteNodeID]; ok && existing != nil {
-			// Duplicate connection: close incoming
+		if m.closed {
 			m.mu.Unlock()
 			return
 		}
-		m.peers[remoteNodeID] = conn
+		if existing, ok := m.peers[remoteNodeID]; ok && existing != nil {
+			if remoteNodeID < m.nodeID {
+				// Inbound initiated by smaller nodeID wins; replace existing outbound
+				_ = existing.conn.Close()
+			} else {
+				// Local smaller nodeID keeps its outbound connection; drop duplicate inbound
+				m.mu.Unlock()
+				return
+			}
+		}
+		m.peers[remoteNodeID] = link
 		if remoteListenAddr != "" {
 			m.peerAddrs[remoteNodeID] = remoteListenAddr
 			m.knownAddrs[remoteNodeID] = remoteListenAddr
 		}
 		m.peerStates[remoteNodeID] = StateAlive
 		m.peerLastSeen[remoteNodeID] = time.Now()
-		metrics.Default.SetClusterNodesOnline(int64(len(m.peers)))
+		delete(m.peerDisconnectTime, remoteNodeID)
+		onlineCount := int64(len(m.peers))
 
 		// Collect current peer directory for PEX
 		peerList := make([]NodeInfo, 0, len(m.peers)+1)
-		// Add self
 		peerList = append(peerList, NodeInfo{ID: m.nodeID, RPCAddr: m.listenAddr})
 		for pID, pAddr := range m.peerAddrs {
 			if pID != remoteNodeID {
@@ -378,53 +607,73 @@ func (m *ClusterMesh) handlePeerConn(conn net.Conn, isOutbound bool) {
 		}
 		m.mu.Unlock()
 
-		// 3. Send PeerList to new node (PEX)
-		_ = m.sendPeerList(conn, peerList)
+		m.getMetrics().SetClusterNodesOnline(onlineCount)
 
-		// 4. Broadcast PeerJoin to existing peers
+		// 4. Send PeerList to new node (PEX)
+		_ = m.sendPeerList(link, peerList)
+
+		// 5. Broadcast PeerJoin to existing peers
 		if remoteListenAddr != "" {
 			m.broadcastPeerJoin(remoteNodeID, remoteListenAddr)
 		}
 
-		// 5. Send our local route snapshot to the new peer
+		// 6. Send our local route snapshot to the new peer
 		_ = m.SendRouteSnapshot(remoteNodeID, m.router.LocalTopics())
 	} else {
 		// Outbound: remoteNodeID already set in ConnectPeer
 		m.mu.RLock()
-		for id, c := range m.peers {
-			if c == conn {
+		for id, link := range m.peers {
+			if link != nil && link.conn == conn {
 				remoteNodeID = id
 				remoteListenAddr = m.peerAddrs[id]
 				break
 			}
 		}
 		m.mu.RUnlock()
+		if remoteNodeID == "" {
+			return
+		}
 	}
 
 	defer func() {
+		var onlineCount int64
+		var changed bool
 		m.mu.Lock()
-		if remoteNodeID != "" && m.peers[remoteNodeID] == conn {
+		if existing, ok := m.peers[remoteNodeID]; ok && existing != nil && existing.conn == conn {
 			delete(m.peers, remoteNodeID)
 			delete(m.peerLastSeen, remoteNodeID)
 			delete(m.peerStates, remoteNodeID)
 			delete(m.peerAddrs, remoteNodeID)
+			if _, stillKnown := m.knownAddrs[remoteNodeID]; stillKnown {
+				m.peerDisconnectTime[remoteNodeID] = time.Now()
+			}
 			m.router.EvictNode(remoteNodeID)
-			metrics.Default.SetClusterNodesOnline(int64(len(m.peers)))
+			onlineCount = int64(len(m.peers))
+			changed = true
 		}
 		m.mu.Unlock()
+		if changed {
+			m.getMetrics().SetClusterNodesOnline(onlineCount)
+		}
 	}()
 
 	// Frame processing loop
 	var header [5]byte // 1 byte Type + 4 bytes Length
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(peerReadTimeout))
 		if _, err := io.ReadFull(conn, header[:]); err != nil {
 			return
 		}
 		msgType := header[0]
 		payloadLen := binary.BigEndian.Uint32(header[1:5])
+		if payloadLen > maxClusterFrameSize {
+			log.Printf("[ClusterMesh] Rejecting oversized frame (%d bytes) from peer %s", payloadLen, remoteNodeID)
+			return
+		}
 
-		payload := make([]byte, payloadLen)
+		var payload []byte
 		if payloadLen > 0 {
+			payload = make([]byte, payloadLen)
 			if _, err := io.ReadFull(conn, payload); err != nil {
 				return
 			}
@@ -447,14 +696,17 @@ func (m *ClusterMesh) handlePeerConn(conn net.Conn, isOutbound bool) {
 func (m *ClusterMesh) handleFrame(remoteNodeID string, msgType byte, payload []byte) {
 	switch msgType {
 	case MsgHeartbeat:
-		// Heartbeat received: check remote epoch
+		// Heartbeat received: check remote epoch and request resync on mismatch
 		if len(payload) >= 8 {
 			remoteEpoch := binary.BigEndian.Uint64(payload[:8])
 			lastEpoch := m.router.RemoteEpoch(remoteNodeID)
-			if remoteEpoch > lastEpoch {
+			if remoteEpoch != lastEpoch {
 				m.router.SetRemoteEpoch(remoteNodeID, remoteEpoch)
+				go m.sendRouteSyncReq(remoteNodeID)
 			}
 		}
+	case MsgRouteSyncReq:
+		go m.SendRouteSnapshot(remoteNodeID, m.router.LocalTopics())
 	case MsgRouteAdd:
 		topic := string(payload)
 		m.router.OnRemoteRouteSync(remoteNodeID, topic, 1)
@@ -465,8 +717,12 @@ func (m *ClusterMesh) handleFrame(remoteNodeID string, msgType byte, payload []b
 		// Decode topic list: 2 bytes count + (2 bytes len + string)*
 		if len(payload) >= 2 {
 			count := int(binary.BigEndian.Uint16(payload[:2]))
+			capHint := count
+			if maxPossible := len(payload) / 2; capHint > maxPossible {
+				capHint = maxPossible
+			}
 			offset := 2
-			topics := make([]string, 0, count)
+			topics := make([]string, 0, capHint)
 			for i := 0; i < count && offset+2 <= len(payload); i++ {
 				tLen := int(binary.BigEndian.Uint16(payload[offset : offset+2]))
 				offset += 2
@@ -492,10 +748,30 @@ func (m *ClusterMesh) handleFrame(remoteNodeID string, msgType byte, payload []b
 		if m.dispatcher != nil {
 			m.dispatcher.DeliverFromCluster(topic, qos, pubPayload)
 		}
+	case MsgForwardPubV5:
+		retain, pkt, ok := decodePacketFrame(payload)
+		if !ok {
+			return
+		}
+		pkt.Retain = retain
+		if pd, ok := m.dispatcher.(ClusterPacketDispatcher); ok {
+			pd.DeliverPacketFromCluster(pkt)
+		} else if m.dispatcher != nil {
+			m.dispatcher.DeliverFromCluster(pkt.Topic, pkt.QoS, pkt.Payload)
+		}
+	case MsgRetainSync:
+		deleted, pkt, ok := decodePacketFrame(payload)
+		if !ok {
+			return
+		}
+		pkt.Retain = !deleted
+		if pd, ok := m.dispatcher.(ClusterPacketDispatcher); ok {
+			pd.SyncRetainedFromCluster(pkt, deleted)
+		}
 	case MsgPeerJoin:
 		// Gossip new peer discovery: [2-byte idLen][id][2-byte addrLen][addr]
 		pID, pAddr, err := decodePeerTuple(payload)
-		if err == nil && pID != m.nodeID && pAddr != "" {
+		if err == nil && pID != "" && pID != m.nodeID && pAddr != "" {
 			m.mu.Lock()
 			m.knownAddrs[pID] = pAddr
 			alreadyConnected := (m.peers[pID] != nil)
@@ -518,7 +794,7 @@ func (m *ClusterMesh) handleFrame(remoteNodeID string, msgType byte, payload []b
 					break
 				}
 				offset += n
-				if pID == m.nodeID || pAddr == "" {
+				if pID == "" || pID == m.nodeID || pAddr == "" {
 					continue
 				}
 
@@ -535,7 +811,7 @@ func (m *ClusterMesh) handleFrame(remoteNodeID string, msgType byte, payload []b
 			}
 		}
 	case MsgPeerLeave:
-		// Graceful departure notification
+		// Graceful departure notification; verify leavingID matches authenticated remoteNodeID
 		leavingID := remoteNodeID
 		if len(payload) >= 2 {
 			idLen := int(binary.BigEndian.Uint16(payload[:2]))
@@ -543,29 +819,31 @@ func (m *ClusterMesh) handleFrame(remoteNodeID string, msgType byte, payload []b
 				leavingID = string(payload[2 : 2+idLen])
 			}
 		}
+		if leavingID != remoteNodeID {
+			log.Printf("[ClusterMesh] Ignoring spoofed MsgPeerLeave for %q from peer %q", leavingID, remoteNodeID)
+			return
+		}
 		log.Printf("[ClusterMesh] Peer %s gracefully left the cluster", leavingID)
 		m.mu.Lock()
-		if conn, ok := m.peers[leavingID]; ok {
-			_ = conn.Close()
+		if link, ok := m.peers[leavingID]; ok {
+			_ = link.conn.Close()
 			delete(m.peers, leavingID)
 		}
 		delete(m.peerLastSeen, leavingID)
 		delete(m.peerStates, leavingID)
 		delete(m.peerAddrs, leavingID)
+		delete(m.knownAddrs, leavingID)
+		delete(m.peerDisconnectTime, leavingID)
 		m.router.EvictNode(leavingID)
-		metrics.Default.SetClusterNodesOnline(int64(len(m.peers)))
+		onlineCount := int64(len(m.peers))
 		m.mu.Unlock()
+		m.getMetrics().SetClusterNodesOnline(onlineCount)
 	}
 }
 
 // BroadcastPeerLeave notifies all connected peers of graceful departure before shutting down.
 func (m *ClusterMesh) BroadcastPeerLeave() {
-	m.mu.RLock()
-	peers := make([]net.Conn, 0, len(m.peers))
-	for _, c := range m.peers {
-		peers = append(peers, c)
-	}
-	m.mu.RUnlock()
+	links := m.snapshotPeers("")
 
 	idBytes := []byte(m.nodeID)
 	payloadLen := 2 + len(idBytes)
@@ -575,14 +853,14 @@ func (m *ClusterMesh) BroadcastPeerLeave() {
 	binary.BigEndian.PutUint16(frame[5:7], uint16(len(idBytes)))
 	copy(frame[7:], idBytes)
 
-	for _, conn := range peers {
-		_, _ = conn.Write(frame)
+	for _, link := range links {
+		_ = link.writeFrame(frame)
 	}
 	time.Sleep(30 * time.Millisecond) // Allow TCP buffer to flush
 }
 
 // sendPeerList sends known cluster directory to a newly joined node.
-func (m *ClusterMesh) sendPeerList(conn net.Conn, peers []NodeInfo) error {
+func (m *ClusterMesh) sendPeerList(link *peerLink, peers []NodeInfo) error {
 	payloadLen := 2
 	for _, p := range peers {
 		payloadLen += 2 + len(p.ID) + 2 + len(p.RPCAddr)
@@ -606,14 +884,15 @@ func (m *ClusterMesh) sendPeerList(conn net.Conn, peers []NodeInfo) error {
 		offset += len(p.RPCAddr)
 	}
 
-	_, err := conn.Write(frame)
-	return err
+	return link.writeFrame(frame)
 }
 
 // broadcastPeerJoin gossips a new node's existence to all existing peers.
 func (m *ClusterMesh) broadcastPeerJoin(newNodeID, newAddr string) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	links := m.snapshotPeers(newNodeID)
+	if len(links) == 0 {
+		return
+	}
 
 	idBytes := []byte(newNodeID)
 	addrBytes := []byte(newAddr)
@@ -629,18 +908,24 @@ func (m *ClusterMesh) broadcastPeerJoin(newNodeID, newAddr string) {
 	binary.BigEndian.PutUint16(frame[offset:offset+2], uint16(len(addrBytes)))
 	copy(frame[offset+2:], addrBytes)
 
-	for pID, conn := range m.peers {
-		if pID != newNodeID {
-			_, _ = conn.Write(frame)
-		}
+	for _, link := range links {
+		_ = link.writeFrame(frame)
 	}
+}
+
+func (m *ClusterMesh) sendRouteSyncReq(targetNodeID string) {
+	link, ok := m.getPeerLink(targetNodeID)
+	if !ok {
+		return
+	}
+	var frame [5]byte
+	frame[0] = MsgRouteSyncReq
+	_ = link.writeFrame(frame[:])
 }
 
 // SendRouteSnapshot synchronizes all current local topics to a remote node.
 func (m *ClusterMesh) SendRouteSnapshot(targetNodeID string, topics []string) error {
-	m.mu.RLock()
-	conn, ok := m.peers[targetNodeID]
-	m.mu.RUnlock()
+	link, ok := m.getPeerLink(targetNodeID)
 	if !ok {
 		return ErrPeerNotFound
 	}
@@ -663,15 +948,12 @@ func (m *ClusterMesh) SendRouteSnapshot(targetNodeID string, topics []string) er
 		offset += len(t)
 	}
 
-	_, err := conn.Write(buf)
-	return err
+	return link.writeFrame(buf)
 }
 
 // ForwardPublish satisfies cluster.ClusterRPC.
 func (m *ClusterMesh) ForwardPublish(targetNodeID string, topic string, qos byte, payload []byte) error {
-	m.mu.RLock()
-	conn, ok := m.peers[targetNodeID]
-	m.mu.RUnlock()
+	link, ok := m.getPeerLink(targetNodeID)
 	if !ok {
 		return ErrPeerNotFound
 	}
@@ -687,29 +969,125 @@ func (m *ClusterMesh) ForwardPublish(targetNodeID string, topic string, qos byte
 	copy(frame[8:8+len(topicBytes)], topicBytes)
 	copy(frame[8+len(topicBytes):], payload)
 
-	_, err := conn.Write(frame)
+	err := link.writeFrame(frame)
 	if err == nil {
-		metrics.Default.IncClusterRoutedMsgs(1)
+		m.getMetrics().IncClusterRoutedMsgs(1)
 	}
 	return err
 }
 
-// BroadcastRoute satisfies cluster.ClusterRPC.
-func (m *ClusterMesh) BroadcastRoute(nodeID string, topic string, action byte) error {
-	if action == 1 {
-		m.router.AddLocalTopic(topic)
-	} else if action == 2 {
-		m.router.RemoveLocalTopic(topic)
+func encodePacketFrame(msgType byte, flag bool, pkt *protocol.PublishPacket) []byte {
+	topicBytes := []byte(pkt.Topic)
+	propBytes := protocol.EncodeProperties(pkt.Properties)
+	payloadLen := 1 + 1 + 2 + len(topicBytes) + len(propBytes) + len(pkt.Payload)
+	frame := make([]byte, 5+payloadLen)
+	frame[0] = msgType
+	binary.BigEndian.PutUint32(frame[1:5], uint32(payloadLen))
+
+	offset := 5
+	if flag {
+		frame[offset] = 1
+	}
+	offset++
+	frame[offset] = pkt.QoS
+	offset++
+	binary.BigEndian.PutUint16(frame[offset:offset+2], uint16(len(topicBytes)))
+	offset += 2
+	copy(frame[offset:offset+len(topicBytes)], topicBytes)
+	offset += len(topicBytes)
+	copy(frame[offset:offset+len(propBytes)], propBytes)
+	offset += len(propBytes)
+	copy(frame[offset:], pkt.Payload)
+	return frame
+}
+
+func decodePacketFrame(payload []byte) (flag bool, pkt *protocol.PublishPacket, ok bool) {
+	if len(payload) < 4 {
+		return false, nil, false
+	}
+	flag = payload[0] != 0
+	qos := payload[1]
+	topicLen := int(binary.BigEndian.Uint16(payload[2:4]))
+	if len(payload) < 4+topicLen {
+		return false, nil, false
+	}
+	topic := string(payload[4 : 4+topicLen])
+	rest := payload[4+topicLen:]
+
+	props, propConsumed, err := protocol.DecodeProperties(rest)
+	if err != nil {
+		return false, nil, false
+	}
+	if props != nil && props.IsEmpty() {
+		props = nil
+	}
+	var pubPayload []byte
+	if len(rest) > propConsumed {
+		pubPayload = append([]byte(nil), rest[propConsumed:]...)
+	}
+	return flag, &protocol.PublishPacket{
+		Topic:      topic,
+		QoS:        qos,
+		Properties: props,
+		Payload:    pubPayload,
+	}, true
+}
+
+// ForwardPublishPacket satisfies ExtendedClusterRPC, forwarding a full MQTT 5.0 PublishPacket.
+func (m *ClusterMesh) ForwardPublishPacket(targetNodeID string, pkt *protocol.PublishPacket) error {
+	if pkt == nil {
+		return nil
+	}
+	link, ok := m.getPeerLink(targetNodeID)
+	if !ok {
+		return ErrPeerNotFound
 	}
 
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	frame := encodePacketFrame(MsgForwardPubV5, pkt.Retain, pkt)
+	err := link.writeFrame(frame)
+	if err == nil {
+		m.getMetrics().IncClusterRoutedMsgs(1)
+	}
+	return err
+}
 
+// BroadcastRetained replicates a retained message set or deletion to all connected peers.
+func (m *ClusterMesh) BroadcastRetained(pkt *protocol.PublishPacket, deleted bool) error {
+	if pkt == nil {
+		return nil
+	}
+	links := m.snapshotPeers("")
+	if len(links) == 0 {
+		return nil
+	}
+
+	frame := encodePacketFrame(MsgRetainSync, deleted, pkt)
+	for _, link := range links {
+		_ = link.writeFrame(frame)
+	}
+	return nil
+}
+
+// BroadcastRoute satisfies cluster.ClusterRPC with reference-counted route propagation.
+func (m *ClusterMesh) BroadcastRoute(nodeID string, topic string, action byte) error {
+	var changed bool
 	var msgType byte
 	if action == 1 {
+		changed = m.router.AddLocalTopic(topic)
 		msgType = MsgRouteAdd
-	} else {
+	} else if action == 2 {
+		changed = m.router.RemoveLocalTopic(topic)
 		msgType = MsgRouteDel
+	} else {
+		return nil
+	}
+	if !changed {
+		return nil
+	}
+
+	links := m.snapshotPeers("")
+	if len(links) == 0 {
+		return nil
 	}
 
 	topicBytes := []byte(topic)
@@ -718,8 +1096,8 @@ func (m *ClusterMesh) BroadcastRoute(nodeID string, topic string, action byte) e
 	binary.BigEndian.PutUint32(frame[1:5], uint32(len(topicBytes)))
 	copy(frame[5:], topicBytes)
 
-	for _, conn := range m.peers {
-		_, _ = conn.Write(frame)
+	for _, link := range links {
+		_ = link.writeFrame(frame)
 	}
 	return nil
 }
@@ -732,8 +1110,11 @@ func (m *ClusterMesh) Close() error {
 			_ = m.listener.Close()
 		}
 		m.mu.Lock()
-		for _, conn := range m.peers {
-			_ = conn.Close()
+		m.closed = true
+		for _, link := range m.peers {
+			if link != nil && link.conn != nil {
+				_ = link.conn.Close()
+			}
 		}
 		m.mu.Unlock()
 	})
@@ -759,6 +1140,9 @@ func decodeHandshake(r io.Reader) (nodeID, listenAddr string, err error) {
 		return "", "", err
 	}
 	idLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if idLen > maxHandshakeFieldLen {
+		return "", "", fmt.Errorf("handshake nodeID length %d exceeds limit %d", idLen, maxHandshakeFieldLen)
+	}
 	idBuf := make([]byte, idLen)
 	if _, err = io.ReadFull(r, idBuf); err != nil {
 		return "", "", err
@@ -769,6 +1153,9 @@ func decodeHandshake(r io.Reader) (nodeID, listenAddr string, err error) {
 		return nodeID, "", nil // Graceful fallback if address len not sent
 	}
 	addrLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if addrLen > maxHandshakeFieldLen {
+		return nodeID, "", fmt.Errorf("handshake listenAddr length %d exceeds limit %d", addrLen, maxHandshakeFieldLen)
+	}
 	if addrLen > 0 {
 		addrBuf := make([]byte, addrLen)
 		if _, err = io.ReadFull(r, addrBuf); err != nil {
@@ -789,6 +1176,9 @@ func decodePeerTupleWithOffset(buf []byte) (nodeID, addr string, bytesRead int, 
 		return "", "", 0, io.ErrUnexpectedEOF
 	}
 	idLen := int(binary.BigEndian.Uint16(buf[:2]))
+	if idLen > maxHandshakeFieldLen {
+		return "", "", 0, fmt.Errorf("peer ID length %d exceeds limit %d", idLen, maxHandshakeFieldLen)
+	}
 	if len(buf) < 2+idLen+2 {
 		return "", "", 0, io.ErrUnexpectedEOF
 	}
@@ -796,6 +1186,9 @@ func decodePeerTupleWithOffset(buf []byte) (nodeID, addr string, bytesRead int, 
 	offset := 2 + idLen
 
 	addrLen := int(binary.BigEndian.Uint16(buf[offset : offset+2]))
+	if addrLen > maxHandshakeFieldLen {
+		return "", "", 0, fmt.Errorf("peer addr length %d exceeds limit %d", addrLen, maxHandshakeFieldLen)
+	}
 	offset += 2
 	if len(buf) < offset+addrLen {
 		return "", "", 0, io.ErrUnexpectedEOF

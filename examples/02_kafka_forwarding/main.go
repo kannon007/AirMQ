@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"os"
 	"time"
 
 	"mqtt/core"
 )
 
-// 模拟外部 Kafka 客户端生产者 (真实项目中可替换为 sarama 或 confluent-kafka-go)
+// 模拟外部 Kafka 客户端生产者 (生产环境可直接使用内置纯 Go CGO_ENABLED=0 Kafka Wire 协议管道，或替换为自定义异步客户端)
 type MockKafkaProducer struct{}
 
 func (k *MockKafkaProducer) SendMessage(topic, key string, payload []byte) error {
@@ -20,12 +21,19 @@ func (k *MockKafkaProducer) SendMessage(topic, key string, payload []byte) error
 
 func main() {
 	// -------------------------------------------------------------------------
-	// 方式 A：通过 core 内置工业级数据流管道转发 Kafka (推荐生产首选)
+	// 方式 A：通过 core 内置纯 Go (CGO_ENABLED=0) Kafka Wire 协议流式管道转发 (推荐生产首选)
 	// 特点：
-	//  1. L1 内存 Sharded RingBuffer + L2 磁盘段文件 Spooler 两级削峰；
-	//  2. 下游 Kafka 故障/网络抖动时自动跳闸熔断，消息安全落盘，恢复后自动批量回放；
-	//  3. 核心 MQTT EventLoop 零阻塞，保持 50 万 msg/s 高速推流。
+	//  1. 零 CGO 依赖：内置纯 Go Kafka 二进制 Wire 协议客户端 (Metadata + Produce API)，无需 librdkafka；
+	//  2. L1 内存 Sharded RingBuffer + L2 16MB 预分配磁盘段文件 Spooler 两级削峰；
+	//  3. 下游 Kafka 故障/网络抖动时自动跳闸熔断，消息安全落盘，恢复后自动批量回放；
+	//  4. 核心 MQTT EventLoop 零阻塞，保持高并发高速推流。
 	// -------------------------------------------------------------------------
+	spoolDir, err := os.MkdirTemp("", "airmq-kafka-spool-*")
+	if err != nil {
+		log.Fatalf("创建临时 Spool 目录失败: %v", err)
+	}
+	defer os.RemoveAll(spoolDir)
+
 	kafkaBrokers := []string{"127.0.0.1:9092"}
 	topicFilters := []string{"telemetry/#", "events/#"} // 仅转发这些 MQTT 主题
 
@@ -33,11 +41,11 @@ func main() {
 		core.WithTCP("127.0.0.1:18882"),
 		core.WithMemoryStore(),
 		core.WithMulticore(true),
-		// 启用内置 Kafka 流式管道
+		// 启用内置纯 Go Kafka Wire 流式管道 (配合 16MB 磁盘段文件削峰)
 		core.WithPipeline("kafka", map[string]any{
 			"brokers": kafkaBrokers,
 			"topic":   "iot_raw_telemetry",
-		}, topicFilters, "./data/pipeline_spool"),
+		}, topicFilters, spoolDir),
 		// 配置流式削峰参数：批次大小 1000 条，最大聚合等待 20ms，最大磁盘配额 5GB
 		core.WithPipelineSpool(1000, 20, 5),
 	)
@@ -46,7 +54,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("MQTT Broker (内置 Kafka 管道模式) 已启动在 127.0.0.1:18882")
+		log.Printf("MQTT Broker (内置纯 Go Kafka Wire 管道模式) 已启动在 127.0.0.1:18882")
 		_ = brokerWithPipeline.Start()
 	}()
 	time.Sleep(100 * time.Millisecond)
@@ -56,10 +64,10 @@ func main() {
 	// 方式 B：在业务微服务中利用 broker.Subscribe 进程内全量订阅并自定义转发 Kafka
 	// 特点：
 	//  1. 可以在 Go 代码中自由对数据做格式清洗、协议转码、分发到不同 Kafka 分区；
-	//  2. 灵活控制生产者批量发送（如 sarama.SyncProducer / AsyncProducer）。
+	//  2. 灵活控制生产者批量发送，全程纯 Go (CGO_ENABLED=0) 静态编译交付。
 	// -------------------------------------------------------------------------
 	brokerCustom, err := core.NewBroker(
-		core.WithTCP("127.0.0.1:18883"),
+		core.WithTCP("127.0.0.1:1883"),
 		core.WithMemoryStore(),
 	)
 	if err != nil {
@@ -92,7 +100,7 @@ func main() {
 	defer unsub()
 
 	go func() {
-		log.Printf("MQTT Broker (进程内自定义 Kafka 转发模式) 已启动在 :1884")
+		log.Printf("MQTT Broker (进程内自定义 Kafka 转发模式) 已启动在 127.0.0.1:1883")
 		_ = brokerCustom.Start()
 	}()
 	time.Sleep(100 * time.Millisecond)

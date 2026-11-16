@@ -127,6 +127,7 @@ var v2xAlarmPool = sync.Pool{
 
 func (p *V2XEmergencyAlarmProcessor) Process(c *core.Context) error {
 	alarm := v2xAlarmPool.Get().(*V2XAlarmPayload)
+	*alarm = V2XAlarmPayload{}
 	defer v2xAlarmPool.Put(alarm)
 
 	if err := json.Unmarshal(c.Message.Payload, alarm); err != nil {
@@ -165,6 +166,7 @@ func (p *V2XPrivacyMaskProcessor) Match(c *core.Context) bool {
 
 func (p *V2XPrivacyMaskProcessor) Process(c *core.Context) error {
 	t := v2xTelemetryPool.Get().(*V2XTelemetryPayload)
+	*t = V2XTelemetryPayload{}
 	defer v2xTelemetryPool.Put(t)
 
 	if err := json.Unmarshal(c.Message.Payload, t); err != nil {

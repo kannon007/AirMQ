@@ -3,11 +3,48 @@ package protocol
 import (
 	"encoding/binary"
 	"errors"
+	"strings"
+	"unicode/utf8"
 )
 
 var (
 	ErrEmptySubscription = errors.New("empty subscription list")
 )
+
+// ValidateSubscribeTopic verifies that a subscription topic filter meets MQTT 3.1.1 / 5.0 specification:
+// - Non-empty and valid UTF-8 without null characters ('\x00')
+// - Optional $share/{group}/{actual} with non-empty group (no '+', '#', '/') and non-empty actual filter
+// - '+' occupies an entire level; '#' appears only as the entire final level
+func ValidateSubscribeTopic(filter string) bool {
+	if len(filter) == 0 || !utf8.ValidString(filter) || strings.ContainsRune(filter, 0) {
+		return false
+	}
+	actualFilter := filter
+	if strings.HasPrefix(filter, "$share/") {
+		parts := strings.SplitN(filter[len("$share/"):], "/", 2)
+		if len(parts) < 2 || len(parts[0]) == 0 || len(parts[1]) == 0 {
+			return false
+		}
+		if strings.ContainsAny(parts[0], "+#/") {
+			return false
+		}
+		actualFilter = parts[1]
+	}
+
+	levels := strings.Split(actualFilter, "/")
+	for i, level := range levels {
+		if level == "#" {
+			if i != len(levels)-1 {
+				return false
+			}
+		} else if strings.Contains(level, "#") {
+			return false
+		} else if strings.Contains(level, "+") && level != "+" {
+			return false
+		}
+	}
+	return true
+}
 
 // TopicSub represents an individual topic filter and its subscription options.
 type TopicSub struct {
@@ -98,11 +135,17 @@ func DecodeSubscribe(data []byte, protoLevel ...byte) (*SubscribePacket, error) 
 	}
 
 	packetID := binary.BigEndian.Uint16(data)
+	if packetID == 0 {
+		return nil, ErrProtocolViolation
+	}
 	offset := 2
 
 	var props *Properties
 	isV5 := len(protoLevel) > 0 && protoLevel[0] == V50
-	if isV5 && offset < len(data) {
+	if isV5 {
+		if offset >= len(data) {
+			return nil, ErrIncompletePacket
+		}
 		p, consumed, err := DecodeProperties(data[offset:])
 		if err != nil {
 			return nil, err
@@ -123,7 +166,7 @@ func DecodeSubscribe(data []byte, protoLevel ...byte) (*SubscribePacket, error) 
 			return nil, ErrIncompletePacket
 		}
 		topic := string(data[offset : offset+topicLen])
-		if !ValidateTopicFilter(topic) {
+		if !ValidateSubscribeTopic(topic) {
 			return nil, ErrProtocolViolation
 		}
 		offset += topicLen
@@ -134,10 +177,23 @@ func DecodeSubscribe(data []byte, protoLevel ...byte) (*SubscribePacket, error) 
 		optByte := data[offset]
 		offset++
 
+		if (optByte & 0xC0) != 0 {
+			return nil, ErrProtocolViolation
+		}
+
 		qos := optByte & 0x03
+		if qos > QoS2 {
+			return nil, ErrProtocolViolation
+		}
 		noLocal := (optByte & 0x04) != 0
 		rap := (optByte & 0x08) != 0
 		rh := (optByte >> 4) & 0x03
+		if rh > 2 {
+			return nil, ErrProtocolViolation
+		}
+		if strings.HasPrefix(topic, "$share/") && noLocal {
+			return nil, ErrProtocolViolation
+		}
 
 		topics = append(topics, TopicSub{
 			Topic:             topic,
@@ -178,7 +234,7 @@ func (p *SubackPacket) Encode() ([]byte, error) {
 		codes = p.ReasonCodes
 	}
 
-	isV5 := p.ProtocolLevel == V50 || (p.ProtocolLevel == 0 && p.Properties != nil && !p.Properties.IsEmpty())
+	isV5 := p.ProtocolLevel == V50 || (p.ProtocolLevel == 0 && (len(p.ReasonCodes) > 0 || (p.Properties != nil && !p.Properties.IsEmpty())))
 	var propBytes []byte
 	if isV5 {
 		propBytes = EncodeProperties(p.Properties)
@@ -215,12 +271,16 @@ func DecodeSuback(data []byte, protoLevel ...byte) (*SubackPacket, error) {
 
 	var props *Properties
 	isV5 := len(protoLevel) > 0 && protoLevel[0] == V50
-	if isV5 && offset < len(data) {
-		p, consumed, err := DecodeProperties(data[offset:])
-		if err == nil && consumed > 0 {
-			props = p
-			offset += consumed
+	if isV5 {
+		if offset >= len(data) {
+			return nil, ErrIncompletePacket
 		}
+		p, consumed, err := DecodeProperties(data[offset:])
+		if err != nil {
+			return nil, err
+		}
+		props = p
+		offset += consumed
 	}
 
 	codes := make([]byte, len(data)-offset)
@@ -290,11 +350,17 @@ func DecodeUnsubscribe(data []byte, protoLevel ...byte) (*UnsubscribePacket, err
 	}
 
 	packetID := binary.BigEndian.Uint16(data)
+	if packetID == 0 {
+		return nil, ErrProtocolViolation
+	}
 	offset := 2
 
 	var props *Properties
 	isV5 := len(protoLevel) > 0 && protoLevel[0] == V50
-	if isV5 && offset < len(data) {
+	if isV5 {
+		if offset >= len(data) {
+			return nil, ErrIncompletePacket
+		}
 		p, consumed, err := DecodeProperties(data[offset:])
 		if err != nil {
 			return nil, err
@@ -315,7 +381,7 @@ func DecodeUnsubscribe(data []byte, protoLevel ...byte) (*UnsubscribePacket, err
 			return nil, ErrIncompletePacket
 		}
 		topic := string(data[offset : offset+topicLen])
-		if !ValidateTopicFilter(topic) {
+		if !ValidateSubscribeTopic(topic) {
 			return nil, ErrProtocolViolation
 		}
 		offset += topicLen
@@ -387,7 +453,10 @@ func DecodeUnsuback(data []byte, protoLevel ...byte) (*UnsubackPacket, error) {
 
 	var props *Properties
 	isV5 := len(protoLevel) > 0 && protoLevel[0] == V50
-	if isV5 && offset < len(data) {
+	if isV5 {
+		if offset >= len(data) {
+			return nil, ErrIncompletePacket
+		}
 		p, consumed, err := DecodeProperties(data[offset:])
 		if err != nil {
 			return nil, err

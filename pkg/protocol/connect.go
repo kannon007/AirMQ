@@ -160,12 +160,26 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 	connectFlags := payload[offset]
 	offset++
 
+	if (connectFlags & 0x01) != 0 {
+		return nil, ErrProtocolViolation
+	}
+
 	cleanSession := (connectFlags & 0x02) != 0
 	willFlag := (connectFlags & 0x04) != 0
 	willQoS := (connectFlags >> 3) & 0x03
 	willRetain := (connectFlags & 0x20) != 0
 	passwordFlag := (connectFlags & 0x40) != 0
 	usernameFlag := (connectFlags & 0x80) != 0
+
+	if !willFlag && (willQoS != 0 || willRetain) {
+		return nil, ErrProtocolViolation
+	}
+	if willFlag && willQoS > QoS2 {
+		return nil, ErrProtocolViolation
+	}
+	if (protoLevel == V311 || protoLevel == 3) && !usernameFlag && passwordFlag {
+		return nil, ErrProtocolViolation
+	}
 
 	keepAlive := binary.BigEndian.Uint16(payload[offset:])
 	offset += 2
@@ -175,6 +189,12 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 		props, consumed, err := DecodeProperties(payload[offset:])
 		if err != nil {
 			return nil, err
+		}
+		if props != nil {
+			if (props.ReceiveMaximum != nil && *props.ReceiveMaximum == 0) ||
+				(props.MaximumPacketSize != nil && *props.MaximumPacketSize == 0) {
+				return nil, ErrProtocolViolation
+			}
 		}
 		connectProps = props
 		offset += consumed
@@ -190,6 +210,9 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 		return nil, ErrIncompletePacket
 	}
 	clientID := string(payload[offset : offset+clientIDLen])
+	if !isValidMQTTString(clientID) {
+		return nil, ErrProtocolViolation
+	}
 	offset += clientIDLen
 
 	var willProperties *Properties
@@ -214,6 +237,9 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 			return nil, ErrIncompletePacket
 		}
 		willTopic = string(payload[offset : offset+wtLen])
+		if !ValidatePublishTopic(willTopic) {
+			return nil, ErrProtocolViolation
+		}
 		offset += wtLen
 
 		if offset+2 > len(payload) {
@@ -224,7 +250,7 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 		if offset+wmLen > len(payload) {
 			return nil, ErrIncompletePacket
 		}
-		willMessage = payload[offset : offset+wmLen]
+		willMessage = append([]byte(nil), payload[offset:offset+wmLen]...)
 		offset += wmLen
 	}
 
@@ -239,6 +265,9 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 			return nil, ErrIncompletePacket
 		}
 		username = string(payload[offset : offset+unLen])
+		if !isValidMQTTString(username) {
+			return nil, ErrProtocolViolation
+		}
 		offset += unLen
 	}
 
@@ -252,7 +281,7 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 		if offset+pwLen > len(payload) {
 			return nil, ErrIncompletePacket
 		}
-		password = payload[offset : offset+pwLen]
+		password = append([]byte(nil), payload[offset:offset+pwLen]...)
 		offset += pwLen
 	}
 
@@ -291,17 +320,18 @@ func (p *ConnackPacket) Type() byte {
 }
 
 func (p *ConnackPacket) Encode() ([]byte, error) {
-	code := p.ReturnCode
-	if code == 0 && p.ReasonCode != 0 {
-		code = p.ReasonCode
-	}
+	isV5 := p.ProtocolLevel == V50 || (p.ProtocolLevel == 0 && p.Properties != nil && !p.Properties.IsEmpty())
 
-	var sessFlag byte
-	if p.SessionPresent {
-		sessFlag = 1
-	}
+	if isV5 {
+		code := p.ReasonCode
+		if code == 0 && p.ReturnCode != 0 {
+			code = mapV3ReturnCodeToV5(p.ReturnCode)
+		}
+		var sessFlag byte
+		if p.SessionPresent && code == 0 {
+			sessFlag = 1
+		}
 
-	if p.ProtocolLevel == V50 || (p.Properties != nil && !p.Properties.IsEmpty()) {
 		// MQTT 5.0 CONNACK with Properties
 		propBytes := EncodeProperties(p.Properties)
 		remLen := 2 + len(propBytes)
@@ -325,8 +355,55 @@ func (p *ConnackPacket) Encode() ([]byte, error) {
 	}
 
 	// Standard MQTT 3.1.1 4-byte CONNACK
-	buf := []byte{CONNACK << 4, 2, sessFlag, code}
-	return buf, nil
+	code := p.ReturnCode
+	if code == 0 && p.ReasonCode != 0 {
+		code = p.ReasonCode
+	}
+	if code > CodeNotAuthorized {
+		code = mapV5ReasonCodeToV3(code)
+	}
+	var sessFlag byte
+	if p.SessionPresent && code == 0 {
+		sessFlag = 1
+	}
+	return []byte{CONNACK << 4, 2, sessFlag, code}, nil
+}
+
+func mapV3ReturnCodeToV5(code byte) byte {
+	switch code {
+	case CodeAccepted:
+		return ReasonSuccess
+	case CodeUnacceptableProtocolVersion:
+		return ReasonUnsupportedProtocolVersion
+	case CodeIdentifierRejected:
+		return ReasonClientIdentifierNotValid
+	case CodeServerUnavailable:
+		return ReasonServerUnavailable
+	case CodeBadUsernameOrPassword:
+		return ReasonBadUserOrPassword
+	case CodeNotAuthorized:
+		return ReasonNotAuthorized
+	default:
+		if code >= 0x80 {
+			return code
+		}
+		return ReasonUnspecifiedError
+	}
+}
+
+func mapV5ReasonCodeToV3(code byte) byte {
+	switch code {
+	case ReasonNotAuthorized:
+		return CodeNotAuthorized
+	case ReasonBadUserOrPassword:
+		return CodeBadUsernameOrPassword
+	case ReasonClientIdentifierNotValid:
+		return CodeIdentifierRejected
+	case ReasonUnsupportedProtocolVersion:
+		return CodeUnacceptableProtocolVersion
+	default:
+		return CodeServerUnavailable
+	}
 }
 
 // DecodeConnack parses a CONNACK packet from payload (excluding fixed header).

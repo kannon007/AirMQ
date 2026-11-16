@@ -159,10 +159,6 @@ func (s *Server) GetClientDetail(clientID string) (*ClientDetail, bool) {
 			for top := range sess.GetSubscriptions() {
 				subs = append(subs, top)
 			}
-			willTopic := ""
-			if sess.WillPacket != nil {
-				willTopic = sess.WillPacket.Topic
-			}
 			return &ClientDetail{
 				ClientSummary: ClientSummary{
 					ClientID:      clientID,
@@ -176,7 +172,7 @@ func (s *Server) GetClientDetail(clientID string) (*ClientDetail, bool) {
 					Subscriptions: len(subs),
 				},
 				Subscriptions: subs,
-				WillTopic:     willTopic,
+				WillTopic:     "",
 				IsTLS:         false,
 			}, true
 		}
@@ -202,14 +198,12 @@ func (s *Server) GetClientDetail(clientID string) (*ClientDetail, bool) {
 			proto = "MQTT 5.0"
 		}
 		keepAlive = int(entry.ctx.KeepAlive.Seconds())
+		willTopic = entry.ctx.WillTopic
 		if entry.ctx.Session != nil {
 			connectedAt = entry.ctx.Session.ConnectedAt
 			cleanSession = entry.ctx.Session.CleanSession
 			for top := range entry.ctx.Session.GetSubscriptions() {
 				subs = append(subs, top)
-			}
-			if entry.ctx.Session.WillPacket != nil {
-				willTopic = entry.ctx.Session.WillPacket.Topic
 			}
 		}
 		isTLS = entry.ctx.IsTLS
@@ -297,11 +291,21 @@ func (s *Server) GetSubscriptions(page, limit int, query string) ([]Subscription
 // UnsubscribeClient removes a specific subscription for a client.
 func (s *Server) UnsubscribeClient(clientID, topic string) error {
 	sess, ok := s.sessionMgr.Get(clientID)
-	if !ok {
+	if !ok || sess == nil {
 		return fmt.Errorf("client %q session not found", clientID)
+	}
+	subs := sess.GetSubscriptions()
+	if _, exists := subs[topic]; !exists {
+		return fmt.Errorf("client %q is not subscribed to %q", clientID, topic)
 	}
 	sess.RemoveSubscription(topic)
 	s.router.Unsubscribe(topic, clientID)
+	if !sess.CleanSession {
+		s.persistSession(sess)
+	}
+	if s.clusterMesh != nil {
+		_ = s.clusterMesh.BroadcastRoute("", topic, 2)
+	}
 	return nil
 }
 
@@ -332,8 +336,17 @@ func (s *Server) GetRetainedMessages() ([]RetainedSummary, error) {
 
 // DeleteRetainedMessage deletes a retained message for a given topic.
 func (s *Server) DeleteRetainedMessage(topic string) error {
-	return s.store.DeleteRetained(topic)
+	err := s.store.DeleteRetained(topic)
+	if err == nil && s.clusterMesh != nil {
+		_ = s.clusterMesh.BroadcastRetained(&protocol.PublishPacket{
+			Topic:  topic,
+			Retain: true,
+		}, true)
+	}
+	return err
 }
+
+const internalPublisherID = "$internal"
 
 // PublishMessage sends a message into the broker directly.
 func (s *Server) PublishMessage(topic string, qos byte, retain bool, payload []byte) error {
@@ -350,7 +363,7 @@ func (s *Server) PublishMessage(topic string, qos byte, retain bool, payload []b
 	}
 
 	if s.hookMgr != nil && s.hookMgr.HasHooks() {
-		hookCtx := hook.NewClientContext("$internal", "$internal", "127.0.0.1")
+		hookCtx := hook.NewClientContext(internalPublisherID, internalPublisherID, "127.0.0.1")
 		drop, err := s.hookMgr.FirePublish(hookCtx, pkt)
 		if err != nil || drop {
 			if err != nil {
@@ -362,13 +375,15 @@ func (s *Server) PublishMessage(topic string, qos byte, retain bool, payload []b
 
 	if s.pipelineRouter != nil && s.pipelineRouter.HasPipelines() {
 		pipeMsg := pipeline.AcquireMessage()
-		pipeMsg.ClientID = "$internal"
+		pipeMsg.ClientID = internalPublisherID
 		pipeMsg.Topic = topic
 		pipeMsg.Payload = payload
 		pipeMsg.QoS = qos
 
 		err := s.pipelineRouter.Process(context.Background(), pipeMsg)
+		topic = pipeMsg.Topic
 		payload = pipeMsg.Payload
+		pkt.Topic = topic
 		pkt.Payload = payload
 		pipeline.ReleaseMessage(pipeMsg)
 
@@ -380,22 +395,28 @@ func (s *Server) PublishMessage(topic string, qos byte, retain bool, payload []b
 	if retain {
 		if len(payload) == 0 {
 			_ = s.store.DeleteRetained(topic)
+			if s.clusterMesh != nil {
+				_ = s.clusterMesh.BroadcastRetained(pkt, true)
+			}
 		} else {
 			_ = s.store.SetRetained(topic, pkt)
+			if s.clusterMesh != nil {
+				_ = s.clusterMesh.BroadcastRetained(pkt, false)
+			}
 		}
 	}
 
 	if s.pipeline != nil {
-		s.pipeline.IngestDirect("$dashboard_admin", topic, payload, qos)
+		s.pipeline.IngestDirect(internalPublisherID, topic, payload, qos)
 	}
 
 	if s.clusterRouter != nil {
-		_ = s.clusterRouter.RouteToCluster(topic, qos, payload)
+		_ = s.clusterRouter.RoutePublishToCluster(pkt)
 	}
 
-	s.dispatchPublish(pkt, "$dashboard_admin")
-	s.metrics.MsgsReceivedQoS0.Add(1)
-	s.metrics.BytesReceivedTotal.Add(uint64(len(payload)))
+	s.dispatchPublish(pkt, internalPublisherID)
+	s.metrics.IncMsgReceived(qos)
+	s.metrics.AddBytesReceived(len(payload))
 	return nil
 }
 
@@ -417,10 +438,15 @@ func (s *Server) GetListeners() []ListenerSummary {
 				activeConns = s.metrics.ConnsActiveQUIC.Load()
 			}
 
+			addrStr := ""
+			if l.Addr() != nil {
+				addrStr = l.Addr().String()
+			}
+
 			list = append(list, ListenerSummary{
 				Name:        l.Name(),
 				Protocol:    l.Protocol(),
-				Address:     l.Addr().String(),
+				Address:     addrStr,
 				Status:      "running",
 				ActiveConns: activeConns,
 			})

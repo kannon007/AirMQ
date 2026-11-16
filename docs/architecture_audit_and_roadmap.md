@@ -12,8 +12,8 @@
 
 * **超高性能主题路由**：Token Interning + ART 自适应基数树 + Lock-Free COW Fast-Path，实测达到 **9,600 万次匹配/秒 (12.18ns/op, 0 堆分配)**。
 * **零拷贝极速分发**：QoS 0 裸流线缆旁路转发，单机瞬时推流冲刺速率突破 **560,000 msg/s**，在 200,000 msg/s 饱和压测下保持 **0.0000% 消息丢失**。
-* **协议双模完备性**：完整覆盖 **MQTT 3.1.1** 与 **MQTT 5.0** 核心规范，包括 QoS 0/1/2 严格 4 步握手、LWT 遗嘱消息、26 种属性 TLV、40+ 种 Reason Codes、NoLocal、RetainHandling 等。
-* **自动化测试防线**：四阶段自动化回归套件 (`tools/testsuite` + `run_all_tests.ps1/sh`)，构建、单元测试、14 项协议一致性矩阵、高吞吐压测全量 100% 通过。
+* **协议双模完备性**：完整覆盖 **MQTT 3.1.1** 与 **MQTT 5.0** 核心规范，包括 QoS 0/1/2 严格 4 步握手、LWT 遗嘱消息与遗嘱延迟、Topic Alias、Message Expiry、Subscription Identifiers、Shared Subscriptions、Enhanced Auth、26+ 种属性 TLV、Reason Codes、NoLocal、RetainHandling 等。
+* **自动化测试防线**：四阶段纯 Go (`CGO_ENABLED=0`) 自动化回归套件 (`tools/testsuite` + `scripts/run_all_tests.ps1/sh`)，覆盖静态构建、全量单元测试、完整 `pkg/server` 协议一致性与传输/集群集成测试及高吞吐压测，100% 通过。
 
 ---
 
@@ -113,7 +113,7 @@ BadgerDB 将 **Key 与 Value 彻底分离**：
 | :--- | :--- | :--- | :--- |
 | **5.1 Prometheus Metrics 监控指标输出** | **高** | 运维黑盒，无法实时观测连接数、流入流出 QPS、延迟分布、丢包率等核心健康状态。 | 暴露 `/metrics` HTTP 端点，输出标准 Prometheus 监控格式指标。 |
 | **5.2 流量整形与限流反压 (Rate Limiting)** | **中** | 异常传感器或恶意攻击并发狂发消息时，可能压垮 Broker CPU、内存及后端 Kafka。 | 基于令牌桶（Token Bucket）算法实现连接建立速率限流与单客户端 Publish QPS 限流。 |
-| **5.3 RESTful 运维管理 API** | **低** | 无法动态查询当前在线客户端列表、强制踢除恶意客户端连接。 | 暴露轻量级 REST API：`GET /api/v1/clients`、`POST /api/v1/clients/{id}/kick` 等。 |
+| **5.3 程序化运维与治理接口** | **已落地** | 外部嵌入式微服务或管理控制面需查询在线客户端、订阅、保留消息、桥接与规则，并支持动态断开连接。 | 移除独立 `dashboard/` 与 `web/`，保持纯 Go 无头内核；在 `core.Broker` 暴露无锁/只读快照程序化遥测 API（`GetOverview`、`GetClients`、`KickClient`、`GetSubscriptions`、`GetRules`、`GetBridges`、`PingBridge` 等）。 |
 
 ---
 
@@ -147,7 +147,7 @@ BadgerDB 将 **Key 与 Value 彻底分离**：
     ├── 任务 4.1: CPU Cache-Line 对齐的 L1 分片无锁 RingBuffer (快速 Ingest 耗时 ~20ns, 0 堆分配) [已完成]
     ├── 任务 4.2: 严格批量写入机制与预分配 16MB 段文件 L2 磁盘 Spooler (消除 OS 元数据锁争用) [已完成]
     ├── 任务 4.3: 熔断自愈与有界配额保护 (后端故障自动跳闸落盘，恢复后自动探测并重放，旧段自剪裁) [已完成]
-    └── 任务 4.4: 插件式 Sink 驱动注册表 (原生 Kafka / Stdout / Mock 驱动，支持二次扩展) [已完成]
+    └── 任务 4.4: 纯 Go (CGO_ENABLED=0) Wire 协议 Sink 驱动与多桥接规则引擎 (Kafka / Redpanda / NATS / Stdout / Mock) [已完成]
         │
         ▼  [通过 run_all_tests & bench_comparison 压测验证: 72,000+ msg/s 零损耗, 0.0000% 丢失率]
   【阶段五: 传输层抽象解耦与 MQTT over QUIC 工业级实现】 [已完成 ✅]
@@ -181,6 +181,6 @@ BadgerDB 将 **Key 与 Value 彻底分离**：
    - **零性能回退保障**：保留底层紧凑结构与原有 TCP Fast-Path 机制，Trie 路由匹配依然保持 **25ns/op，0 堆分配**；
    - **RFC 9000 QUIC 核心特性落地**：实现 0-RTT 极速握手，单连接多流隔离，以及移动弱网下基于 Connection ID 的 **Connection Migration（连接无感漫游迁移）**，实测双网卡/多路径无丢包切换；
    - **全协议跨网互通**：QUIC 发出的发布消息无缝直达 TCP、TLS、WebSocket 订阅者，实现真正的全协议统一消息总线。
-6. **统一测试套件验收**：涵盖全组件单元测试、多进程端到端自组网测试、24 项协议与传输集成测试以及 200,000 msg/s 极速烟雾压测，保持 **0.0000% 丢失率**。
+6. **统一测试套件验收**：涵盖全组件单元测试 (`core` 及全部 `pkg/*`)、多进程端到端自组网测试、全量 `pkg/server` 协议与传输集成测试以及 200,000 msg/s 极速烟雾压测，保持 **0.0000% 丢失率**。
 
 

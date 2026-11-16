@@ -120,8 +120,8 @@ func (r *Router) recompile() {
 		}
 		if pat == "#" {
 			entry.isWild = true
-		} else if strings.HasSuffix(pat, "/#") {
-			entry.prefix = strings.TrimSuffix(pat, "#")
+		} else if strings.HasSuffix(pat, "/#") && !strings.Contains(pat, "+") {
+			entry.prefix = strings.TrimSuffix(pat, "/#")
 		} else if strings.Contains(pat, "+") || strings.Contains(pat, "#") {
 			entry.isWild = true
 		} else {
@@ -159,14 +159,18 @@ func (r *Router) Process(ctx context.Context, msg *Message) error {
 }
 
 func matchRoute(entry routeEntry, topic string) bool {
+	// MQTT spec §4.7.2: wildcards starting with # or + must not match $-prefixed topics.
+	if len(topic) > 0 && topic[0] == '$' && len(entry.pattern) > 0 && (entry.pattern[0] == '#' || entry.pattern[0] == '+') {
+		return false
+	}
 	if entry.pattern == "#" {
 		return true
 	}
 	if entry.isExact {
 		return entry.pattern == topic
 	}
-	if entry.prefix != "" && strings.HasPrefix(topic, entry.prefix) {
-		return true
+	if entry.prefix != "" {
+		return topic == entry.prefix || (len(topic) > len(entry.prefix) && topic[len(entry.prefix)] == '/' && strings.HasPrefix(topic, entry.prefix))
 	}
 	if entry.isWild {
 		return MatchTopicFilter(entry.pattern, topic)

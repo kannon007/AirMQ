@@ -50,6 +50,7 @@ type clusterConfigWrapper struct {
 	listenAddr string
 	seeds      []string
 	peers      []string
+	secret     string
 }
 
 // Option configures the Broker during initialization.
@@ -209,14 +210,26 @@ func WithPipeline(driver string, driverConfig map[string]any, topicFilters []str
 		if spoolDir == "" {
 			spoolDir = "./data/pipeline_spool"
 		}
+		batchSize, flushMs, maxQuotaGB := 1000, 20, 5
+		if c.pipelineConfig != nil {
+			if c.pipelineConfig.batchSize > 0 {
+				batchSize = c.pipelineConfig.batchSize
+			}
+			if c.pipelineConfig.flushMs > 0 {
+				flushMs = c.pipelineConfig.flushMs
+			}
+			if c.pipelineConfig.maxQuotaGB > 0 {
+				maxQuotaGB = c.pipelineConfig.maxQuotaGB
+			}
+		}
 		c.pipelineConfig = &pipelineConfigWrapper{
 			driver:       driver,
 			driverConfig: driverConfig,
 			filters:      topicFilters,
 			spoolDir:     spoolDir,
-			batchSize:    1000,
-			flushMs:      20,
-			maxQuotaGB:   5,
+			batchSize:    batchSize,
+			flushMs:      flushMs,
+			maxQuotaGB:   maxQuotaGB,
 		}
 	}
 }
@@ -224,16 +237,21 @@ func WithPipeline(driver string, driverConfig map[string]any, topicFilters []str
 // WithPipelineSpool configures pipeline spool tuning (batch size, flush timeout ms, max quota GB).
 func WithPipelineSpool(batchSize, flushMs, maxQuotaGB int) Option {
 	return func(c *brokerConfig) {
-		if c.pipelineConfig != nil {
-			if batchSize > 0 {
-				c.pipelineConfig.batchSize = batchSize
+		if c.pipelineConfig == nil {
+			c.pipelineConfig = &pipelineConfigWrapper{
+				batchSize:  1000,
+				flushMs:    20,
+				maxQuotaGB: 5,
 			}
-			if flushMs > 0 {
-				c.pipelineConfig.flushMs = flushMs
-			}
-			if maxQuotaGB > 0 {
-				c.pipelineConfig.maxQuotaGB = maxQuotaGB
-			}
+		}
+		if batchSize > 0 {
+			c.pipelineConfig.batchSize = batchSize
+		}
+		if flushMs > 0 {
+			c.pipelineConfig.flushMs = flushMs
+		}
+		if maxQuotaGB > 0 {
+			c.pipelineConfig.maxQuotaGB = maxQuotaGB
 		}
 	}
 }
@@ -260,6 +278,16 @@ func WithClusterPeers(peers []string) Option {
 	}
 }
 
+// WithClusterSecret sets the shared HMAC secret used to authenticate cluster mesh frames.
+func WithClusterSecret(secret string) Option {
+	return func(c *brokerConfig) {
+		if c.clusterConfig == nil {
+			c.clusterConfig = &clusterConfigWrapper{}
+		}
+		c.clusterConfig.secret = secret
+	}
+}
+
 // WithPipe binds a topic filter to a composable Pipe.
 func WithPipe(topicFilter string, p *Pipe) Option {
 	return func(c *brokerConfig) {
@@ -273,9 +301,16 @@ func WithPipe(topicFilter string, p *Pipe) Option {
 }
 
 // WithProcessor binds a named processor directly to a topic filter.
+// Multiple processors bound to the same topicFilter are chained sequentially in a shared Pipe.
 func WithProcessor(topicFilter string, name string, proc Processor) Option {
 	return func(c *brokerConfig) {
 		if proc != nil && topicFilter != "" {
+			for _, binding := range c.pipelines {
+				if binding.topicFilter == topicFilter && binding.pipeline != nil {
+					binding.pipeline.Add(name, proc)
+					return
+				}
+			}
 			p := NewPipe()
 			p.Add(name, proc)
 			c.pipelines = append(c.pipelines, pipelineBindingConfig{

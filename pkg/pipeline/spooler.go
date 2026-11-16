@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,9 +17,11 @@ const (
 )
 
 type SpoolMeta struct {
-	ActiveWriteSeg uint64 `json:"active_write_seg"`
-	ActiveReadSeg  uint64 `json:"active_read_seg"`
-	ReadOffset     int64  `json:"read_offset"`
+	WriteSeq     uint64 `json:"write_seq"`
+	WriteOffset  int64  `json:"write_offset"`
+	ReadSeq      uint64 `json:"read_seq"`
+	ReadOffset   int64  `json:"read_offset"`
+	PendingCount int64  `json:"pending_count"`
 }
 
 // DiskSpooler provides pre-allocated, strictly-batched, append-only segmented disk spooling.
@@ -76,41 +79,56 @@ func (s *DiskSpooler) segPath(id uint64) string {
 func (s *DiskSpooler) recover() error {
 	metaFile := s.metaPath()
 	meta := SpoolMeta{
-		ActiveWriteSeg: 1,
-		ActiveReadSeg:  1,
-		ReadOffset:     0,
+		WriteSeq: 1,
+		ReadSeq:  1,
 	}
 
 	if data, err := os.ReadFile(metaFile); err == nil {
 		_ = json.Unmarshal(data, &meta)
 	}
+	if meta.WriteSeq == 0 {
+		meta.WriteSeq = 1
+	}
+	if meta.ReadSeq == 0 {
+		meta.ReadSeq = 1
+	}
+	if meta.ReadSeq > meta.WriteSeq {
+		meta.ReadSeq = meta.WriteSeq
+		meta.ReadOffset = 0
+	}
+	if meta.WriteOffset < 0 {
+		meta.WriteOffset = 0
+	}
+	if meta.ReadOffset < 0 {
+		meta.ReadOffset = 0
+	}
 
-	s.writeSegID = meta.ActiveWriteSeg
-	s.readSegID = meta.ActiveReadSeg
+	s.writeSegID = meta.WriteSeq
+	s.writeBytes = meta.WriteOffset
+	s.readSegID = meta.ReadSeq
 	s.readBytes = meta.ReadOffset
+	if meta.PendingCount > 0 {
+		s.pendingCount.Store(meta.PendingCount)
+	}
+	if s.readSegID == s.writeSegID && s.readBytes >= s.writeBytes {
+		s.pendingCount.Store(0)
+	}
 
-	// Open or create write segment
+	// Open or create active write segment
 	wPath := s.segPath(s.writeSegID)
 	f, err := os.OpenFile(wPath, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
 		return fmt.Errorf("failed to open write segment %s: %w", wPath, err)
 	}
-	stat, _ := f.Stat()
-	if stat.Size() < s.maxSegmentSize {
+	if stat, err := f.Stat(); err == nil && stat.Size() < s.maxSegmentSize {
 		// Pre-allocate to eliminate filesystem metadata lock contention during writes
 		_ = f.Truncate(s.maxSegmentSize)
 	}
 	s.writeFile = f
-	s.writeBytes = meta.ReadOffset // Fallback to recorded offset or actual byte count
-	if stat.Size() > 0 && s.writeBytes == 0 {
-		// Detect write offset from file size if existing
-		s.writeBytes = 0
-	}
 
-	// Open read segment
+	// Open active read segment if present
 	rPath := s.segPath(s.readSegID)
-	rf, err := os.OpenFile(rPath, os.O_RDONLY, 0644)
-	if err == nil {
+	if rf, err := os.OpenFile(rPath, os.O_RDONLY, 0644); err == nil {
 		_, _ = rf.Seek(s.readBytes, io.SeekStart)
 		s.readFile = rf
 	}
@@ -119,26 +137,57 @@ func (s *DiskSpooler) recover() error {
 }
 
 func (s *DiskSpooler) saveMeta() {
-	meta := SpoolMeta{
-		ActiveWriteSeg: s.writeSegID,
-		ActiveReadSeg:  s.readSegID,
-		ReadOffset:     s.readBytes,
+	pending := s.pendingCount.Load()
+	if pending < 0 {
+		pending = 0
 	}
-	data, _ := json.Marshal(meta)
-	_ = os.WriteFile(s.metaPath(), data, 0644)
+	meta := SpoolMeta{
+		WriteSeq:     s.writeSegID,
+		WriteOffset:  s.writeBytes,
+		ReadSeq:      s.readSegID,
+		ReadOffset:   s.readBytes,
+		PendingCount: pending,
+	}
+	data, err := json.Marshal(meta)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(s.dir, "spool.meta.tmp.*")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, s.metaPath()); err != nil {
+		_ = os.Remove(tmpPath)
+	}
 }
 
 // DiskUsage returns the estimated bytes occupied by current segments.
 func (s *DiskSpooler) DiskUsage() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.writeSegID < s.readSegID {
+		return 0
+	}
 	return int64(s.writeSegID-s.readSegID+1) * s.maxSegmentSize
 }
 
 // enforceQuota checks if disk usage exceeds maxDiskQuota and prunes oldest unread segments.
 func (s *DiskSpooler) enforceQuota() {
-	currentUsage := int64(s.writeSegID-s.readSegID+1) * s.maxSegmentSize
-	if currentUsage > s.maxDiskQuota && s.readSegID < s.writeSegID {
+	for s.readSegID < s.writeSegID {
+		currentUsage := int64(s.writeSegID-s.readSegID+1) * s.maxSegmentSize
+		if currentUsage <= s.maxDiskQuota {
+			break
+		}
 		// Drop oldest segment to protect host disk from running out of space
 		oldPath := s.segPath(s.readSegID)
 		if s.readFile != nil {
@@ -152,7 +201,29 @@ func (s *DiskSpooler) enforceQuota() {
 	}
 }
 
-// AppendBatch writes an entire batch of records in ONE single file.Write system call!
+func (s *DiskSpooler) rotateSegmentLocked() error {
+	if s.writeFile != nil {
+		// Truncate trailing pre-allocated zero padding before closing so readers hit clean io.EOF
+		_ = s.writeFile.Truncate(s.writeBytes)
+		_ = s.writeFile.Sync()
+		_ = s.writeFile.Close()
+		s.writeFile = nil
+	}
+
+	s.writeSegID++
+	wPath := s.segPath(s.writeSegID)
+	f, err := os.OpenFile(wPath, os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		return fmt.Errorf("failed to create new pre-allocated segment %s: %w", wPath, err)
+	}
+	_ = f.Truncate(s.maxSegmentSize)
+	s.writeFile = f
+	s.writeBytes = 0
+	s.saveMeta()
+	return nil
+}
+
+// AppendBatch writes an entire batch of records in ONE single file.WriteAt system call.
 // Strictly forbids single-record writes to protect disk IOPS and OS PageCache.
 func (s *DiskSpooler) AppendBatch(records []*Record) error {
 	if len(records) == 0 {
@@ -174,21 +245,21 @@ func (s *DiskSpooler) AppendBatch(records []*Record) error {
 
 	batchBytes := int64(len(*bufPtr))
 
-	// 2. Rotate segment if this batch would exceed pre-allocated segment size
-	if s.writeBytes+batchBytes > s.maxSegmentSize {
-		_ = s.writeFile.Close()
+	// 2. Rotate segment if current non-empty segment would exceed maxSegmentSize.
+	// A single batch larger than maxSegmentSize is allowed into an empty segment before rotating.
+	if s.writeBytes > 0 && s.writeBytes+batchBytes > s.maxSegmentSize {
+		if err := s.rotateSegmentLocked(); err != nil {
+			return err
+		}
+	}
 
-		s.writeSegID++
+	if s.writeFile == nil {
 		wPath := s.segPath(s.writeSegID)
 		f, err := os.OpenFile(wPath, os.O_CREATE|os.O_RDWR, 0644)
 		if err != nil {
-			return fmt.Errorf("failed to create new pre-allocated segment %s: %w", wPath, err)
+			return err
 		}
-		// Pre-allocate segment
-		_ = f.Truncate(s.maxSegmentSize)
 		s.writeFile = f
-		s.writeBytes = 0
-		s.saveMeta()
 	}
 
 	// 3. Write contiguous block in single syscall to OS PageCache
@@ -198,8 +269,33 @@ func (s *DiskSpooler) AppendBatch(records []*Record) error {
 	}
 	s.writeBytes += int64(n)
 	s.pendingCount.Add(int64(len(records)))
+	s.saveMeta()
 
 	return nil
+}
+
+func (s *DiskSpooler) advanceReadSegmentLocked() bool {
+	if s.readFile != nil {
+		_ = s.readFile.Close()
+		s.readFile = nil
+	}
+	_ = os.Remove(s.segPath(s.readSegID))
+
+	s.readSegID++
+	s.readBytes = 0
+	s.saveMeta()
+
+	if s.readSegID > s.writeSegID {
+		return false
+	}
+
+	nextPath := s.segPath(s.readSegID)
+	nextF, err := os.OpenFile(nextPath, os.O_RDONLY, 0644)
+	if err != nil {
+		return false
+	}
+	s.readFile = nextF
+	return true
 }
 
 // ReadBatch reads up to maxCount records from the active read segment.
@@ -226,40 +322,48 @@ func (s *DiskSpooler) ReadBatch(maxCount int) ([]*Record, error) {
 	for len(records) < maxCount {
 		// Stop if caught up with active write bytes in the same segment
 		if s.readSegID == s.writeSegID && s.readBytes >= s.writeBytes {
+			s.pendingCount.Store(0)
 			break
 		}
 
 		rec, bytesRead, err := DecodeRecord(s.readFile)
 		if err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF || err == ErrCorruptRecord {
-				if s.readSegID < s.writeSegID {
-					// Read segment finished, prune and advance to next segment
-					_ = s.readFile.Close()
-					s.readFile = nil
-					oldPath := s.segPath(s.readSegID)
-					_ = os.Remove(oldPath)
-
-					s.readSegID++
-					s.readBytes = 0
-					s.saveMeta()
-
-					nextPath := s.segPath(s.readSegID)
-					nextF, openErr := os.OpenFile(nextPath, os.O_RDONLY, 0644)
-					if openErr != nil {
-						break
-					}
-					s.readFile = nextF
+			if errors.Is(err, ErrCorruptRecord) {
+				if bytesRead > 0 {
+					s.readBytes += int64(bytesRead)
+					_, _ = s.readFile.Seek(s.readBytes, io.SeekStart)
+					s.pendingCount.Add(-1)
+					continue
+				}
+				if s.readSegID < s.writeSegID && s.advanceReadSegmentLocked() {
 					continue
 				}
 				break
 			}
-			s.readBytes += int64(bytesRead)
+
+			if err == io.EOF || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrInvalidRecordSize) {
+				if s.readSegID < s.writeSegID {
+					if s.advanceReadSegmentLocked() {
+						continue
+					}
+				}
+				break
+			}
+
+			if bytesRead > 0 {
+				s.readBytes += int64(bytesRead)
+			}
 			break
 		}
 
 		s.readBytes += int64(bytesRead)
 		records = append(records, rec)
 		s.pendingCount.Add(-1)
+	}
+
+	// If we finished reading an older segment right on boundary, advance cleanly
+	if s.readSegID == s.writeSegID && s.readBytes >= s.writeBytes {
+		s.pendingCount.Store(0)
 	}
 
 	s.saveMeta()
@@ -305,6 +409,7 @@ func (s *DiskSpooler) Close() error {
 	defer s.mu.Unlock()
 
 	if s.writeFile != nil {
+		_ = s.writeFile.Truncate(s.writeBytes)
 		_ = s.writeFile.Sync()
 		_ = s.writeFile.Close()
 		s.writeFile = nil

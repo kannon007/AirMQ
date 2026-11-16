@@ -13,31 +13,17 @@ import (
 	"time"
 
 	"mqtt/core"
-	"mqtt/dashboard"
 	"mqtt/pkg/hook"
 	"mqtt/pkg/plugin/auth_http"
-	"mqtt/pkg/plugin/kafka"
 	"mqtt/pkg/server"
 	"mqtt/pkg/store"
 )
-
-type stdoutKafkaProducer struct{}
-
-func (s *stdoutKafkaProducer) ProduceBatch(messages []*kafka.KafkaMessage) error {
-	log.Printf("[KafkaBridge] Flushed batch of %d messages to Kafka", len(messages))
-	return nil
-}
-
-func (s *stdoutKafkaProducer) Close() error {
-	return nil
-}
 
 func main() {
 	addr := flag.String("addr", "tcp://0.0.0.0:1883", "MQTT broker listen address")
 	multicore := flag.Bool("multicore", true, "Enable multi-reactor multicore event loops")
 	reuseport := flag.Bool("reuseport", false, "Enable SO_REUSEPORT (Linux only)")
 	authURL := flag.String("auth-url", "", "HTTP Auth webhook endpoint (optional)")
-	enableKafka := flag.Bool("enable-kafka", false, "Enable Kafka telemetry forwarding bridge")
 
 	storeType := flag.String("store", "pebble", "Storage engine: 'memory', 'pebble' (recommended), or 'badger'")
 	pebbleDir := flag.String("pebble-dir", "./pebble_data", "Pebble LSM-Tree storage directory")
@@ -47,6 +33,7 @@ func main() {
 	clusterListen := flag.String("cluster-listen", "", "Cluster RPC mesh listen address (e.g. '127.0.0.1:19991')")
 	clusterPeers := flag.String("cluster-peers", "", "Comma-separated static peer addresses (e.g. 'node-2=127.0.0.1:19992')")
 	clusterSeeds := flag.String("cluster-seeds", "", "Comma-separated seed RPC addresses for dynamic discovery (e.g. '127.0.0.1:19991')")
+	clusterSecret := flag.String("cluster-secret", "", "Shared HMAC secret for cluster mesh authentication (optional)")
 
 	tlsAddr := flag.String("tls-addr", "", "MQTT over TLS listen address (e.g. ':8883')")
 	tlsCert := flag.String("tls-cert", "", "Path to TLS server certificate PEM file")
@@ -82,18 +69,18 @@ func main() {
 	quicCert := flag.String("quic-cert", "", "Path to QUIC TLS 1.3 server certificate PEM file")
 	quicKey := flag.String("quic-key", "", "Path to QUIC TLS 1.3 server private key PEM file")
 
-	// Management REST API & Web Dashboard flags (EMQX style)
-	dashboardEnable := flag.Bool("dashboard-enable", true, "Enable Management REST API and Web Dashboard (default: true)")
-	dashboardAddr := flag.String("dashboard-addr", ":18083", "Management REST API & Web Dashboard listen address (default: :18083)")
-	dashboardUser := flag.String("dashboard-user", "admin", "Dashboard administrator username (default: admin)")
-	dashboardPassword := flag.String("dashboard-password", "public", "Dashboard administrator password (default: public)")
-	dashboardWebDir := flag.String("dashboard-web-dir", "", "Optional local directory containing static web files for hot-reloading (e.g. './web/dist')")
-
 	flag.Parse()
+
+	if *tlsAddr != "" && (*tlsCert == "" || *tlsKey == "") {
+		log.Fatalf("-tls-addr requires both -tls-cert and -tls-key")
+	}
+	if (*clusterNodeID != "") != (*clusterListen != "") {
+		log.Fatalf("-cluster-node and -cluster-listen must both be specified together")
+	}
 
 	fmt.Println("================================================================")
 	fmt.Println("             AirMQ: High-Performance MQTT Broker Engine        ")
-	fmt.Println("   Architecture: Decoupled Core SDK | REST API | Embedded Web   ")
+	fmt.Println("   Architecture: Decoupled Core SDK | Streaming Pipeline         ")
 	fmt.Println("   Reactor Network: gnet/v2 (IOCP/epoll) | Topic Tree: ART+RCU  ")
 	fmt.Println("   Zero-Copy Buffer Pool | Distributed Ready | Pluggable Hook   ")
 	fmt.Println("================================================================")
@@ -133,16 +120,6 @@ func main() {
 			CacheTTL: 5 * time.Minute,
 		})
 		hookMgr.Register(httpHook)
-	}
-
-	if *enableKafka {
-		log.Printf("Activating Kafka Forwarding Bridge (Buffer: 65536, Batch: 1000)")
-		kafkaBridge := kafka.NewKafkaBridgeHook(kafka.KafkaBridgeConfig{
-			TopicFilters: []string{"telemetry/#", "events/#"},
-			BatchSize:    1000,
-			FlushTimeout: 100 * time.Millisecond,
-		}, &stdoutKafkaProducer{})
-		hookMgr.Register(kafkaBridge)
 	}
 
 	// 3. Assemble Core Broker Options
@@ -231,6 +208,9 @@ func main() {
 		if *clusterPeers != "" {
 			brokerOpts = append(brokerOpts, core.WithClusterPeers(strings.Split(*clusterPeers, ",")))
 		}
+		if *clusterSecret != "" {
+			brokerOpts = append(brokerOpts, core.WithClusterSecret(*clusterSecret))
+		}
 	}
 
 	// 4. Instantiate Core Broker
@@ -239,36 +219,30 @@ func main() {
 		log.Fatalf("Failed to initialize broker engine: %v", err)
 	}
 
-	// 5. Optionally Initialize Management REST API & Web Dashboard
-	var dashSrv *dashboard.Server
-	if *dashboardEnable {
-		dashSrv = dashboard.NewServer(dashboard.Config{
-			Addr:     *dashboardAddr,
-			Username: *dashboardUser,
-			Password: *dashboardPassword,
-			WebDir:   *dashboardWebDir,
-		}, broker)
-		if err := dashSrv.Start(); err != nil {
-			log.Printf("Warning: Failed to start Dashboard server: %v", err)
-		}
-	}
-
-	// 6. Graceful shutdown handler
+	// 5. Graceful shutdown handler
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	doneCh := make(chan struct{})
+	exitCh := make(chan struct{})
 	go func() {
-		<-sigCh
-		log.Println("Received termination signal, shutting down broker...")
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if dashSrv != nil {
-			_ = dashSrv.Stop(ctx)
+		defer close(doneCh)
+		select {
+		case <-sigCh:
+			log.Println("Received termination signal, shutting down broker...")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := broker.Stop(ctx); err != nil {
+				log.Printf("Broker stop error: %v", err)
+			}
+		case <-exitCh:
 		}
-		_ = broker.Stop(ctx)
-		os.Exit(0)
 	}()
 
 	if err := broker.Start(); err != nil {
+		close(exitCh)
+		<-doneCh
 		log.Fatalf("Broker startup failed: %v", err)
 	}
+	close(exitCh)
+	<-doneCh
 }

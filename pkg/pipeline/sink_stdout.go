@@ -3,6 +3,9 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,13 +16,18 @@ func init() {
 	RegisterSink("mock", func() Sink { return NewMockSink() })
 }
 
-// StdoutSink prints records to standard log output.
+// StdoutSink prints formatted batch summaries to Out (default os.Stdout).
 type StdoutSink struct {
+	mu        sync.Mutex
+	Out       io.Writer
+	Quiet     bool
 	delivered atomic.Uint64
 }
 
 func NewStdoutSink() *StdoutSink {
-	return &StdoutSink{}
+	return &StdoutSink{
+		Out: os.Stdout,
+	}
 }
 
 func (s *StdoutSink) Name() string {
@@ -27,14 +35,42 @@ func (s *StdoutSink) Name() string {
 }
 
 func (s *StdoutSink) Init(ctx context.Context, config map[string]any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Out == nil {
+		s.Out = os.Stdout
+	}
+	if config != nil {
+		if q, ok := config["quiet"].(bool); ok {
+			s.Quiet = q
+		}
+	}
 	return nil
 }
 
 func (s *StdoutSink) SendBatch(ctx context.Context, records []*Record) ([]*Record, error) {
-	for _, r := range records {
-		_ = r
-		s.delivered.Add(1)
+	if len(records) == 0 {
+		return nil, nil
 	}
+
+	s.mu.Lock()
+	quiet := s.Quiet
+	out := s.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	if !quiet {
+		first := records[0]
+		_, err := fmt.Fprintf(out, "[StdoutSink] batch=%d first_topic=%q target=%q payload_bytes=%d\n",
+			len(records), first.Topic, first.Target, len(first.Value))
+		if err != nil {
+			s.mu.Unlock()
+			return records, err
+		}
+	}
+	s.mu.Unlock()
+
+	s.delivered.Add(uint64(len(records)))
 	return nil, nil
 }
 
@@ -100,6 +136,12 @@ func (m *MockSink) SendBatch(ctx context.Context, records []*Record) ([]*Record,
 
 	for _, r := range records {
 		recCopy := *r
+		if len(r.Key) > 0 {
+			recCopy.Key = append([]byte(nil), r.Key...)
+		}
+		if len(r.Value) > 0 {
+			recCopy.Value = append([]byte(nil), r.Value...)
+		}
 		m.delivered = append(m.delivered, &recCopy)
 	}
 	return nil, nil

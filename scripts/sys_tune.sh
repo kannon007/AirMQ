@@ -33,13 +33,12 @@ cat << 'EOF' > /etc/sysctl.d/99-mqtt-broker.conf
 fs.file-max = 2097152
 fs.nr_open = 2097152
 
-# TCP 接收/发送缓冲区精细化调优 (防止 100 万连接打爆内存)
-# 默认读写缓冲区降为 2KB ~ 4KB，确保单个空闲 Socket 仅占约 2.5KB ~ 4KB 内存
-# 100 万连接内存占用控制在 2.5GB ~ 4GB 左右
-net.ipv4.tcp_rmem = 1024 2048 4096
-net.ipv4.tcp_wmem = 1024 2048 4096
-net.core.rmem_default = 2048
-net.core.wmem_default = 2048
+# TCP 接收/发送缓冲区自动调优 (min 4KB, default 87KB, max 16MB)
+# 空闲连接保持较小的初始窗口，高吞吐突发连接可自适应扩展至 16MB
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 87380 16777216
+net.core.rmem_default = 87380
+net.core.wmem_default = 87380
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 
@@ -61,7 +60,7 @@ net.ipv4.tcp_keepalive_time = 300
 net.ipv4.tcp_keepalive_intvl = 15
 net.ipv4.tcp_keepalive_probes = 3
 
-# 禁用 SYN Cookies (超大并发握手时避免哈希计算损耗，配合大 backlog 使用)
+# 启用 SYN Cookies (防御高并发握手与 SYN Flood 攻击，配合大 backlog 使用)
 net.ipv4.tcp_syncookies = 1
 
 # 拥塞控制算法选用 BBR (若内核支持)

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"mqtt/pkg/protocol"
+	"mqtt/pkg/trie"
 )
 
 func TestPacketIDAllocator(t *testing.T) {
@@ -156,6 +157,116 @@ func TestCleanExpiredSessions(t *testing.T) {
 	}
 	if _, found := sm.Get("client3"); !found {
 		t.Fatalf("client3 should still be in manager")
+	}
+}
+
+func TestInflightQueue_OutOfOrderAckMarkPubrelDrain(t *testing.T) {
+	q := NewInflightQueue(4)
+
+	for i := uint16(1); i <= 4; i++ {
+		if err := q.Push(&InflightMessage{PacketID: i, ExpiryTime: time.Now().Add(time.Minute)}); err != nil {
+			t.Fatalf("Push %d failed: %v", i, err)
+		}
+	}
+	if err := q.Push(&InflightMessage{PacketID: 5}); err != ErrInflightFull {
+		t.Fatalf("Expected ErrInflightFull, got %v", err)
+	}
+
+	// Ack out-of-order (non-head item 3 and 4) -> must immediately free capacity
+	if _, ok := q.Ack(3); !ok {
+		t.Fatalf("Ack(3) failed")
+	}
+	if _, ok := q.Ack(4); !ok {
+		t.Fatalf("Ack(4) failed")
+	}
+	if q.Len() != 2 {
+		t.Fatalf("Expected Len=2 after out-of-order acks, got %d", q.Len())
+	}
+
+	// Must be able to push 2 more messages immediately
+	if err := q.Push(&InflightMessage{PacketID: 5}); err != nil {
+		t.Fatalf("Push 5 failed after out-of-order ack: %v", err)
+	}
+	if err := q.Push(&InflightMessage{PacketID: 6}); err != nil {
+		t.Fatalf("Push 6 failed after out-of-order ack: %v", err)
+	}
+
+	// MarkPubrel
+	msg, ok := q.MarkPubrel(2)
+	if !ok || !msg.PubrelSent {
+		t.Fatalf("MarkPubrel(2) failed: ok=%v, msg=%+v", ok, msg)
+	}
+	if _, ok := q.MarkPubrel(999); ok {
+		t.Fatalf("MarkPubrel(999) should return false")
+	}
+
+	// GetPending order should be [1, 2, 5, 6]
+	pending := q.GetPending()
+	if len(pending) != 4 || pending[0].PacketID != 1 || pending[1].PacketID != 2 || pending[2].PacketID != 5 || pending[3].PacketID != 6 {
+		t.Fatalf("Unexpected pending order: %+v", pending)
+	}
+
+	// DrainAll empties queue and returns all items in order
+	drained := q.DrainAll()
+	if len(drained) != 4 || q.Len() != 0 {
+		t.Fatalf("DrainAll mismatch: len=%d, q.Len=%d", len(drained), q.Len())
+	}
+	if err := q.Push(&InflightMessage{PacketID: 10}); err != nil {
+		t.Fatalf("Push after DrainAll failed: %v", err)
+	}
+}
+
+func TestSession_SubOptsAcquireAndRestore(t *testing.T) {
+	sm := NewSessionManager()
+
+	// AcquireSession with CleanStart=true, willPersist=true, expiry=60
+	s1, present := sm.AcquireSession("dev1", true, true, 60)
+	if present {
+		t.Fatalf("Expected sessionPresent=false on initial acquire")
+	}
+	if s1.CleanSession || s1.ExpiryInterval != 60 {
+		t.Fatalf("Unexpected session state: clean=%v, expiry=%d", s1.CleanSession, s1.ExpiryInterval)
+	}
+
+	opt := trie.SubOption{NoLocal: true, RetainAsPublished: true, RetainHandling: 1, SubscriptionID: 77}
+	s1.AddSubscriptionOpt("telemetry/#", 2, opt)
+	opts := s1.GetSubscriptionOpts()
+	if got, ok := opts["telemetry/#"]; !ok || got != opt {
+		t.Fatalf("Subscription option mismatch: got=%+v, ok=%v", got, ok)
+	}
+	subs := s1.GetSubscriptions()
+	if subs["telemetry/#"] != 2 {
+		t.Fatalf("Expected QoS 2, got %d", subs["telemetry/#"])
+	}
+
+	// Re-acquire with CleanStart=false resumes session
+	s1.SetDisconnected(time.Now(), 60)
+	s2, present := sm.AcquireSession("dev1", false, false, 0)
+	if !present || s2 != s1 {
+		t.Fatalf("Expected existing session to resume, present=%v", present)
+	}
+	if !s2.CleanSession || s2.ExpiryInterval != 0 {
+		t.Fatalf("Expected updated CleanSession=true, ExpiryInterval=0; got clean=%v expiry=%d", s2.CleanSession, s2.ExpiryInterval)
+	}
+
+	// Re-acquire with CleanStart=true drops old session
+	s3, present := sm.AcquireSession("dev1", true, true, 120)
+	if present || s3 == s1 {
+		t.Fatalf("Expected fresh session when CleanStart=true")
+	}
+
+	// RestoreSession reloads persisted session
+	restored := NewSession("persisted-1", false)
+	restored.SetDisconnected(time.Now(), 300)
+	restored.AddSubscriptionOpt("cmd/+", 1, trie.SubOption{SubscriptionID: 5})
+	sm.RestoreSession(restored)
+
+	gotSess, found := sm.Get("persisted-1")
+	if !found || gotSess != restored {
+		t.Fatalf("Expected restored session to be retrievable")
+	}
+	if gotSess.GetSubscriptionOpts()["cmd/+"].SubscriptionID != 5 {
+		t.Fatalf("Restored subscription option lost")
 	}
 }
 

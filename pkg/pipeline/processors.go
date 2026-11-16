@@ -92,9 +92,9 @@ func NewValidateProcessor(v Validator, opts ...ValidateOption) *ValidateProcesso
 }
 
 // Match determines if this message should be validated.
-// Empty payloads or non-matching topics are skipped.
+// Non-matching topics are skipped; empty payloads are validated so schema checks can reject them.
 func (p *ValidateProcessor) Match(c *Context) bool {
-	if c.Message == nil || len(c.Message.Payload) == 0 {
+	if c.Message == nil {
 		return false
 	}
 	if p.topicFilter != "" && !MatchTopicFilter(p.topicFilter, c.Message.Topic) {

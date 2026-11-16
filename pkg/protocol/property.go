@@ -54,6 +54,7 @@ type Properties struct {
 	ResponseTopic                   string
 	CorrelationData                 []byte
 	SubscriptionIdentifier          *int
+	SubscriptionIdentifiers         []int
 	SessionExpiryInterval           *uint32
 	AssignedClientIdentifier        string
 	ServerKeepAlive                 *uint16
@@ -103,6 +104,7 @@ func (p *Properties) IsEmpty() bool {
 		p.ResponseTopic == "" &&
 		len(p.CorrelationData) == 0 &&
 		p.SubscriptionIdentifier == nil &&
+		len(p.SubscriptionIdentifiers) == 0 &&
 		p.SessionExpiryInterval == nil &&
 		p.AssignedClientIdentifier == "" &&
 		p.ServerKeepAlive == nil &&
@@ -124,6 +126,72 @@ func (p *Properties) IsEmpty() bool {
 		p.WildcardSubscriptionAvailable == nil &&
 		p.SubscriptionIdentifierAvailable == nil &&
 		p.SharedSubscriptionAvailable == nil
+}
+
+func clonePtr[T any](v *T) *T {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+// Clone returns a deep copy of Properties.
+func (p *Properties) Clone() *Properties {
+	if p == nil {
+		return nil
+	}
+	c := &Properties{
+		PayloadFormatIndicator:          clonePtr(p.PayloadFormatIndicator),
+		MessageExpiryInterval:           clonePtr(p.MessageExpiryInterval),
+		ContentType:                     p.ContentType,
+		ResponseTopic:                   p.ResponseTopic,
+		SubscriptionIdentifier:          clonePtr(p.SubscriptionIdentifier),
+		SessionExpiryInterval:           clonePtr(p.SessionExpiryInterval),
+		AssignedClientIdentifier:        p.AssignedClientIdentifier,
+		ServerKeepAlive:                 clonePtr(p.ServerKeepAlive),
+		AuthenticationMethod:            p.AuthenticationMethod,
+		RequestProblemInformation:       clonePtr(p.RequestProblemInformation),
+		WillDelayInterval:               clonePtr(p.WillDelayInterval),
+		RequestResponseInformation:      clonePtr(p.RequestResponseInformation),
+		ResponseInformation:             p.ResponseInformation,
+		ServerReference:                 p.ServerReference,
+		ReasonString:                    p.ReasonString,
+		ReceiveMaximum:                  clonePtr(p.ReceiveMaximum),
+		TopicAliasMaximum:               clonePtr(p.TopicAliasMaximum),
+		TopicAlias:                      clonePtr(p.TopicAlias),
+		MaximumQoS:                      clonePtr(p.MaximumQoS),
+		RetainAvailable:                 clonePtr(p.RetainAvailable),
+		MaximumPacketSize:               clonePtr(p.MaximumPacketSize),
+		WildcardSubscriptionAvailable:   clonePtr(p.WildcardSubscriptionAvailable),
+		SubscriptionIdentifierAvailable: clonePtr(p.SubscriptionIdentifierAvailable),
+		SharedSubscriptionAvailable:     clonePtr(p.SharedSubscriptionAvailable),
+	}
+	if len(p.CorrelationData) > 0 {
+		c.CorrelationData = append([]byte(nil), p.CorrelationData...)
+	}
+	if len(p.SubscriptionIdentifiers) > 0 {
+		c.SubscriptionIdentifiers = append([]int(nil), p.SubscriptionIdentifiers...)
+	}
+	if len(p.AuthenticationData) > 0 {
+		c.AuthenticationData = append([]byte(nil), p.AuthenticationData...)
+	}
+	if len(p.UserProperties) > 0 {
+		c.UserProperties = append([]UserPropertyEntry(nil), p.UserProperties...)
+	}
+	return c
+}
+
+// CloneForForward returns a deep copy of Properties suitable for forwarded or LWT PUBLISH
+// packets, clearing connection-local TopicAlias and WillDelayInterval.
+func (p *Properties) CloneForForward() *Properties {
+	c := p.Clone()
+	if c == nil {
+		return nil
+	}
+	c.TopicAlias = nil
+	c.WillDelayInterval = nil
+	return c
 }
 
 // EncodeProperties serializes MQTT 5.0 properties into [Property Length (varbyte)][Property Body].
@@ -154,7 +222,14 @@ func EncodeProperties(p *Properties) []byte {
 		raw = append(raw, PropCorrelationData)
 		raw = appendBinaryData(raw, p.CorrelationData)
 	}
-	if p.SubscriptionIdentifier != nil {
+	if len(p.SubscriptionIdentifiers) > 0 {
+		for _, sid := range p.SubscriptionIdentifiers {
+			raw = append(raw, PropSubscriptionIdentifier)
+			var vb [4]byte
+			vbl := EncodeRemainingLength(sid, vb[:])
+			raw = append(raw, vb[:vbl]...)
+		}
+	} else if p.SubscriptionIdentifier != nil {
 		raw = append(raw, PropSubscriptionIdentifier)
 		var vb [4]byte
 		vbl := EncodeRemainingLength(*p.SubscriptionIdentifier, vb[:])
@@ -324,7 +399,14 @@ func DecodeProperties(data []byte) (*Properties, int, error) {
 			if err != nil {
 				return nil, 0, err
 			}
-			props.SubscriptionIdentifier = &sid
+			if sid == 0 {
+				return nil, 0, ErrProtocolViolation
+			}
+			props.SubscriptionIdentifiers = append(props.SubscriptionIdentifiers, sid)
+			if props.SubscriptionIdentifier == nil {
+				sidCopy := sid
+				props.SubscriptionIdentifier = &sidCopy
+			}
 			offset += consumed
 
 		case PropSessionExpiryInterval:
@@ -529,7 +611,11 @@ func readString(data []byte) (string, int, error) {
 	if len(data) < 2+strLen {
 		return "", 0, ErrIncompletePacket
 	}
-	return string(data[2 : 2+strLen]), 2 + strLen, nil
+	s := string(data[2 : 2+strLen])
+	if !isValidMQTTString(s) {
+		return "", 0, ErrProtocolViolation
+	}
+	return s, 2 + strLen, nil
 }
 
 func readBinaryData(data []byte) ([]byte, int, error) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,8 +16,10 @@ import (
 
 // PebbleStore implements MessageStore on top of CockroachDB's Pebble LSM-tree.
 type PebbleStore struct {
-	db  *pebble.DB
-	seq uint64
+	db        *pebble.DB
+	seq       uint64
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewPebbleStore opens or creates a Pebble LSM-tree database at the specified directory.
@@ -26,10 +29,34 @@ func NewPebbleStore(dir string) (*PebbleStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to open pebble store at %s: %w", dir, err)
 	}
-	return &PebbleStore{db: db}, nil
+
+	ps := &PebbleStore{db: db}
+	ps.initSeq()
+	return ps, nil
+}
+
+func (p *PebbleStore) initSeq() {
+	maxSeq := uint64(time.Now().UnixNano())
+	prefix := []byte("off:")
+	iter, err := p.db.NewIter(nil)
+	if err == nil {
+		for iter.SeekGE(prefix); iter.Valid(); iter.Next() {
+			if !bytes.HasPrefix(iter.Key(), prefix) {
+				break
+			}
+			if s, ok := parseOfflineSeq(iter.Key()); ok && s > maxSeq {
+				maxSeq = s
+			}
+		}
+		_ = iter.Close()
+	}
+	atomic.StoreUint64(&p.seq, maxSeq)
 }
 
 func (p *PebbleStore) SetRetained(topic string, msg *protocol.PublishPacket) error {
+	if msg == nil {
+		return nil
+	}
 	stored := StoredMessage{
 		Topic:      msg.Topic,
 		Payload:    msg.Payload,
@@ -37,6 +64,7 @@ func (p *PebbleStore) SetRetained(topic string, msg *protocol.PublishPacket) err
 		Retain:     msg.Retain,
 		PacketID:   msg.PacketID,
 		Properties: msg.Properties,
+		SavedAt:    time.Now().Unix(),
 	}
 	data, err := json.Marshal(stored)
 	if err != nil {
@@ -56,21 +84,20 @@ func (p *PebbleStore) GetRetained(topic string) (*protocol.PublishPacket, error)
 		}
 		return nil, err
 	}
-	defer closer.Close()
 
 	var stored StoredMessage
-	if err := json.Unmarshal(val, &stored); err != nil {
-		return nil, err
+	unmarshalErr := json.Unmarshal(val, &stored)
+	_ = closer.Close()
+	if unmarshalErr != nil {
+		return nil, unmarshalErr
 	}
 
-	return &protocol.PublishPacket{
-		Topic:      stored.Topic,
-		Payload:    stored.Payload,
-		QoS:        stored.QoS,
-		Retain:     stored.Retain,
-		PacketID:   stored.PacketID,
-		Properties: stored.Properties,
-	}, nil
+	pkt, valid := FilterAndDecrementExpiry(&stored, time.Now().Unix())
+	if !valid {
+		_ = p.db.Delete(key, pebble.NoSync)
+		return nil, nil
+	}
+	return pkt, nil
 }
 
 func (p *PebbleStore) DeleteRetained(topic string) error {
@@ -80,13 +107,14 @@ func (p *PebbleStore) DeleteRetained(topic string) error {
 
 func (p *PebbleStore) GetAllRetained() ([]*protocol.PublishPacket, error) {
 	var result []*protocol.PublishPacket
+	var expiredKeys [][]byte
 	prefix := []byte("ret:")
+	now := time.Now().Unix()
 
 	iter, err := p.db.NewIter(nil)
 	if err != nil {
 		return nil, err
 	}
-	defer iter.Close()
 
 	for iter.SeekGE(prefix); iter.Valid(); iter.Next() {
 		if !bytes.HasPrefix(iter.Key(), prefix) {
@@ -94,21 +122,31 @@ func (p *PebbleStore) GetAllRetained() ([]*protocol.PublishPacket, error) {
 		}
 		var stored StoredMessage
 		if err := json.Unmarshal(iter.Value(), &stored); err == nil {
-			result = append(result, &protocol.PublishPacket{
-				Topic:      stored.Topic,
-				Payload:    stored.Payload,
-				QoS:        stored.QoS,
-				Retain:     stored.Retain,
-				PacketID:   stored.PacketID,
-				Properties: stored.Properties,
-			})
+			if pkt, valid := FilterAndDecrementExpiry(&stored, now); valid {
+				result = append(result, pkt)
+			} else {
+				expiredKeys = append(expiredKeys, append([]byte(nil), iter.Key()...))
+			}
 		}
+	}
+	_ = iter.Close()
+
+	if len(expiredKeys) > 0 {
+		batch := p.db.NewBatch()
+		for _, k := range expiredKeys {
+			_ = batch.Delete(k, nil)
+		}
+		_ = batch.Commit(pebble.NoSync)
+		_ = batch.Close()
 	}
 
 	return result, nil
 }
 
 func (p *PebbleStore) StoreOffline(clientID string, msg *protocol.PublishPacket) error {
+	if msg == nil {
+		return nil
+	}
 	stored := StoredMessage{
 		Topic:      msg.Topic,
 		Payload:    msg.Payload,
@@ -116,6 +154,7 @@ func (p *PebbleStore) StoreOffline(clientID string, msg *protocol.PublishPacket)
 		Retain:     msg.Retain,
 		PacketID:   msg.PacketID,
 		Properties: msg.Properties,
+		SavedAt:    time.Now().Unix(),
 	}
 	data, err := json.Marshal(stored)
 	if err != nil {
@@ -123,13 +162,14 @@ func (p *PebbleStore) StoreOffline(clientID string, msg *protocol.PublishPacket)
 	}
 
 	seq := atomic.AddUint64(&p.seq, 1)
-	key := []byte(fmt.Sprintf("off:%s:%020d_%010d", clientID, time.Now().UnixNano(), seq))
+	key := offlineKey(clientID, seq)
 	return p.db.Set(key, data, pebble.NoSync)
 }
 
 func (p *PebbleStore) FetchOffline(clientID string) ([]*protocol.PublishPacket, error) {
 	var result []*protocol.PublishPacket
-	prefix := []byte(fmt.Sprintf("off:%s:", clientID))
+	prefix := offlinePrefix(clientID)
+	now := time.Now().Unix()
 
 	iter, err := p.db.NewIter(nil)
 	if err != nil {
@@ -147,14 +187,9 @@ func (p *PebbleStore) FetchOffline(clientID string) ([]*protocol.PublishPacket, 
 
 		var stored StoredMessage
 		if err := json.Unmarshal(iter.Value(), &stored); err == nil {
-			result = append(result, &protocol.PublishPacket{
-				Topic:      stored.Topic,
-				Payload:    stored.Payload,
-				QoS:        stored.QoS,
-				Retain:     stored.Retain,
-				PacketID:   stored.PacketID,
-				Properties: stored.Properties,
-			})
+			if pkt, valid := FilterAndDecrementExpiry(&stored, now); valid {
+				result = append(result, pkt)
+			}
 		}
 	}
 
@@ -171,7 +206,7 @@ func (p *PebbleStore) FetchOffline(clientID string) ([]*protocol.PublishPacket, 
 }
 
 func (p *PebbleStore) ClearOffline(clientID string) error {
-	prefix := []byte(fmt.Sprintf("off:%s:", clientID))
+	prefix := offlinePrefix(clientID)
 
 	iter, err := p.db.NewIter(nil)
 	if err != nil {
@@ -200,6 +235,45 @@ func (p *PebbleStore) ClearOffline(clientID string) error {
 	return nil
 }
 
+func (p *PebbleStore) SaveSession(sess *PersistedSession) error {
+	if sess == nil {
+		return nil
+	}
+	data, err := json.Marshal(sess)
+	if err != nil {
+		return err
+	}
+	return p.db.Set(sessionKey(sess.ClientID), data, pebble.NoSync)
+}
+
+func (p *PebbleStore) DeleteSession(clientID string) error {
+	return p.db.Delete(sessionKey(clientID), pebble.NoSync)
+}
+
+func (p *PebbleStore) LoadAllSessions() ([]*PersistedSession, error) {
+	prefix := []byte("sess:")
+	iter, err := p.db.NewIter(nil)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+
+	var res []*PersistedSession
+	for iter.SeekGE(prefix); iter.Valid(); iter.Next() {
+		if !bytes.HasPrefix(iter.Key(), prefix) {
+			break
+		}
+		var sess PersistedSession
+		if err := json.Unmarshal(iter.Value(), &sess); err == nil {
+			res = append(res, &sess)
+		}
+	}
+	return res, nil
+}
+
 func (p *PebbleStore) Close() error {
-	return p.db.Close()
+	p.closeOnce.Do(func() {
+		p.closeErr = p.db.Close()
+	})
+	return p.closeErr
 }

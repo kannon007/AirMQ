@@ -3,6 +3,7 @@ package protocol
 import (
 	"errors"
 	"strings"
+	"unicode/utf8"
 )
 
 // MQTT Control Packet Types
@@ -43,14 +44,20 @@ var (
 	ErrMalformedRemaining = errors.New("malformed remaining length")
 	ErrProtocolViolation  = errors.New("mqtt protocol violation")
 	ErrInvalidPacketType  = errors.New("invalid packet type")
+	ErrPacketTooLarge     = errors.New("packet exceeds maximum allowed size")
 )
+
+func isValidMQTTString(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsRune(s, '\x00')
+}
 
 // ValidatePublishTopic verifies that a topic name meets MQTT specification:
 // - Non-empty
+// - Valid UTF-8
 // - No wildcard characters ('+' or '#')
 // - No null character ('\u0000')
 func ValidatePublishTopic(topic string) bool {
-	if len(topic) == 0 {
+	if len(topic) == 0 || !utf8.ValidString(topic) {
 		return false
 	}
 	if strings.ContainsAny(topic, "+#\x00") {
@@ -61,38 +68,12 @@ func ValidatePublishTopic(topic string) bool {
 
 // ValidateTopicFilter verifies that a subscription topic filter meets MQTT specification:
 // - Non-empty
+// - Valid UTF-8
 // - No null character ('\u0000')
 // - Valid wildcard placements for '#' and '+'
 // - Supports $share/{group}/{topic}
 func ValidateTopicFilter(filter string) bool {
-	if len(filter) == 0 || strings.ContainsRune(filter, 0) {
-		return false
-	}
-	actualFilter := filter
-	if strings.HasPrefix(filter, "$share/") {
-		parts := strings.SplitN(filter, "/", 3)
-		if len(parts) < 3 || len(parts[1]) == 0 || strings.ContainsAny(parts[1], "+#") {
-			return false
-		}
-		actualFilter = parts[2]
-		if len(actualFilter) == 0 {
-			return false
-		}
-	}
-
-	levels := strings.Split(actualFilter, "/")
-	for i, level := range levels {
-		if level == "#" {
-			if i != len(levels)-1 {
-				return false // '#' must be the last topic level
-			}
-		} else if strings.Contains(level, "#") {
-			return false // '#' cannot be mixed with other characters in a level
-		} else if strings.Contains(level, "+") && level != "+" {
-			return false // '+' cannot be mixed with other characters in a level
-		}
-	}
-	return true
+	return ValidateSubscribeTopic(filter)
 }
 
 // Packet is the generic interface implemented by all MQTT packet types.

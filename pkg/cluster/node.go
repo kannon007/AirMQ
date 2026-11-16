@@ -24,14 +24,17 @@ func (s PeerState) String() string {
 
 // Cluster internal frame message types
 const (
-	MsgRouteAdd      byte = 1 // Incremental route subscription addition
-	MsgRouteDel      byte = 2 // Incremental route unsubscription
-	MsgForwardPub    byte = 3 // Cross-node PUBLISH payload forwarding
-	MsgHeartbeat     byte = 4 // Liveness ping carrying 8-byte uint64 local epoch
-	MsgRouteSnapshot byte = 5 // Full route reconciliation snapshot
-	MsgPeerJoin      byte = 6 // Gossip notification of new peer joining
-	MsgPeerList      byte = 7 // Full directory response of known active peers (PEX)
-	MsgPeerLeave     byte = 8 // Graceful departure notification
+	MsgRouteAdd      byte = 1  // Incremental route subscription addition
+	MsgRouteDel      byte = 2  // Incremental route unsubscription
+	MsgForwardPub    byte = 3  // Cross-node PUBLISH payload forwarding
+	MsgHeartbeat     byte = 4  // Liveness ping carrying 8-byte uint64 local epoch
+	MsgRouteSnapshot byte = 5  // Full route reconciliation snapshot
+	MsgPeerJoin      byte = 6  // Gossip notification of new peer joining
+	MsgPeerList      byte = 7  // Full directory response of known active peers (PEX)
+	MsgPeerLeave     byte = 8  // Graceful departure notification
+	MsgRouteSyncReq  byte = 9  // Request peer to resend full route snapshot
+	MsgRetainSync    byte = 10 // Cross-node retained message replication
+	MsgForwardPubV5  byte = 11 // Cross-node MQTT 5.0 PUBLISH forwarding with properties
 )
 
 // NodeInfo contains information about a peer broker in the cluster.

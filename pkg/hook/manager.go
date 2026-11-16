@@ -1,6 +1,7 @@
 package hook
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 
@@ -9,25 +10,31 @@ import (
 
 // Manager manages a list of registered hooks and executes them sequentially.
 type Manager struct {
-	mu           sync.RWMutex
-	hooks        []Hook
-	connectHooks []ConnectHook
-	authHooks    []AuthorizeHook
-	publishHooks []PublishHook
-	delivHooks   []DeliveredHook
-	discHooks    []DisconnectHook
-	hasPublish   atomic.Bool
-	hasAuthorize atomic.Bool
+	mu                sync.RWMutex
+	hooks             []Hook
+	connectHooks      []ConnectHook
+	enhancedAuthHooks []AuthHook
+	authHooks         []AuthorizeHook
+	publishHooks      []PublishHook
+	delivHooks        []DeliveredHook
+	discHooks         []DisconnectHook
+	closerHooks       []CloserHook
+	hasPublish        atomic.Bool
+	hasAuthorize      atomic.Bool
+	hasDelivered      atomic.Bool
+	hasAuth           atomic.Bool
 }
 
 func NewManager() *Manager {
 	return &Manager{
-		hooks:        make([]Hook, 0, 8),
-		connectHooks: make([]ConnectHook, 0, 8),
-		authHooks:    make([]AuthorizeHook, 0, 8),
-		publishHooks: make([]PublishHook, 0, 8),
-		delivHooks:   make([]DeliveredHook, 0, 8),
-		discHooks:    make([]DisconnectHook, 0, 8),
+		hooks:             make([]Hook, 0, 8),
+		connectHooks:      make([]ConnectHook, 0, 8),
+		enhancedAuthHooks: make([]AuthHook, 0, 4),
+		authHooks:         make([]AuthorizeHook, 0, 8),
+		publishHooks:      make([]PublishHook, 0, 8),
+		delivHooks:        make([]DeliveredHook, 0, 8),
+		discHooks:         make([]DisconnectHook, 0, 8),
+		closerHooks:       make([]CloserHook, 0, 4),
 	}
 }
 
@@ -48,6 +55,16 @@ func (m *Manager) HasAuthorizeHooks() bool {
 	return m.hasAuthorize.Load()
 }
 
+// HasDeliveredHooks returns true if any delivered hook is registered.
+func (m *Manager) HasDeliveredHooks() bool {
+	return m.hasDelivered.Load()
+}
+
+// HasAuthHooks returns true if any MQTT 5.0 enhanced auth hook is registered.
+func (m *Manager) HasAuthHooks() bool {
+	return m.hasAuth.Load()
+}
+
 // Register appends a hook plugin to the chain, categorizing by implemented capabilities.
 func (m *Manager) Register(h Hook) {
 	if h == nil {
@@ -60,6 +77,10 @@ func (m *Manager) Register(h Hook) {
 	if ch, ok := h.(ConnectHook); ok {
 		m.connectHooks = append(m.connectHooks, ch)
 	}
+	if eah, ok := h.(AuthHook); ok {
+		m.enhancedAuthHooks = append(m.enhancedAuthHooks, eah)
+		m.hasAuth.Store(true)
+	}
 	if ah, ok := h.(AuthorizeHook); ok {
 		m.authHooks = append(m.authHooks, ah)
 		m.hasAuthorize.Store(true)
@@ -70,9 +91,13 @@ func (m *Manager) Register(h Hook) {
 	}
 	if dh, ok := h.(DeliveredHook); ok {
 		m.delivHooks = append(m.delivHooks, dh)
+		m.hasDelivered.Store(true)
 	}
 	if dch, ok := h.(DisconnectHook); ok {
 		m.discHooks = append(m.discHooks, dch)
+	}
+	if clh, ok := h.(CloserHook); ok {
+		m.closerHooks = append(m.closerHooks, clh)
 	}
 }
 
@@ -134,6 +159,26 @@ func (m *Manager) FireDelivered(ctx *ClientContext, pkt *protocol.PublishPacket)
 	}
 }
 
+// FireAuth runs registered AuthHook implementations for MQTT 5.0 enhanced authentication.
+func (m *Manager) FireAuth(ctx *ClientContext, pkt *protocol.AuthPacket) (*protocol.AuthPacket, bool, error) {
+	if !m.hasAuth.Load() {
+		return nil, true, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	for _, h := range m.enhancedAuthHooks {
+		resp, allow, err := h.OnAuth(ctx, pkt)
+		if err != nil || !allow {
+			return resp, false, err
+		}
+		if resp != nil {
+			return resp, true, nil
+		}
+	}
+	return nil, true, nil
+}
+
 // FireDisconnect runs all OnDisconnect hooks.
 func (m *Manager) FireDisconnect(ctx *ClientContext, err error) {
 	m.mu.RLock()
@@ -142,4 +187,20 @@ func (m *Manager) FireDisconnect(ctx *ClientContext, err error) {
 	for _, h := range m.discHooks {
 		h.OnDisconnect(ctx, err)
 	}
+}
+
+// Close closes all registered CloserHook plugins and joins any returned errors.
+func (m *Manager) Close() error {
+	m.mu.RLock()
+	closers := make([]CloserHook, len(m.closerHooks))
+	copy(closers, m.closerHooks)
+	m.mu.RUnlock()
+
+	var errs []error
+	for _, c := range closers {
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }

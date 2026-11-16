@@ -204,6 +204,12 @@ func TestProcessors_Validate(t *testing.T) {
 	if err := p.Execute(context.Background(), msgGoodJSON); err != nil {
 		t.Fatalf("Valid JSON should pass: %v", err)
 	}
+
+	// 4. Topic matches, empty payload -> Must be validated (NOT skipped) and dropped!
+	msgEmpty := &Message{Topic: "telemetry/meter1", Payload: []byte{}}
+	if err := p.Execute(context.Background(), msgEmpty); !errors.Is(err, ErrMessageDropped) {
+		t.Fatalf("Empty JSON payload should be validated and dropped, got %v", err)
+	}
 }
 
 func TestProcessors_BinaryValidator(t *testing.T) {
@@ -285,6 +291,15 @@ func TestRouter_Dispatch(t *testing.T) {
 		t.Fatalf("Payload was not transformed: %s", string(msg1.Payload))
 	}
 
+	// Message on telemetry (parent level of telemetry/#) -> MUST match per MQTT §4.7.1.2
+	msgRoot := &Message{Topic: "telemetry", Payload: []byte("root")}
+	if err := r.Process(context.Background(), msgRoot); err != nil {
+		t.Fatalf("Process telemetry root error: %v", err)
+	}
+	if string(msgRoot.Payload) != "telemetry:root" {
+		t.Fatalf("Expected telemetry/# to match 'telemetry', got: %s", string(msgRoot.Payload))
+	}
+
 	// Message on alerts/fire -> no pipeline matches, passes through unaffected
 	msg2 := &Message{Topic: "alerts/fire", Payload: []byte("warning")}
 	if err := r.Process(context.Background(), msg2); err != nil {
@@ -293,6 +308,24 @@ func TestRouter_Dispatch(t *testing.T) {
 	if string(msg2.Payload) != "warning" {
 		t.Fatalf("Payload should remain unchanged: %s", string(msg2.Payload))
 	}
+
+	// $SYS isolation: # and +/broker/# must NOT match $SYS/broker/clients
+	pWild := NewPipe()
+	pWild.Add("transform", NewTransformProcessor(func(msg *Message) error {
+		msg.SetPayload([]byte("mutated"))
+		return nil
+	}))
+	r.Handle("#", pWild)
+	r.Handle("+/broker/#", pWild)
+	msgSys := &Message{Topic: "$SYS/broker/clients", Payload: []byte("sys_val")}
+	if err := r.Process(context.Background(), msgSys); err != nil {
+		t.Fatalf("Process $SYS error: %v", err)
+	}
+	if string(msgSys.Payload) != "sys_val" {
+		t.Fatalf("Wildcards #/+ illegally matched $SYS topic: %s", string(msgSys.Payload))
+	}
+	r.Remove("#")
+	r.Remove("+/broker/#")
 
 	// Remove pipeline
 	removed := r.Remove("telemetry/#")

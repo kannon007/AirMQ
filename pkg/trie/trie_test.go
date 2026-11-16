@@ -164,6 +164,80 @@ func TestTopicTree_DollarSystemTopic_WildcardIsolation(t *testing.T) {
 	}
 }
 
+func TestTrie_OverlappingSubIDsAndSharedMerge(t *testing.T) {
+	router := NewRouter(nil)
+
+	// Overlapping subscriptions for same client with different SubscriptionIDs
+	router.Subscribe("devices/+/temp", "c1", 0, SubOption{SubscriptionID: 11, NoLocal: true, RetainAsPublished: false})
+	router.Subscribe("devices/#", "c1", 2, SubOption{SubscriptionID: 22, NoLocal: true, RetainAsPublished: true})
+
+	// Shared group where c1 is ALSO a member, plus c2 (offline) and c3 (online)
+	router.Subscribe("$share/g/devices/+/temp", "c1", 1, SubOption{SubscriptionID: 33, NoLocal: false})
+	router.Subscribe("$share/g/devices/+/temp", "c2", 1, SubOption{SubscriptionID: 44})
+
+	online := map[string]bool{"c1": true, "c2": false}
+	isOnline := func(cid string) bool { return online[cid] }
+
+	matched := router.MatchWithFilter("devices/room1/temp", isOnline)
+	if len(matched) != 1 {
+		t.Fatalf("Expected 1 merged delivery for c1 (c2 offline, c1 shared+regular merged), got %d: %+v", len(matched), matched)
+	}
+	sub := matched[0]
+	if sub.ClientID != "c1" {
+		t.Fatalf("Expected c1, got %s", sub.ClientID)
+	}
+	if sub.QoS != 2 {
+		t.Errorf("Expected merged QoS=2, got %d", sub.QoS)
+	}
+	if !sub.RetainAsPublished {
+		t.Errorf("Expected RetainAsPublished=true after || merge")
+	}
+	if sub.NoLocal {
+		t.Errorf("Expected NoLocal=false after && merge with shared sub (NoLocal=false)")
+	}
+	if len(sub.MatchedSubIDs) != 3 {
+		t.Fatalf("Expected 3 MatchedSubIDs (11,22,33), got %v", sub.MatchedSubIDs)
+	}
+}
+
+func TestTrie_SharedOnlineFilterRoundRobin(t *testing.T) {
+	tree := NewTopicTree(nil)
+	tree.Subscribe("$share/pool/jobs/+", "w1", 1)
+	tree.Subscribe("$share/pool/jobs/+", "w2", 1)
+	tree.Subscribe("$share/pool/jobs/+", "w3", 1)
+
+	// w2 is offline; round-robin must only pick w1 and w3
+	isOnline := func(cid string) bool { return cid != "w2" }
+	counts := map[string]int{}
+	for i := 0; i < 20; i++ {
+		subs := tree.MatchWithFilter("jobs/build", isOnline)
+		if len(subs) != 1 {
+			t.Fatalf("Expected 1 subscriber, got %d", len(subs))
+		}
+		counts[subs[0].ClientID]++
+	}
+	if counts["w2"] != 0 {
+		t.Fatalf("Offline member w2 should not be selected when online members exist, got %+v", counts)
+	}
+	if counts["w1"] != 10 || counts["w3"] != 10 {
+		t.Fatalf("Expected even split across online members w1/w3, got %+v", counts)
+	}
+
+	// If all are offline, falls back to round-robin across all members
+	allOffline := func(string) bool { return false }
+	fallbackCounts := map[string]int{}
+	for i := 0; i < 9; i++ {
+		subs := tree.MatchWithFilter("jobs/build", allOffline)
+		if len(subs) != 1 {
+			t.Fatalf("Expected 1 fallback subscriber, got %d", len(subs))
+		}
+		fallbackCounts[subs[0].ClientID]++
+	}
+	if fallbackCounts["w1"] != 3 || fallbackCounts["w2"] != 3 || fallbackCounts["w3"] != 3 {
+		t.Fatalf("Expected fallback round-robin across all members, got %+v", fallbackCounts)
+	}
+}
+
 func BenchmarkTopicTreeMatch(b *testing.B) {
 	tree := NewTopicTree(nil)
 	// Seed 1000 subscriptions

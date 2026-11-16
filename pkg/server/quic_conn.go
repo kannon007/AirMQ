@@ -56,7 +56,9 @@ func (q *quicClientConn) WriteAndClose(b []byte) error {
 func (q *quicClientConn) Close() error {
 	if q.closed.CompareAndSwap(false, true) {
 		q.cancel()
+		q.mu.Lock()
 		_ = q.stream.Close()
+		q.mu.Unlock()
 		return q.sess.CloseWithError(0, "client disconnected")
 	}
 	return nil

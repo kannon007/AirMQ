@@ -93,7 +93,7 @@ func main() {
 	port := 18881
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 
-	// 启动纯 core Broker，仅注册自定义认证钩子，无需引入 dashboard
+	// 启动纯 Go core Broker，仅注册自定义认证钩子
 	broker, err := core.NewBroker(
 		core.WithTCP(addr),
 		core.WithMemoryStore(),

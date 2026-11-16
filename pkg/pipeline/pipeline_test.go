@@ -2,9 +2,12 @@ package pipeline
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +20,8 @@ func TestRecord_EncodeDecode_CRC(t *testing.T) {
 	defer ReleaseRecord(rec)
 
 	rec.ID = 42
+	rec.RuleID = "rule_prod"
+	rec.BridgeID = "bridge_kafka_1"
 	rec.Topic = "sensors/industrial/temp"
 	rec.Target = "iot.telemetry"
 	rec.Key = []byte("machine_001")
@@ -40,7 +45,7 @@ func TestRecord_EncodeDecode_CRC(t *testing.T) {
 	if totalBytes != len(encoded) {
 		t.Errorf("bytes mismatch: got %d, want %d", totalBytes, len(encoded))
 	}
-	if decoded.ID != rec.ID || decoded.Topic != rec.Topic || decoded.Target != rec.Target {
+	if decoded.ID != rec.ID || decoded.RuleID != rec.RuleID || decoded.BridgeID != rec.BridgeID || decoded.Topic != rec.Topic || decoded.Target != rec.Target {
 		t.Errorf("field mismatch: got %+v, want %+v", decoded, rec)
 	}
 	if !bytes.Equal(decoded.Key, rec.Key) || !bytes.Equal(decoded.Value, rec.Value) {
@@ -236,6 +241,348 @@ func TestPluggableSinkRegistry(t *testing.T) {
 	}
 	if s.Name() != "mock" {
 		t.Errorf("unexpected name: %s", s.Name())
+	}
+}
+
+func TestPipeline_IngestDirect_BufferIsolationAndOverflow(t *testing.T) {
+	spoolDir := t.TempDir()
+	mock := NewMockSink()
+	mock.SetDelay(20 * time.Millisecond)
+
+	cfg := Config{
+		BatchSize:      10,
+		FlushTimeout:   50 * time.Millisecond,
+		RingBufferSize: 1024, // 8 shards * 128 min per shard
+		NumShards:      8,
+		SpoolDir:       spoolDir,
+	}
+	pipe, err := NewPipeline(cfg, mock)
+	if err != nil {
+		t.Fatalf("NewPipeline err: %v", err)
+	}
+	defer pipe.Close()
+
+	// Verify payload slice mutation immediately after IngestDirect does NOT corrupt delivered value
+	buf := []byte("original_payload")
+	pipe.IngestDirect("client_1", "sensors/temp", buf, 1)
+	copy(buf, "MUTATED_PAYLOAD!")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(mock.DeliveredRecords()) >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	delivered := mock.DeliveredRecords()
+	if len(delivered) != 1 || string(delivered[0].Value) != "original_payload" {
+		t.Fatalf("expected isolated copy 'original_payload', got %+v", delivered)
+	}
+
+	// Verify enqueueRecord at >=80% high watermark does NOT increment DroppedTotal
+	srb := NewShardedRingBuffer(128, 1) // 1 shard with capacity 128, highWatermark 102
+	recPipe := &Pipeline{
+		shardedRing: srb,
+		notifyCh:    make(chan struct{}, 1),
+	}
+	for i := 0; i < 110; i++ {
+		r := AcquireRecord()
+		r.ID = uint64(i)
+		recPipe.enqueueRecord(r, "same_client")
+	}
+	if recPipe.stats.DroppedTotal.Load() != 0 {
+		t.Fatalf("expected DroppedTotal=0 at high-watermark overflow, got %d", recPipe.stats.DroppedTotal.Load())
+	}
+	if recPipe.stats.OverflowWarnings.Load() == 0 {
+		t.Fatalf("expected OverflowWarnings > 0 above high watermark")
+	}
+	// Clean remaining pooled records
+	out := srb.PopBatch(0, 128, nil)
+	for _, r := range out {
+		ReleaseRecord(r)
+	}
+}
+
+func TestPipeline_MultiBridgeRouting(t *testing.T) {
+	spoolDir := t.TempDir()
+	natsAddr, natsMsgs, natsMu, stopNATS := startMockNATSServer(t)
+	defer stopNATS()
+
+	kafkaMock := NewMockSink()
+	pipe, err := NewPipeline(Config{
+		BatchSize:      10,
+		FlushTimeout:   10 * time.Millisecond,
+		RingBufferSize: 1024,
+		NumShards:      2,
+		SpoolDir:       spoolDir,
+	}, kafkaMock)
+	if err != nil {
+		t.Fatalf("NewPipeline err: %v", err)
+	}
+	defer pipe.Close()
+
+	// Configure NATS bridge to point at local mock NATS wire server
+	if err := pipe.UpdateBridge(Bridge{
+		ID:      "bridge_nats_default",
+		Name:    "Local NATS",
+		Type:    "nats",
+		Servers: []string{natsAddr},
+	}); err != nil {
+		t.Fatalf("UpdateBridge failed: %v", err)
+	}
+
+	// Configure multi-bridge rule targeting BOTH bridge_kafka_default and bridge_nats_default
+	if err := pipe.UpdateRule(Rule{
+		ID:           "rule_default",
+		Name:         "Dual Route",
+		Enabled:      true,
+		TopicFilters: []string{"telemetry/#"},
+		Actions: []RuleAction{
+			{BridgeID: "bridge_kafka_default", TargetTopic: "kafka.telemetry", KeyStrategy: "client_id"},
+			{BridgeID: "bridge_nats_default", TargetTopic: "nats.telemetry", KeyStrategy: "none"},
+		},
+	}); err != nil {
+		t.Fatalf("UpdateRule failed: %v", err)
+	}
+
+	// PingBridge must succeed via real NATS wire handshake
+	pingRes, err := pipe.PingBridge(context.Background(), "bridge_nats_default")
+	if err != nil || !pingRes.Success {
+		t.Fatalf("expected PingBridge(bridge_nats_default) to succeed, got res=%+v err=%v", pingRes, err)
+	}
+
+	pipe.IngestDirect("dev_9", "telemetry/line1", []byte("multi-bridge-msg"), 1)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		natsMu.Lock()
+		nCount := len(*natsMsgs)
+		natsMu.Unlock()
+		if len(kafkaMock.DeliveredRecords()) >= 1 && nCount >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	kRecs := kafkaMock.DeliveredRecords()
+	if len(kRecs) != 1 || kRecs[0].Target != "kafka.telemetry" || string(kRecs[0].Value) != "multi-bridge-msg" {
+		t.Fatalf("unexpected kafka mock records: %+v", kRecs)
+	}
+	natsMu.Lock()
+	nLen := len(*natsMsgs)
+	var nMsg mockNATSMessage
+	if nLen > 0 {
+		nMsg = (*natsMsgs)[0]
+	}
+	natsMu.Unlock()
+	if nLen != 1 || nMsg.Subject != "nats.telemetry" || string(nMsg.Payload) != "multi-bridge-msg" {
+		t.Fatalf("unexpected nats records: len=%d msg=%+v", nLen, nMsg)
+	}
+
+	// Verify per-rule and per-bridge telemetry counters
+	st, err := pipe.GetRule("rule_default")
+	if err != nil {
+		t.Fatalf("GetRule failed: %v", err)
+	}
+	if st.TotalMatched != 1 || st.TotalDelivered != 2 {
+		t.Fatalf("expected rule matched=1 delivered=2, got matched=%d delivered=%d", st.TotalMatched, st.TotalDelivered)
+	}
+	bs, err := pipe.GetBridge("bridge_nats_default")
+	if err != nil || bs.DeliveredTotal != 1 {
+		t.Fatalf("expected bridge_nats_default delivered=1, got %+v err=%v", bs, err)
+	}
+}
+
+func TestDiskSpooler_RestartRecovery_Truncation_And_CorruptSkip(t *testing.T) {
+	spoolDir := t.TempDir()
+
+	// Small 2KB segment size to force multiple segment rotations with zero-padding truncation
+	sp1, err := NewDiskSpooler(spoolDir, 2048, 1024*1024)
+	if err != nil {
+		t.Fatalf("NewDiskSpooler(1) failed: %v", err)
+	}
+
+	for b := 0; b < 4; b++ {
+		var batch []*Record
+		for i := 0; i < 3; i++ {
+			r := AcquireRecord()
+			r.ID = uint64(b*3 + i + 1)
+			r.RuleID = "rule_spool"
+			r.BridgeID = fmt.Sprintf("bridge_%d", (b*3+i)%2)
+			r.Topic = "spool/test"
+			r.Target = "spool.target"
+			r.Value = bytes.Repeat([]byte("X"), 400)
+			batch = append(batch, r)
+		}
+		if err := sp1.AppendBatch(batch); err != nil {
+			t.Fatalf("AppendBatch %d failed: %v", b, err)
+		}
+		for _, r := range batch {
+			ReleaseRecord(r)
+		}
+	}
+
+	// Also test single batch larger than maxSegmentSize into an empty segment after rotating
+	bigRec := AcquireRecord()
+	bigRec.ID = 99
+	bigRec.RuleID = "rule_big"
+	bigRec.BridgeID = "bridge_big"
+	bigRec.Topic = "spool/big"
+	bigRec.Target = "big.target"
+	bigRec.Value = bytes.Repeat([]byte("B"), 3000)
+	if err := sp1.AppendBatch([]*Record{bigRec}); err != nil {
+		t.Fatalf("big AppendBatch failed: %v", err)
+	}
+	ReleaseRecord(bigRec)
+
+	if sp1.PendingCount() != 13 {
+		t.Fatalf("expected PendingCount=13, got %d", sp1.PendingCount())
+	}
+	if err := sp1.Close(); err != nil {
+		t.Fatalf("sp1.Close failed: %v", err)
+	}
+
+	// Reopen DiskSpooler from disk and verify full recovery
+	sp2, err := NewDiskSpooler(spoolDir, 2048, 1024*1024)
+	if err != nil {
+		t.Fatalf("NewDiskSpooler(2) failed: %v", err)
+	}
+	defer sp2.Close()
+
+	if !sp2.HasPending() || sp2.PendingCount() != 13 {
+		t.Fatalf("recovered spooler expected PendingCount=13, got HasPending=%v count=%d", sp2.HasPending(), sp2.PendingCount())
+	}
+
+	var recovered []*Record
+	for sp2.HasPending() {
+		recs, err := sp2.ReadBatch(4)
+		if err != nil {
+			t.Fatalf("ReadBatch failed: %v", err)
+		}
+		if len(recs) == 0 {
+			t.Fatalf("ReadBatch stalled with HasPending=true (readSeg=%d writeSeg=%d readBytes=%d writeBytes=%d)",
+				sp2.readSegID, sp2.writeSegID, sp2.readBytes, sp2.writeBytes)
+		}
+		recovered = append(recovered, recs...)
+	}
+
+	if len(recovered) != 13 {
+		t.Fatalf("expected 13 recovered records, got %d", len(recovered))
+	}
+	if recovered[12].ID != 99 || recovered[12].RuleID != "rule_big" || recovered[12].BridgeID != "bridge_big" {
+		t.Fatalf("unexpected big recovered record: %+v", recovered[12])
+	}
+
+	// Verify corrupt record skipping does not deadlock ReadBatch
+	rGood1 := AcquireRecord()
+	rGood1.ID = 1001
+	rGood1.Value = []byte("good1")
+	rBad := AcquireRecord()
+	rBad.ID = 1002
+	rBad.Value = []byte("corrupt_me")
+	rGood2 := AcquireRecord()
+	rGood2.ID = 1003
+	rGood2.Value = []byte("good2")
+
+	var rawBuf []byte
+	rawBuf = rGood1.Encode(rawBuf)
+	badStart := len(rawBuf)
+	rawBuf = rBad.Encode(rawBuf)
+	rawBuf[badStart+10] ^= 0xFF // corrupt CRC body byte in record 2
+	rawBuf = rGood2.Encode(rawBuf)
+	ReleaseRecord(rGood1)
+	ReleaseRecord(rBad)
+	ReleaseRecord(rGood2)
+
+	corruptDir := t.TempDir()
+	spCorrupt, err := NewDiskSpooler(corruptDir, 64*1024, 1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spCorrupt.Close()
+
+	spCorrupt.mu.Lock()
+	_, _ = spCorrupt.writeFile.WriteAt(rawBuf, 0)
+	spCorrupt.writeBytes = int64(len(rawBuf))
+	spCorrupt.pendingCount.Store(3)
+	spCorrupt.mu.Unlock()
+
+	gotRecs, err := spCorrupt.ReadBatch(10)
+	if err != nil {
+		t.Fatalf("ReadBatch with corrupt record failed: %v", err)
+	}
+	if len(gotRecs) != 2 || gotRecs[0].ID != 1001 || gotRecs[1].ID != 1003 {
+		t.Fatalf("expected [1001, 1003] after skipping corrupt record, got %+v", gotRecs)
+	}
+}
+
+func TestCircuitBreaker_HalfOpenSingleProbeGate(t *testing.T) {
+	cb := NewCircuitBreaker(CircuitBreakerConfig{
+		FailureThreshold: 1,
+		RecoveryTimeout:  30 * time.Millisecond,
+		SuccessThreshold: 1,
+	})
+
+	cb.RecordFailure()
+	if cb.State() != CircuitOpen {
+		t.Fatalf("expected CircuitOpen, got %v", cb.State())
+	}
+
+	time.Sleep(45 * time.Millisecond)
+
+	// 16 concurrent callers try Allow() when RecoveryTimeout expires: only ONE may probe!
+	var allowed atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if cb.Allow() {
+				allowed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if allowed.Load() != 1 {
+		t.Fatalf("expected exactly 1 concurrent probe allowed in HalfOpen, got %d", allowed.Load())
+	}
+	if cb.State() != CircuitHalfOpen {
+		t.Fatalf("expected CircuitHalfOpen while probe in flight, got %v", cb.State())
+	}
+
+	// Probe succeeds -> transitions to Closed
+	cb.RecordSuccess()
+	if cb.State() != CircuitClosed {
+		t.Fatalf("expected CircuitClosed after probe success, got %v", cb.State())
+	}
+}
+
+func TestStdoutSink_FormattedAndQuiet(t *testing.T) {
+	var buf bytes.Buffer
+	s := &StdoutSink{Out: &buf}
+	_ = s.Init(context.Background(), nil)
+
+	rec := AcquireRecord()
+	rec.Topic = "a/b"
+	rec.Target = "a.b"
+	rec.Value = []byte("hello")
+	defer ReleaseRecord(rec)
+
+	if _, err := s.SendBatch(context.Background(), []*Record{rec}); err != nil {
+		t.Fatalf("SendBatch failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "[StdoutSink] batch=1") || s.DeliveredCount() != 1 {
+		t.Fatalf("unexpected stdout output: %q count=%d", buf.String(), s.DeliveredCount())
+	}
+
+	buf.Reset()
+	_ = s.Init(context.Background(), map[string]any{"quiet": true})
+	if _, err := s.SendBatch(context.Background(), []*Record{rec}); err != nil {
+		t.Fatalf("SendBatch quiet failed: %v", err)
+	}
+	if buf.Len() != 0 || s.DeliveredCount() != 2 {
+		t.Fatalf("expected empty output in quiet mode, got %q", buf.String())
 	}
 }
 

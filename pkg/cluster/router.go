@@ -4,6 +4,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"mqtt/pkg/protocol"
 	"mqtt/pkg/trie"
 )
 
@@ -54,26 +55,37 @@ func (cr *ClusterRouter) SetRemoteEpoch(remoteNodeID string, epoch uint64) {
 	cr.remoteEpochs[remoteNodeID] = epoch
 }
 
-// AddLocalTopic records a locally subscribed topic and bumps local epoch.
-func (cr *ClusterRouter) AddLocalTopic(topic string) {
+// AddLocalTopic records a locally subscribed topic and bumps local epoch only on 0 -> 1 transition.
+func (cr *ClusterRouter) AddLocalTopic(topic string) bool {
 	cr.mu.Lock()
-	cr.localTopics[topic]++
+	prev := cr.localTopics[topic]
+	cr.localTopics[topic] = prev + 1
 	cr.mu.Unlock()
-	cr.IncEpoch()
+
+	if prev == 0 {
+		cr.IncEpoch()
+		return true
+	}
+	return false
 }
 
-// RemoveLocalTopic removes a locally subscribed topic and bumps local epoch.
-func (cr *ClusterRouter) RemoveLocalTopic(topic string) {
+// RemoveLocalTopic decrements a locally subscribed topic and bumps local epoch only on 1 -> 0 transition.
+func (cr *ClusterRouter) RemoveLocalTopic(topic string) bool {
 	cr.mu.Lock()
-	if count, exists := cr.localTopics[topic]; exists {
-		if count <= 1 {
-			delete(cr.localTopics, topic)
-		} else {
-			cr.localTopics[topic] = count - 1
-		}
+	count, exists := cr.localTopics[topic]
+	if !exists {
+		cr.mu.Unlock()
+		return false
 	}
+	if count <= 1 {
+		delete(cr.localTopics, topic)
+		cr.mu.Unlock()
+		cr.IncEpoch()
+		return true
+	}
+	cr.localTopics[topic] = count - 1
 	cr.mu.Unlock()
-	cr.IncEpoch()
+	return false
 }
 
 // LocalTopics returns a snapshot copy of all active unique local subscribed topics.
@@ -146,13 +158,7 @@ func (cr *ClusterRouter) EvictNode(remoteNodeID string) {
 	delete(cr.remoteEpochs, remoteNodeID)
 }
 
-// RouteToCluster finds all remote broker nodes that have subscribers matching the topic,
-// and forwards exactly ONE copy to each remote node via the RPC mesh.
-func (cr *ClusterRouter) RouteToCluster(topic string, qos byte, payload []byte) error {
-	if cr.rpcClient == nil {
-		return nil
-	}
-
+func (cr *ClusterRouter) matchTargetNodes(topic string) map[string]struct{} {
 	cr.mu.RLock()
 	matches := cr.remoteTree.Match(topic)
 	cr.mu.RUnlock()
@@ -161,17 +167,46 @@ func (cr *ClusterRouter) RouteToCluster(topic string, qos byte, payload []byte) 
 		return nil
 	}
 
-	// De-duplicate remote nodes
 	nodeSet := make(map[string]struct{}, len(matches))
 	for _, m := range matches {
 		if m.ClientID != cr.localNodeID {
 			nodeSet[m.ClientID] = struct{}{}
 		}
 	}
+	return nodeSet
+}
 
+// RouteToCluster finds all remote broker nodes that have subscribers matching the topic,
+// and forwards exactly ONE copy to each remote node via the RPC mesh.
+func (cr *ClusterRouter) RouteToCluster(topic string, qos byte, payload []byte) error {
+	if cr.rpcClient == nil {
+		return nil
+	}
+	nodeSet := cr.matchTargetNodes(topic)
 	for nodeID := range nodeSet {
 		_ = cr.rpcClient.ForwardPublish(nodeID, topic, qos, payload)
 	}
+	return nil
+}
 
+// RoutePublishToCluster forwards a full PublishPacket (including MQTT 5.0 properties and retain flag)
+// to each matching remote node, using ExtendedClusterRPC when supported by rpcClient.
+func (cr *ClusterRouter) RoutePublishToCluster(pkt *protocol.PublishPacket) error {
+	if pkt == nil || cr.rpcClient == nil {
+		return nil
+	}
+	nodeSet := cr.matchTargetNodes(pkt.Topic)
+	if len(nodeSet) == 0 {
+		return nil
+	}
+
+	extRPC, hasExt := cr.rpcClient.(ExtendedClusterRPC)
+	for nodeID := range nodeSet {
+		if hasExt {
+			_ = extRPC.ForwardPublishPacket(nodeID, pkt)
+		} else {
+			_ = cr.rpcClient.ForwardPublish(nodeID, pkt.Topic, pkt.QoS, pkt.Payload)
+		}
+	}
 	return nil
 }

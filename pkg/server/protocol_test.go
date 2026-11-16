@@ -833,6 +833,9 @@ func TestMQTT50_AuthPacket(t *testing.T) {
 		ProtocolLevel: protocol.V50,
 		CleanStart:    true,
 		ClientID:      "auth-client",
+		Properties: &protocol.Properties{
+			AuthenticationMethod: "SCRAM-SHA-256",
+		},
 	})
 	_ = recvPkt(t, conn, protocol.V50)
 
