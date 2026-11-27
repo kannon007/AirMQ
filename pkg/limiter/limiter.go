@@ -3,7 +3,15 @@ package limiter
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
+)
+
+const (
+	// DefaultMaxIPBuckets is the default cap on tracked per-IP rate limit buckets.
+	DefaultMaxIPBuckets = 65536
+	// DefaultIPBucketTTL is the default idle expiration duration for per-IP rate limit buckets.
+	DefaultIPBucketTTL = 10 * time.Minute
 )
 
 // TokenBucket implements a thread-safe token bucket rate limiter.
@@ -16,7 +24,11 @@ type TokenBucket struct {
 }
 
 // NewTokenBucket creates a token bucket with rate (tokens/sec) and burst capacity.
+// When rate > 0 and burst < 1, burst is clamped to 1.
 func NewTokenBucket(rate float64, burst int64) *TokenBucket {
+	if rate > 0 && burst < 1 {
+		burst = 1
+	}
 	return &TokenBucket{
 		rate:       rate,
 		burst:      float64(burst),
@@ -41,6 +53,9 @@ func (tb *TokenBucket) AllowN(now time.Time, n float64) bool {
 
 	// Calculate refilled tokens based on elapsed duration
 	elapsed := now.Sub(tb.lastRefill).Seconds()
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	tb.lastRefill = now
 
 	tb.tokens += elapsed * tb.rate
@@ -58,29 +73,59 @@ func (tb *TokenBucket) AllowN(now time.Time, n float64) bool {
 
 // ConnLimiterConfig configures connection rate limiting.
 type ConnLimiterConfig struct {
-	GlobalRate  float64 // Max new connections per second across all IPs (0 for unlimited)
-	GlobalBurst int64   // Global burst capacity
-	IPRate      float64 // Max new connections per second per IP (0 for unlimited)
-	IPBurst     int64   // Per-IP burst capacity
+	GlobalRate   float64       // Max new connections per second across all IPs (0 for unlimited)
+	GlobalBurst  int64         // Global burst capacity
+	IPRate       float64       // Max new connections per second per IP (0 for unlimited)
+	IPBurst      int64         // Per-IP burst capacity
+	MaxIPBuckets int           // Maximum per-IP buckets retained in memory (default DefaultMaxIPBuckets)
+	IPBucketTTL  time.Duration // Idle TTL for evicting stale per-IP buckets (default DefaultIPBucketTTL)
+}
+
+type ipBucketEntry struct {
+	bucket   *TokenBucket
+	lastSeen atomic.Int64
 }
 
 // ConnLimiter throttles incoming connection handshake rates to prevent connection storms.
 type ConnLimiter struct {
-	cfg       ConnLimiterConfig
-	global    *TokenBucket
-	ipBuckets sync.Map // string (IP) -> *TokenBucket
+	cfg          ConnLimiterConfig
+	global       *TokenBucket
+	maxIPBuckets int
+	ipBucketTTL  time.Duration
+	ipMu         sync.RWMutex
+	ipBuckets    map[string]*ipBucketEntry
+	lastSweep    atomic.Int64
 }
 
 // NewConnLimiter creates a new ConnLimiter.
 func NewConnLimiter(cfg ConnLimiterConfig) *ConnLimiter {
+	if cfg.GlobalRate > 0 && cfg.GlobalBurst < 1 {
+		cfg.GlobalBurst = 1
+	}
+	if cfg.IPRate > 0 && cfg.IPBurst < 1 {
+		cfg.IPBurst = 1
+	}
+	maxBuckets := cfg.MaxIPBuckets
+	if maxBuckets <= 0 {
+		maxBuckets = DefaultMaxIPBuckets
+	}
+	ttl := cfg.IPBucketTTL
+	if ttl <= 0 {
+		ttl = DefaultIPBucketTTL
+	}
 	var global *TokenBucket
 	if cfg.GlobalRate > 0 {
 		global = NewTokenBucket(cfg.GlobalRate, cfg.GlobalBurst)
 	}
-	return &ConnLimiter{
-		cfg:    cfg,
-		global: global,
+	cl := &ConnLimiter{
+		cfg:          cfg,
+		global:       global,
+		maxIPBuckets: maxBuckets,
+		ipBucketTTL:  ttl,
+		ipBuckets:    make(map[string]*ipBucketEntry),
 	}
+	cl.lastSweep.Store(time.Now().UnixNano())
+	return cl
 }
 
 // Allow checks whether a connection from remoteAddr is permitted under current rate limits.
@@ -100,15 +145,78 @@ func (cl *ConnLimiter) Allow(remoteAddr string) bool {
 		if err != nil {
 			host = remoteAddr
 		}
-		bucketVal, ok := cl.ipBuckets.Load(host)
-		if !ok {
-			bucket := NewTokenBucket(cl.cfg.IPRate, cl.cfg.IPBurst)
-			bucketVal, _ = cl.ipBuckets.LoadOrStore(host, bucket)
+		nowNano := time.Now().UnixNano()
+
+		cl.ipMu.RLock()
+		entry, ok := cl.ipBuckets[host]
+		cl.ipMu.RUnlock()
+
+		if ok {
+			entry.lastSeen.Store(nowNano)
+			return entry.bucket.Allow()
 		}
-		return bucketVal.(*TokenBucket).Allow()
+
+		cl.ipMu.Lock()
+		entry, ok = cl.ipBuckets[host]
+		if !ok {
+			cl.evictIfNeededLocked(nowNano)
+			entry = &ipBucketEntry{
+				bucket: NewTokenBucket(cl.cfg.IPRate, cl.cfg.IPBurst),
+			}
+			entry.lastSeen.Store(nowNano)
+			cl.ipBuckets[host] = entry
+		} else {
+			entry.lastSeen.Store(nowNano)
+		}
+		cl.ipMu.Unlock()
+
+		return entry.bucket.Allow()
 	}
 
 	return true
+}
+
+func (cl *ConnLimiter) evictIfNeededLocked(nowNano int64) {
+	ttlNano := cl.ipBucketTTL.Nanoseconds()
+	if len(cl.ipBuckets) >= cl.maxIPBuckets || nowNano-cl.lastSweep.Load() >= ttlNano {
+		for k, e := range cl.ipBuckets {
+			if nowNano-e.lastSeen.Load() >= ttlNano {
+				delete(cl.ipBuckets, k)
+			}
+		}
+		cl.lastSweep.Store(nowNano)
+	}
+	if len(cl.ipBuckets) >= cl.maxIPBuckets {
+		// Evict oldest seen entries until below cap
+		toEvict := len(cl.ipBuckets) - cl.maxIPBuckets + 1
+		for i := 0; i < toEvict; i++ {
+			var oldestKey string
+			var oldestSeen int64
+			first := true
+			for k, e := range cl.ipBuckets {
+				seen := e.lastSeen.Load()
+				if first || seen < oldestSeen {
+					oldestKey = k
+					oldestSeen = seen
+					first = false
+				}
+			}
+			if !first {
+				delete(cl.ipBuckets, oldestKey)
+			}
+		}
+	}
+}
+
+// IPBucketCount returns the current number of active per-IP rate-limit buckets.
+func (cl *ConnLimiter) IPBucketCount() int {
+	if cl == nil {
+		return 0
+	}
+	cl.ipMu.RLock()
+	n := len(cl.ipBuckets)
+	cl.ipMu.RUnlock()
+	return n
 }
 
 // PublishLimiterConfig configures per-client message publish rate limiting.

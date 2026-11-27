@@ -1,8 +1,12 @@
 package hook
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"testing"
+
+	"golang.org/x/crypto/bcrypt"
 
 	"mqtt/pkg/protocol"
 )
@@ -254,5 +258,137 @@ func TestManager_DeliveredAuthAndCloserHooks(t *testing.T) {
 	mgr.Register(c2)
 	if err := mgr.Close(); err == nil || !c1.closed || !c2.closed {
 		t.Fatalf("Close failed to invoke all closers or propagate error: c1=%v c2=%v err=%v", c1.closed, c2.closed, err)
+	}
+}
+
+type reentrantRegisterHook struct {
+	BaseHook
+	mgr *Manager
+}
+
+func (r *reentrantRegisterHook) OnConnect(ctx *ClientContext, pkt *protocol.ConnectPacket) (bool, byte, error) {
+	r.mgr.Register(&dummyDeliveredHook{})
+	return true, 0, nil
+}
+func (r *reentrantRegisterHook) OnAuthorize(ctx *ClientContext, action AuthAction, topic string) (bool, error) {
+	r.mgr.Register(&dummyDeliveredHook{})
+	return true, nil
+}
+func (r *reentrantRegisterHook) OnPublish(ctx *ClientContext, pkt *protocol.PublishPacket) (bool, error) {
+	r.mgr.Register(&dummyDeliveredHook{})
+	return false, nil
+}
+func (r *reentrantRegisterHook) OnDelivered(ctx *ClientContext, pkt *protocol.PublishPacket) {
+	r.mgr.Register(&dummyDeliveredHook{})
+}
+func (r *reentrantRegisterHook) OnAuth(ctx *ClientContext, pkt *protocol.AuthPacket) (*protocol.AuthPacket, bool, error) {
+	r.mgr.Register(&dummyDeliveredHook{})
+	return nil, true, nil
+}
+func (r *reentrantRegisterHook) OnDisconnect(ctx *ClientContext, err error) {
+	r.mgr.Register(&dummyDeliveredHook{})
+}
+
+func TestManager_CallbacksDoNotHoldRLock(t *testing.T) {
+	mgr := NewManager()
+	mgr.Register(&reentrantRegisterHook{mgr: mgr})
+
+	ctx := NewClientContext("c1", "u1", "127.0.0.1:1000")
+	ctx.ClientCertCN = "device-cert-cn"
+	ctx.ClientCertSANs = []string{"spiffe://cluster/ns/iot/sa/dev1"}
+
+	if allow, _, err := mgr.FireConnect(ctx, &protocol.ConnectPacket{ClientID: "c1"}); !allow || err != nil {
+		t.Fatalf("FireConnect failed: %v", err)
+	}
+	if allow, err := mgr.FireAuthorize(ctx, AuthActionPublish, "t/1"); !allow || err != nil {
+		t.Fatalf("FireAuthorize failed: %v", err)
+	}
+	if drop, err := mgr.FirePublish(ctx, &protocol.PublishPacket{Topic: "t/1"}); drop || err != nil {
+		t.Fatalf("FirePublish failed: %v", err)
+	}
+	mgr.FireDelivered(ctx, &protocol.PublishPacket{Topic: "t/1"})
+	if _, allow, err := mgr.FireAuth(ctx, &protocol.AuthPacket{}); !allow || err != nil {
+		t.Fatalf("FireAuth failed: %v", err)
+	}
+	mgr.FireDisconnect(ctx, nil)
+}
+
+func TestStaticAuthHook_PasswordsACLAndReload(t *testing.T) {
+	sum := sha256.Sum256([]byte("sha-pass"))
+	bcryptHash, err := bcrypt.GenerateFromPassword([]byte("bcrypt-pass"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt.GenerateFromPassword failed: %v", err)
+	}
+
+	h := NewStaticAuthHook(StaticAuthConfig{
+		Users: []StaticUser{
+			{Username: "plain_u", Password: "plain-pass"},
+			{Username: "sha_u", PasswordHash: "sha256:" + hex.EncodeToString(sum[:])},
+			{Username: "bcrypt_u", PasswordHash: string(bcryptHash)},
+		},
+		Rules: []StaticACLRule{
+			{Username: "plain_u", Action: "publish", Topic: "devices/%c/telemetry/+", Effect: "allow"},
+			{Username: "plain_u", Action: "subscribe", Topic: "commands/%u/#", Allow: true},
+			{Action: "all", Topic: "admin/#", Effect: "deny"},
+			{Action: "subscribe", Topic: "public/+", Allow: true},
+		},
+	})
+
+	// 1. Password verification (plaintext, sha256, bcrypt, wrong, anonymous)
+	if ok, _, _ := h.OnConnect(nil, &protocol.ConnectPacket{Username: "plain_u", Password: []byte("plain-pass")}); !ok {
+		t.Fatalf("plaintext auth should succeed")
+	}
+	if ok, _, _ := h.OnConnect(nil, &protocol.ConnectPacket{Username: "sha_u", Password: []byte("sha-pass")}); !ok {
+		t.Fatalf("sha256 auth should succeed")
+	}
+	if ok, _, _ := h.OnConnect(nil, &protocol.ConnectPacket{Username: "bcrypt_u", Password: []byte("bcrypt-pass")}); !ok {
+		t.Fatalf("bcrypt auth should succeed")
+	}
+	if ok, code, _ := h.OnConnect(nil, &protocol.ConnectPacket{Username: "bcrypt_u", Password: []byte("wrong")}); ok || code != protocol.CodeBadUsernameOrPassword {
+		t.Fatalf("wrong password should fail with CodeBadUsernameOrPassword")
+	}
+	if ok, _, _ := h.OnConnect(nil, &protocol.ConnectPacket{Username: ""}); ok {
+		t.Fatalf("anonymous should be rejected when AllowAnonymous=false")
+	}
+
+	// 2. ACL evaluation with %c, %u, +, #
+	ctx := NewClientContext("dev-42", "plain_u", "127.0.0.1:5000")
+	if allow, _ := h.OnAuthorize(ctx, AuthActionPublish, "devices/dev-42/telemetry/temp"); !allow {
+		t.Fatal("expected client-id substitution publish rule to allow")
+	}
+	if allow, _ := h.OnAuthorize(ctx, AuthActionPublish, "devices/dev-99/telemetry/temp"); allow {
+		t.Fatal("expected client-id substitution mismatch to deny")
+	}
+	if allow, _ := h.OnAuthorize(ctx, AuthActionSubscribe, "commands/plain_u/reboot/now"); !allow {
+		t.Fatal("expected username substitution subscribe rule to allow")
+	}
+	if allow, _ := h.OnAuthorize(ctx, AuthActionPublish, "admin/secret"); allow {
+		t.Fatalf("expected explicit deny rule to deny")
+	}
+	if allow, _ := h.OnAuthorize(ctx, AuthActionSubscribe, "public/news"); !allow {
+		t.Fatalf("expected wildcard public/+ subscribe to allow")
+	}
+	if allow, _ := h.OnAuthorize(ctx, AuthActionPublish, "public/news"); allow {
+		t.Fatalf("expected subscribe-only rule not to allow publish")
+	}
+
+	// 3. Atomic Reload
+	h.Reload(StaticAuthConfig{
+		AllowAnonymous: true,
+		Users: []StaticUser{
+			{Username: "new_u", Password: "new"},
+		},
+		Rules: []StaticACLRule{
+			{Action: "all", Topic: "#", Allow: true},
+		},
+	})
+	if ok, _, _ := h.OnConnect(nil, &protocol.ConnectPacket{Username: ""}); !ok {
+		t.Fatalf("reloaded AllowAnonymous=true should allow empty username")
+	}
+	if ok, _, _ := h.OnConnect(nil, &protocol.ConnectPacket{Username: "plain_u", Password: []byte("plain-pass")}); ok {
+		t.Fatalf("old user should be rejected after Reload")
+	}
+	if allow, _ := h.OnAuthorize(ctx, AuthActionPublish, "admin/secret"); !allow {
+		t.Fatalf("reloaded wildcard rule should allow")
 	}
 }

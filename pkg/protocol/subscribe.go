@@ -8,6 +8,7 @@ import (
 )
 
 var (
+	// ErrEmptySubscription indicates a SUBSCRIBE or UNSUBSCRIBE packet without any topic entries.
 	ErrEmptySubscription = errors.New("empty subscription list")
 )
 
@@ -63,6 +64,7 @@ type SubscribePacket struct {
 	Topics        []TopicSub
 }
 
+// Type returns the SUBSCRIBE control packet type identifier.
 func (p *SubscribePacket) Type() byte {
 	return SUBSCRIBE
 }
@@ -91,12 +93,18 @@ func (p *SubscribePacket) Encode() ([]byte, error) {
 	}
 
 	if isV5 {
-		propBytes := EncodeProperties(p.Properties)
+		propBytes, err := EncodePropertiesChecked(p.Properties)
+		if err != nil {
+			return nil, err
+		}
 		varHeader = append(varHeader, propBytes...)
 	}
 
 	var payload []byte
 	for _, sub := range p.Topics {
+		if err := checkFieldLen(len(sub.Topic), "subscribe_topic"); err != nil {
+			return nil, err
+		}
 		payload = binary.BigEndian.AppendUint16(payload, uint16(len(sub.Topic)))
 		payload = append(payload, sub.Topic...)
 
@@ -113,7 +121,10 @@ func (p *SubscribePacket) Encode() ([]byte, error) {
 
 	remLen := len(varHeader) + len(payload)
 	var vb [4]byte
-	vbl := EncodeRemainingLength(remLen, vb[:])
+	vbl, err := EncodeRemainingLengthChecked(remLen, vb[:])
+	if err != nil {
+		return nil, err
+	}
 
 	totalLen := 1 + vbl + remLen
 	buf := make([]byte, totalLen)
@@ -224,10 +235,12 @@ type SubackPacket struct {
 	ReasonCodes   []byte      // Alias for ReturnCodes
 }
 
+// Type returns the SUBACK control packet type identifier.
 func (p *SubackPacket) Type() byte {
 	return SUBACK
 }
 
+// Encode serializes a SUBACK packet into wire format.
 func (p *SubackPacket) Encode() ([]byte, error) {
 	codes := p.ReturnCodes
 	if len(codes) == 0 && len(p.ReasonCodes) > 0 {
@@ -237,12 +250,19 @@ func (p *SubackPacket) Encode() ([]byte, error) {
 	isV5 := p.ProtocolLevel == V50 || (p.ProtocolLevel == 0 && (len(p.ReasonCodes) > 0 || (p.Properties != nil && !p.Properties.IsEmpty())))
 	var propBytes []byte
 	if isV5 {
-		propBytes = EncodeProperties(p.Properties)
+		var err error
+		propBytes, err = EncodePropertiesChecked(p.Properties)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	remLen := 2 + len(propBytes) + len(codes)
 	var vb [4]byte
-	vbl := EncodeRemainingLength(remLen, vb[:])
+	vbl, err := EncodeRemainingLengthChecked(remLen, vb[:])
+	if err != nil {
+		return nil, err
+	}
 
 	totalLen := 1 + vbl + remLen
 	buf := make([]byte, totalLen)
@@ -302,10 +322,12 @@ type UnsubscribePacket struct {
 	Topics        []string
 }
 
+// Type returns the UNSUBSCRIBE control packet type identifier.
 func (p *UnsubscribePacket) Type() byte {
 	return UNSUBSCRIBE
 }
 
+// Encode serializes an UNSUBSCRIBE packet into wire format.
 func (p *UnsubscribePacket) Encode() ([]byte, error) {
 	if len(p.Topics) == 0 {
 		return nil, ErrEmptySubscription
@@ -316,19 +338,28 @@ func (p *UnsubscribePacket) Encode() ([]byte, error) {
 
 	isV5 := p.ProtocolLevel == V50 || (p.ProtocolLevel == 0 && p.Properties != nil && !p.Properties.IsEmpty())
 	if isV5 {
-		propBytes := EncodeProperties(p.Properties)
+		propBytes, err := EncodePropertiesChecked(p.Properties)
+		if err != nil {
+			return nil, err
+		}
 		varHeader = append(varHeader, propBytes...)
 	}
 
 	var payload []byte
 	for _, topic := range p.Topics {
+		if err := checkFieldLen(len(topic), "unsubscribe_topic"); err != nil {
+			return nil, err
+		}
 		payload = binary.BigEndian.AppendUint16(payload, uint16(len(topic)))
 		payload = append(payload, topic...)
 	}
 
 	remLen := len(varHeader) + len(payload)
 	var vb [4]byte
-	vbl := EncodeRemainingLength(remLen, vb[:])
+	vbl, err := EncodeRemainingLengthChecked(remLen, vb[:])
+	if err != nil {
+		return nil, err
+	}
 
 	totalLen := 1 + vbl + remLen
 	buf := make([]byte, totalLen)
@@ -408,10 +439,12 @@ type UnsubackPacket struct {
 	ReasonCodes   []byte      // MQTT 5.0 Reason Codes
 }
 
+// Type returns the UNSUBACK control packet type identifier.
 func (p *UnsubackPacket) Type() byte {
 	return UNSUBACK
 }
 
+// Encode serializes an UNSUBACK packet into wire format.
 func (p *UnsubackPacket) Encode() ([]byte, error) {
 	isV5 := p.ProtocolLevel == V50 || len(p.ReasonCodes) > 0 || (p.Properties != nil && !p.Properties.IsEmpty())
 	if !isV5 {
@@ -423,11 +456,17 @@ func (p *UnsubackPacket) Encode() ([]byte, error) {
 		return buf, nil
 	}
 
-	propBytes := EncodeProperties(p.Properties)
+	propBytes, err := EncodePropertiesChecked(p.Properties)
+	if err != nil {
+		return nil, err
+	}
 	remLen := 2 + len(propBytes) + len(p.ReasonCodes)
 
 	var vb [4]byte
-	vbl := EncodeRemainingLength(remLen, vb[:])
+	vbl, err := EncodeRemainingLengthChecked(remLen, vb[:])
+	if err != nil {
+		return nil, err
+	}
 
 	totalLen := 1 + vbl + remLen
 	buf := make([]byte, totalLen)
@@ -444,6 +483,7 @@ func (p *UnsubackPacket) Encode() ([]byte, error) {
 	return buf, nil
 }
 
+// DecodeUnsuback parses an UNSUBACK packet payload (excluding fixed header).
 func DecodeUnsuback(data []byte, protoLevel ...byte) (*UnsubackPacket, error) {
 	if len(data) < 2 {
 		return nil, ErrIncompletePacket

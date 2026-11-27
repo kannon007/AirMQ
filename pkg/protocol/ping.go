@@ -3,7 +3,10 @@ package protocol
 // PingreqPacket represents a PINGREQ packet.
 type PingreqPacket struct{}
 
+// Type returns the PINGREQ control packet type identifier.
 func (p *PingreqPacket) Type() byte { return PINGREQ }
+
+// Encode serializes a PINGREQ packet into wire format.
 func (p *PingreqPacket) Encode() ([]byte, error) {
 	return []byte{PINGREQ << 4, 0}, nil
 }
@@ -11,7 +14,10 @@ func (p *PingreqPacket) Encode() ([]byte, error) {
 // PingrespPacket represents a PINGRESP packet.
 type PingrespPacket struct{}
 
+// Type returns the PINGRESP control packet type identifier.
 func (p *PingrespPacket) Type() byte { return PINGRESP }
+
+// Encode serializes a PINGRESP packet into wire format.
 func (p *PingrespPacket) Encode() ([]byte, error) {
 	return []byte{PINGRESP << 4, 0}, nil
 }
@@ -22,18 +28,26 @@ type DisconnectPacket struct {
 	Properties *Properties // MQTT 5.0 Properties
 }
 
+// Type returns the DISCONNECT control packet type identifier.
 func (p *DisconnectPacket) Type() byte { return DISCONNECT }
 
+// Encode serializes a DISCONNECT packet into wire format.
 func (p *DisconnectPacket) Encode() ([]byte, error) {
 	if p.ReasonCode == ReasonNormalDisconnection && (p.Properties == nil || p.Properties.IsEmpty()) {
 		return []byte{DISCONNECT << 4, 0}, nil
 	}
 
-	propBytes := EncodeProperties(p.Properties)
+	propBytes, err := EncodePropertiesChecked(p.Properties)
+	if err != nil {
+		return nil, err
+	}
 	remLen := 1 + len(propBytes) // 1 byte ReasonCode + property bytes
 
 	var vb [4]byte
-	vbl := EncodeRemainingLength(remLen, vb[:])
+	vbl, err := EncodeRemainingLengthChecked(remLen, vb[:])
+	if err != nil {
+		return nil, err
+	}
 
 	totalLen := 1 + vbl + remLen
 	buf := make([]byte, totalLen)
@@ -57,9 +71,12 @@ func DecodeDisconnect(payload []byte) (*DisconnectPacket, error) {
 	reasonCode := payload[0]
 	var props *Properties
 	if len(payload) > 1 {
-		p, _, err := DecodeProperties(payload[1:])
+		p, consumed, err := DecodeProperties(payload[1:])
 		if err != nil {
 			return nil, err
+		}
+		if 1+consumed != len(payload) {
+			return nil, ErrProtocolViolation
 		}
 		props = p
 	}

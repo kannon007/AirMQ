@@ -270,3 +270,156 @@ func TestSession_SubOptsAcquireAndRestore(t *testing.T) {
 	}
 }
 
+func TestPacketIDAllocator_ReleaseZeroIgnored(t *testing.T) {
+	alloc := NewPacketIDAllocator()
+	if !alloc.IsInUse(0) {
+		t.Fatalf("expected ID 0 to be reserved initially")
+	}
+	alloc.Release(0)
+	if !alloc.IsInUse(0) {
+		t.Fatalf("Release(0) must not clear reserved bit 0")
+	}
+	for i := 0; i < 10; i++ {
+		id, err := alloc.Allocate()
+		if err != nil {
+			t.Fatalf("Allocate failed: %v", err)
+		}
+		if id == 0 {
+			t.Fatalf("Allocate must never return 0")
+		}
+	}
+}
+
+func TestSession_GenerationGuardsAndQoS2Pending(t *testing.T) {
+	sm := NewSessionManager()
+	sess, _ := sm.GetOrSet("gen-client", false)
+	sess.SetGeneration(42)
+	if sess.GetGeneration() != 42 {
+		t.Fatalf("expected generation 42, got %d", sess.GetGeneration())
+	}
+
+	// Wrong generation must not disconnect or delete
+	if sess.SetDisconnectedIfGen(41) {
+		t.Fatalf("SetDisconnectedIfGen with stale generation should return false")
+	}
+	if !sess.IsConnected {
+		t.Fatalf("session should still be connected after stale SetDisconnectedIfGen")
+	}
+	if sm.DeleteIfGen("gen-client", 41) {
+		t.Fatalf("DeleteIfGen with stale generation should return false")
+	}
+	if _, ok := sm.Get("gen-client"); !ok {
+		t.Fatalf("session should still exist after stale DeleteIfGen")
+	}
+
+	// Matching generation disconnects and deletes
+	if !sess.SetDisconnectedIfGen(42) {
+		t.Fatalf("SetDisconnectedIfGen with matching generation should return true")
+	}
+	if sess.IsConnected {
+		t.Fatalf("session should be disconnected")
+	}
+	if !sm.DeleteIfGen("gen-client", 42) {
+		t.Fatalf("DeleteIfGen with matching generation should return true")
+	}
+	if _, ok := sm.Get("gen-client"); ok {
+		t.Fatalf("session should be deleted")
+	}
+
+	// Export / Restore QoS2Inflight
+	s2 := NewSession("qos2-client", false)
+	s2.AddQoS2Incoming(10, &protocol.PublishPacket{Topic: "a", PacketID: 10})
+	s2.AddQoS2Incoming(3, &protocol.PublishPacket{Topic: "b", PacketID: 3})
+	exported := s2.ExportQoS2Inflight()
+	if len(exported) != 2 || exported[0] != 3 || exported[1] != 10 {
+		t.Fatalf("unexpected exported QoS2 IDs: %v", exported)
+	}
+	s2Restored := NewSession("qos2-client", false)
+	s2Restored.RestoreQoS2Inflight(exported)
+	if _, ok := s2Restored.ReleaseQoS2Incoming(3); !ok {
+		t.Fatalf("expected restored QoS2 ID 3 to be present")
+	}
+	if _, ok := s2Restored.ReleaseQoS2Incoming(10); !ok {
+		t.Fatalf("expected restored QoS2 ID 10 to be present")
+	}
+
+	// PendingOutbound bounded queue (cap 1024)
+	for i := 0; i < MaxPendingOutbound; i++ {
+		if !s2.EnqueuePending(&protocol.PublishPacket{Topic: "p", QoS: protocol.QoS1}) {
+			t.Fatalf("EnqueuePending failed at %d", i)
+		}
+	}
+	if s2.EnqueuePending(&protocol.PublishPacket{Topic: "overflow", QoS: protocol.QoS1}) {
+		t.Fatalf("expected EnqueuePending to reject when cap (%d) is reached", MaxPendingOutbound)
+	}
+	batch1, hasMore := s2.DequeuePending(500)
+	if len(batch1) != 500 || !hasMore {
+		t.Fatalf("expected 500 dequeued with hasMore=true, got len=%d hasMore=%v", len(batch1), hasMore)
+	}
+	batch2, hasMore := s2.DequeuePending(1000)
+	if len(batch2) != MaxPendingOutbound-500 || hasMore {
+		t.Fatalf("expected %d dequeued with hasMore=false, got len=%d hasMore=%v", MaxPendingOutbound-500, len(batch2), hasMore)
+	}
+	batch3, hasMore := s2.DequeuePending(10)
+	if len(batch3) != 0 || hasMore {
+		t.Fatalf("expected empty dequeue, got len=%d hasMore=%v", len(batch3), hasMore)
+	}
+}
+
+func TestInflightQueue_RetransmitSnapshotRestoreAndAckMatching(t *testing.T) {
+	q := NewInflightQueue(16)
+	now := time.Now()
+
+	m1 := &InflightMessage{
+		PacketID:   1,
+		Packet:     &protocol.PublishPacket{Topic: "t/1", Payload: []byte("p1"), QoS: 1, PacketID: 1},
+		LastSentAt: now.Add(-10 * time.Second).UnixNano(),
+	}
+	m2 := &InflightMessage{
+		PacketID:   2,
+		Packet:     &protocol.PublishPacket{Topic: "t/2", Payload: []byte("p2"), QoS: 2, PacketID: 2},
+		LastSentAt: now.Add(-1 * time.Second).UnixNano(),
+	}
+	if err := q.Push(m1); err != nil {
+		t.Fatalf("Push m1: %v", err)
+	}
+	if err := q.Push(m2); err != nil {
+		t.Fatalf("Push m2: %v", err)
+	}
+
+	due := q.DueForRetransmit(now, 5*time.Second)
+	if len(due) != 1 || due[0].PacketID != 1 {
+		t.Fatalf("expected only pid 1 due for retransmit, got %+v", due)
+	}
+	if due[0].LastSentAt != now.UnixNano() {
+		t.Fatalf("expected LastSentAt updated to %d, got %d", now.UnixNano(), due[0].LastSentAt)
+	}
+	// Second call immediately should yield nothing
+	if due2 := q.DueForRetransmit(now, 5*time.Second); len(due2) != 0 {
+		t.Fatalf("expected 0 due immediately after retransmit, got %d", len(due2))
+	}
+
+	// AckMatching checks state
+	if _, ok := q.AckMatching(2, InflightPubrel); ok {
+		t.Fatalf("AckMatching(2, InflightPubrel) should fail while PubrelSent=false")
+	}
+	q.MarkPubrel(2)
+	if _, ok := q.AckMatching(2, InflightPublish); ok {
+		t.Fatalf("AckMatching(2, InflightPublish) should fail after MarkPubrel")
+	}
+
+	// Snapshot + Restore roundtrip
+	snap := q.Snapshot()
+	if len(snap) != 2 {
+		t.Fatalf("expected 2 in snapshot, got %d", len(snap))
+	}
+	q2 := NewInflightQueue(16)
+	q2.Restore(snap)
+	if q2.Len() != 2 {
+		t.Fatalf("expected 2 after Restore, got %d", q2.Len())
+	}
+	if acked, ok := q2.AckMatching(2, InflightPubrel); !ok || acked.PacketID != 2 {
+		t.Fatalf("expected AckMatching(2, InflightPubrel) to succeed on restored queue")
+	}
+}
+

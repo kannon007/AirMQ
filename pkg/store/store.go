@@ -3,10 +3,15 @@ package store
 import (
 	"bytes"
 	"fmt"
+	"hash/fnv"
 	"strconv"
+	"sync"
 
 	"mqtt/pkg/protocol"
 )
+
+// DefaultMaxOfflinePerClient is the default maximum number of queued offline messages per client.
+const DefaultMaxOfflinePerClient = 10000
 
 // PersistedSub represents a serialized MQTT subscription stored for persistent sessions.
 type PersistedSub struct {
@@ -17,6 +22,13 @@ type PersistedSub struct {
 	SubscriptionID    int  `json:"subscription_id,omitempty"`
 }
 
+// PersistedInflight represents an unacknowledged outbound QoS 1 or QoS 2 message persisted with a session.
+type PersistedInflight struct {
+	PacketID uint16        `json:"packet_id"`
+	State    uint8         `json:"state"`
+	Message  StoredMessage `json:"message"`
+}
+
 // PersistedSession represents a durable client session persisted across broker restarts.
 type PersistedSession struct {
 	ClientID       string                  `json:"client_id"`
@@ -24,6 +36,8 @@ type PersistedSession struct {
 	ExpiryInterval uint32                  `json:"expiry_interval"`
 	DisconnectedAt int64                   `json:"disconnected_at"`
 	Subscriptions  map[string]PersistedSub `json:"subscriptions,omitempty"`
+	Inflight       []PersistedInflight     `json:"inflight,omitempty"`
+	QoS2Inflight   []uint16                `json:"qos2_inflight,omitempty"`
 }
 
 // MessageStore defines the storage interface for retained messages, offline queues, and persistent sessions.
@@ -45,6 +59,15 @@ type MessageStore interface {
 	LoadAllSessions() ([]*PersistedSession, error)
 
 	Close() error
+}
+
+// OfflineBatchStore is an optional extension of MessageStore that supports bounded,
+// incremental batch retrieval of offline messages without loading entire queues into memory.
+type OfflineBatchStore interface {
+	// FetchOfflineBatch pops up to limit non-expired offline messages for clientID,
+	// deleting only those popped (and any encountered expired) keys, and reports whether
+	// additional offline messages remain.
+	FetchOfflineBatch(clientID string, limit int) (msgs []*protocol.PublishPacket, hasMore bool, err error)
 }
 
 // StoredMessage is the persisted representation of a Publish packet.
@@ -129,6 +152,9 @@ func cloneProperties(p *protocol.Properties) *protocol.Properties {
 		SubscriptionIdentifierAvailable: cloneBytePtr(p.SubscriptionIdentifierAvailable),
 		SharedSubscriptionAvailable:     cloneBytePtr(p.SharedSubscriptionAvailable),
 	}
+	if p.SubscriptionIdentifiers != nil {
+		cp.SubscriptionIdentifiers = append([]int(nil), p.SubscriptionIdentifiers...)
+	}
 	if p.UserProperties != nil {
 		cp.UserProperties = make([]protocol.UserPropertyEntry, len(p.UserProperties))
 		copy(cp.UserProperties, p.UserProperties)
@@ -197,6 +223,27 @@ func clonePersistedSession(sess *PersistedSession) *PersistedSession {
 			cp.Subscriptions[k] = v
 		}
 	}
+	if sess.Inflight != nil {
+		cp.Inflight = make([]PersistedInflight, len(sess.Inflight))
+		for i, inf := range sess.Inflight {
+			cp.Inflight[i] = PersistedInflight{
+				PacketID: inf.PacketID,
+				State:    inf.State,
+				Message: StoredMessage{
+					Topic:      inf.Message.Topic,
+					Payload:    cloneBytes(inf.Message.Payload),
+					QoS:        inf.Message.QoS,
+					Retain:     inf.Message.Retain,
+					PacketID:   inf.Message.PacketID,
+					Properties: cloneProperties(inf.Message.Properties),
+					SavedAt:    inf.Message.SavedAt,
+				},
+			}
+		}
+	}
+	if sess.QoS2Inflight != nil {
+		cp.QoS2Inflight = append([]uint16(nil), sess.QoS2Inflight...)
+	}
 	return cp
 }
 
@@ -222,4 +269,27 @@ func parseOfflineSeq(key []byte) (uint64, bool) {
 		return 0, false
 	}
 	return v, true
+}
+
+type offlineShard struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+type offlineTracker struct {
+	shards [64]*offlineShard
+}
+
+func newOfflineTracker() *offlineTracker {
+	t := &offlineTracker{}
+	for i := range t.shards {
+		t.shards[i] = &offlineShard{counts: make(map[string]int)}
+	}
+	return t
+}
+
+func (t *offlineTracker) shard(clientID string) *offlineShard {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(clientID))
+	return t.shards[h.Sum32()%64]
 }

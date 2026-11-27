@@ -43,9 +43,10 @@ type Registry struct {
 	BytesReceivedTotal atomic.Uint64
 	BytesSentTotal     atomic.Uint64
 
-	// Retained & Offline (Gauge)
+	// Retained, Offline & Inflight (Gauge)
 	RetainedMessagesCount atomic.Int64
 	OfflineMessagesCount  atomic.Int64
+	InflightMessagesCount atomic.Int64
 
 	// Rate limiting drops (Counter)
 	RateLimitDroppedConn    atomic.Uint64
@@ -194,6 +195,11 @@ func (r *Registry) SetOfflineCount(count int64) {
 	r.OfflineMessagesCount.Store(count)
 }
 
+// SetInflightCount sets the gauge of inflight QoS 1/2 messages awaiting acknowledgment.
+func (r *Registry) SetInflightCount(count int64) {
+	r.InflightMessagesCount.Store(count)
+}
+
 // IncRateLimitDropped tracks messages or connections rejected by rate limiter.
 func (r *Registry) IncRateLimitDropped(dropType string) {
 	if dropType == "conn" {
@@ -262,6 +268,10 @@ mqtt_retained_messages_count %d
 # TYPE mqtt_offline_messages_count gauge
 mqtt_offline_messages_count %d
 
+# HELP mqtt_inflight_messages_count Current number of inflight QoS 1/2 messages awaiting acknowledgment.
+# TYPE mqtt_inflight_messages_count gauge
+mqtt_inflight_messages_count %d
+
 # HELP mqtt_rate_limit_dropped_total Total number of messages or connections dropped by rate limiting.
 # TYPE mqtt_rate_limit_dropped_total counter
 mqtt_rate_limit_dropped_total{type="conn"} %d
@@ -296,6 +306,7 @@ mqtt_cluster_routed_messages_total %d
 		r.BytesSentTotal.Load(),
 		r.RetainedMessagesCount.Load(),
 		r.OfflineMessagesCount.Load(),
+		r.InflightMessagesCount.Load(),
 		r.RateLimitDroppedConn.Load(),
 		r.RateLimitDroppedPublish.Load(),
 		r.ClusterNodesOnline.Load(),
@@ -310,4 +321,34 @@ func (r *Registry) Handler() http.Handler {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_ = r.WritePrometheus(w)
 	})
+}
+
+// LivenessHandler returns an http.Handler suitable for /healthz or /livez liveness probes.
+func LivenessHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+}
+
+// ReadinessHandler returns an http.Handler suitable for /readyz readiness probes.
+// It returns 200 OK when readyFn is nil or returns true, and 503 Service Unavailable otherwise.
+func ReadinessHandler(readyFn func() bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if readyFn == nil || readyFn() {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ready"}`))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"status":"not_ready"}`))
+	})
+}
+
+// HealthHandler returns an http.Handler for health endpoints (/healthz or /readyz),
+// delegating readiness evaluation to readyFn when provided.
+func HealthHandler(readyFn func() bool) http.Handler {
+	return ReadinessHandler(readyFn)
 }

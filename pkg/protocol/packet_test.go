@@ -2,6 +2,8 @@ package protocol
 
 import (
 	"bytes"
+	"errors"
+	"strings"
 	"testing"
 )
 
@@ -308,5 +310,113 @@ func TestSubscribeAndPublishValidation(t *testing.T) {
 	// UNSUBSCRIBE PacketID 0 -> ErrProtocolViolation
 	if _, err := DecodeUnsubscribe([]byte{0x00, 0x00, 0x00, 0x01, 'a'}, V311); err != ErrProtocolViolation {
 		t.Fatalf("UNSUBSCRIBE PacketID=0: expected ErrProtocolViolation, got %v", err)
+	}
+}
+
+func TestHardening_MQIsdpBoundsPacketIDZeroOversizeAndTrailing(t *testing.T) {
+	// 1. 10-byte and 11-byte MQIsdp v3 CONNECT must return ErrIncompletePacket without panicking
+	mqisdp10 := []byte{0x00, 0x06, 'M', 'Q', 'I', 's', 'd', 'p', 0x03, 0x02}
+	if _, err := DecodeConnect(mqisdp10); err != ErrIncompletePacket {
+		t.Fatalf("10-byte MQIsdp: expected ErrIncompletePacket, got %v", err)
+	}
+	mqisdp11 := []byte{0x00, 0x06, 'M', 'Q', 'I', 's', 'd', 'p', 0x03, 0x02, 0x00}
+	if _, err := DecodeConnect(mqisdp11); err != ErrIncompletePacket {
+		t.Fatalf("11-byte MQIsdp: expected ErrIncompletePacket, got %v", err)
+	}
+	// Truncated before connectFlags with custom 8-byte protocol name check
+	shortBuf := []byte{0x00, 0x04, 'M', 'Q', 'T', 'T', 0x04, 0x02, 0x00}
+	if _, err := DecodeConnect(shortBuf); err != ErrIncompletePacket {
+		t.Fatalf("9-byte CONNECT: expected ErrIncompletePacket, got %v", err)
+	}
+
+	// 2. ACK packets with PacketID == 0 must be rejected
+	zeroPID := []byte{0x00, 0x00}
+	if _, err := DecodePuback(zeroPID); err != ErrProtocolViolation {
+		t.Fatalf("DecodePuback pid=0: expected ErrProtocolViolation, got %v", err)
+	}
+	if _, err := DecodePubrec(zeroPID); err != ErrProtocolViolation {
+		t.Fatalf("DecodePubrec pid=0: expected ErrProtocolViolation, got %v", err)
+	}
+	if _, err := DecodePubrel(zeroPID); err != ErrProtocolViolation {
+		t.Fatalf("DecodePubrel pid=0: expected ErrProtocolViolation, got %v", err)
+	}
+	if _, err := DecodePubcomp(zeroPID); err != ErrProtocolViolation {
+		t.Fatalf("DecodePubcomp pid=0: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// 3. Oversized remaining length & >65535 field lengths return errors without panic or truncation
+	var vb [4]byte
+	if n := EncodeRemainingLength(MaxRemainingLength+1, vb[:]); n != 0 {
+		t.Fatalf("EncodeRemainingLength oversize should return 0, got %d", n)
+	}
+	if _, err := EncodeRemainingLengthChecked(MaxRemainingLength+1, vb[:]); !errors.Is(err, ErrPacketTooLarge) {
+		t.Fatalf("EncodeRemainingLengthChecked oversize: expected ErrPacketTooLarge, got %v", err)
+	}
+	if _, err := EncodeRemainingLengthChecked(-1, vb[:]); err != ErrMalformedRemaining {
+		t.Fatalf("EncodeRemainingLengthChecked negative: expected ErrMalformedRemaining, got %v", err)
+	}
+
+	tooLong := strings.Repeat("a", MaxFieldLength+1)
+	if _, err := (&ConnectPacket{ClientID: tooLong}).Encode(); !errors.Is(err, ErrPacketTooLarge) {
+		t.Fatalf("ConnectPacket oversized ClientID: expected ErrPacketTooLarge, got %v", err)
+	}
+	if _, err := (&PublishPacket{Topic: tooLong}).Encode(); !errors.Is(err, ErrPacketTooLarge) {
+		t.Fatalf("PublishPacket oversized Topic: expected ErrPacketTooLarge, got %v", err)
+	}
+	if _, err := (&PublishPacket{Topic: "a/b", Payload: make([]byte, MaxRemainingLength+1)}).Encode(); !errors.Is(err, ErrPacketTooLarge) {
+		t.Fatalf("PublishPacket oversized Payload: expected ErrPacketTooLarge, got %v", err)
+	}
+	if _, err := (&SubscribePacket{PacketID: 1, Topics: []TopicSub{{Topic: tooLong, QoS: 1}}}).Encode(); !errors.Is(err, ErrPacketTooLarge) {
+		t.Fatalf("SubscribePacket oversized Topic: expected ErrPacketTooLarge, got %v", err)
+	}
+	if _, err := (&UnsubscribePacket{PacketID: 1, Topics: []string{tooLong}}).Encode(); !errors.Is(err, ErrPacketTooLarge) {
+		t.Fatalf("UnsubscribePacket oversized Topic: expected ErrPacketTooLarge, got %v", err)
+	}
+	if _, err := EncodePropertiesChecked(&Properties{ContentType: tooLong}); !errors.Is(err, ErrPacketTooLarge) {
+		t.Fatalf("EncodePropertiesChecked oversized ContentType: expected ErrPacketTooLarge, got %v", err)
+	}
+	if _, err := EncodePropertiesChecked(&Properties{CorrelationData: make([]byte, MaxFieldLength+1)}); !errors.Is(err, ErrPacketTooLarge) {
+		t.Fatalf("EncodePropertiesChecked oversized CorrelationData: expected ErrPacketTooLarge, got %v", err)
+	}
+
+	// 4. Trailing garbage bytes rejected across CONNECT, CONNACK, ACK, DISCONNECT, AUTH
+	validConn, _ := (&ConnectPacket{ProtocolName: "MQTT", ProtocolLevel: V311, CleanSession: true, ClientID: "c1"}).Encode()
+	// Strip fixed header (2 bytes) and append garbage byte
+	if _, err := DecodeConnect(append(append([]byte(nil), validConn[2:]...), 0xFF)); err != ErrProtocolViolation {
+		t.Fatalf("DecodeConnect trailing byte: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// CONNACK v3.1.1 with trailing garbage (3 bytes instead of 2)
+	if _, err := DecodeConnack([]byte{0x00, 0x00, 0x00, 0x99}); err != ErrProtocolViolation {
+		t.Fatalf("DecodeConnack trailing byte: expected ErrProtocolViolation, got %v", err)
+	}
+	// CONNACK v5 with valid 0-length properties + trailing garbage
+	if _, err := DecodeConnack([]byte{0x00, 0x00, 0x00, 0xAA}); err != ErrProtocolViolation {
+		t.Fatalf("DecodeConnack v5 trailing byte: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// PUBACK/PUBREC/PUBREL/PUBCOMP with trailing garbage after 0-len properties
+	ackTrailing := []byte{0x00, 0x01, 0x00, 0x00, 0xAB}
+	if _, err := DecodePuback(ackTrailing); err != ErrProtocolViolation {
+		t.Fatalf("DecodePuback trailing byte: expected ErrProtocolViolation, got %v", err)
+	}
+	if _, err := DecodePubrec(ackTrailing); err != ErrProtocolViolation {
+		t.Fatalf("DecodePubrec trailing byte: expected ErrProtocolViolation, got %v", err)
+	}
+	if _, err := DecodePubrel(ackTrailing); err != ErrProtocolViolation {
+		t.Fatalf("DecodePubrel trailing byte: expected ErrProtocolViolation, got %v", err)
+	}
+	if _, err := DecodePubcomp(ackTrailing); err != ErrProtocolViolation {
+		t.Fatalf("DecodePubcomp trailing byte: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// DISCONNECT with trailing garbage after properties
+	if _, err := DecodeDisconnect([]byte{0x00, 0x00, 0xCC}); err != ErrProtocolViolation {
+		t.Fatalf("DecodeDisconnect trailing byte: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// AUTH with trailing garbage after properties
+	if _, err := DecodeAuth([]byte{0x00, 0x00, 0xDD}); err != ErrProtocolViolation {
+		t.Fatalf("DecodeAuth trailing byte: expected ErrProtocolViolation, got %v", err)
 	}
 }

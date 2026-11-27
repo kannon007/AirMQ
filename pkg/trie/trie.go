@@ -47,10 +47,11 @@ func newNode(tokenID uint32) *Node {
 // TopicTree implements a high-performance, wildcard-aware MQTT topic matching trie,
 // with full support for MQTT 5.0 Shared Subscriptions ($share/{group}/{topic}) and Subscription Options.
 type TopicTree struct {
-	mu            sync.RWMutex
-	root          *Node
-	dict          *TokenDictionary
-	sharedCursors sync.Map // groupName -> *uint32
+	mu                sync.RWMutex
+	root              *Node
+	dict              *TokenDictionary
+	sharedGroupCounts map[string]int
+	sharedCursors     sync.Map // groupName -> *uint32
 }
 
 // NewTopicTree creates a new topic tree backed by a token dictionary.
@@ -59,8 +60,9 @@ func NewTopicTree(dict *TokenDictionary) *TopicTree {
 		dict = DefaultTokenDict
 	}
 	return &TopicTree{
-		root: newNode(TokenRoot),
-		dict: dict,
+		root:              newNode(TokenRoot),
+		dict:              dict,
+		sharedGroupCounts: make(map[string]int),
 	}
 }
 
@@ -123,6 +125,9 @@ func (t *TopicTree) Subscribe(topic string, clientID string, qos byte, opts ...S
 			gMap = make(map[string]Subscriber)
 			curr.sharedSubs[group] = gMap
 		}
+		if _, already := gMap[clientID]; !already {
+			t.sharedGroupCounts[group]++
+		}
 		gMap[clientID] = subObj
 	} else {
 		curr.subscribers[clientID] = subObj
@@ -147,7 +152,15 @@ func (t *TopicTree) remove(curr *Node, tokens []uint32, depth int, clientID stri
 	if depth == len(tokens) {
 		if isShared {
 			if gMap, exists := curr.sharedSubs[group]; exists {
-				delete(gMap, clientID)
+				if _, had := gMap[clientID]; had {
+					delete(gMap, clientID)
+					if t.sharedGroupCounts[group] <= 1 {
+						delete(t.sharedGroupCounts, group)
+						t.sharedCursors.Delete(group)
+					} else {
+						t.sharedGroupCounts[group]--
+					}
+				}
 				if len(gMap) == 0 {
 					delete(curr.sharedSubs, group)
 				}

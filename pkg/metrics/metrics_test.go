@@ -55,6 +55,7 @@ func TestMetrics_PrometheusExpositionFormat(t *testing.T) {
 	reg.IncMsgReceived(2)
 	reg.SetRetainedCount(42)
 	reg.SetOfflineCount(99)
+	reg.SetInflightCount(17)
 	reg.IncRateLimitDropped("publish")
 
 	var buf bytes.Buffer
@@ -77,6 +78,7 @@ func TestMetrics_PrometheusExpositionFormat(t *testing.T) {
 		`mqtt_messages_received_total{qos="2"} 1`,
 		`mqtt_retained_messages_count 42`,
 		`mqtt_offline_messages_count 99`,
+		`mqtt_inflight_messages_count 17`,
 		`mqtt_rate_limit_dropped_total{type="publish"} 1`,
 	}
 
@@ -172,5 +174,42 @@ func TestMetrics_SetSampleRate(t *testing.T) {
 		if !reg.ShouldSample() {
 			t.Fatalf("Expected ShouldSample=true when rate<=1")
 		}
+	}
+}
+
+func TestMetrics_HealthLivenessReadinessHandlers(t *testing.T) {
+	// Liveness always returns 200 OK
+	rrLive := httptest.NewRecorder()
+	LivenessHandler().ServeHTTP(rrLive, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rrLive.Code != http.StatusOK {
+		t.Fatalf("LivenessHandler status=%d, want 200", rrLive.Code)
+	}
+
+	// Readiness returns 200 when ready=true, 503 when ready=false
+	ready := false
+	readiness := ReadinessHandler(func() bool { return ready })
+	rrNotReady := httptest.NewRecorder()
+	readiness.ServeHTTP(rrNotReady, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rrNotReady.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ReadinessHandler(false) status=%d, want 503", rrNotReady.Code)
+	}
+
+	ready = true
+	rrReady := httptest.NewRecorder()
+	readiness.ServeHTTP(rrReady, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rrReady.Code != http.StatusOK {
+		t.Fatalf("ReadinessHandler(true) status=%d, want 200", rrReady.Code)
+	}
+
+	// HealthHandler with nil readyFn defaults to 200 OK; with false returns 503
+	rrHealthNil := httptest.NewRecorder()
+	HealthHandler(nil).ServeHTTP(rrHealthNil, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rrHealthNil.Code != http.StatusOK {
+		t.Fatalf("HealthHandler(nil) status=%d, want 200", rrHealthNil.Code)
+	}
+	rrHealthFalse := httptest.NewRecorder()
+	HealthHandler(func() bool { return false }).ServeHTTP(rrHealthFalse, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rrHealthFalse.Code != http.StatusServiceUnavailable {
+		t.Fatalf("HealthHandler(false) status=%d, want 503", rrHealthFalse.Code)
 	}
 }

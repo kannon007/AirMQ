@@ -12,14 +12,43 @@ var (
 	ErrInflightFull = errors.New("inflight message queue is full")
 )
 
+// InflightState represents the delivery stage of an inflight QoS 1/2 message.
+type InflightState uint8
+
+const (
+	// InflightPublish indicates the outbound PUBLISH has been sent and awaits PUBACK or PUBREC.
+	InflightPublish InflightState = 0
+	// InflightPubrel indicates the outbound PUBREL has been sent and awaits PUBCOMP.
+	InflightPubrel InflightState = 1
+)
+
 // InflightMessage holds an unacknowledged QoS 1 or 2 packet.
 type InflightMessage struct {
 	PacketID   uint16
 	Packet     *protocol.PublishPacket
 	Timestamp  time.Time
+	LastSentAt int64
 	Retries    int
 	PubrelSent bool
 	ExpiryTime time.Time
+}
+
+func cloneInflightMessage(msg *InflightMessage) *InflightMessage {
+	if msg == nil {
+		return nil
+	}
+	cp := *msg
+	if msg.Packet != nil {
+		pktCopy := *msg.Packet
+		if msg.Packet.Payload != nil {
+			pktCopy.Payload = append([]byte(nil), msg.Packet.Payload...)
+		}
+		if msg.Packet.Properties != nil {
+			pktCopy.Properties = msg.Packet.Properties.Clone()
+		}
+		cp.Packet = &pktCopy
+	}
+	return &cp
 }
 
 // InflightQueue is a thread-safe, bounded FIFO queue for inflight messages that supports
@@ -61,6 +90,9 @@ func (iq *InflightQueue) Push(msg *InflightMessage) error {
 		}
 		iq.order = append(iq.order, msg.PacketID)
 	}
+	if msg.LastSentAt == 0 {
+		msg.LastSentAt = time.Now().UnixNano()
+	}
 	iq.byID[msg.PacketID] = msg
 	return nil
 }
@@ -75,6 +107,31 @@ func (iq *InflightQueue) Ack(packetID uint16) (*InflightMessage, bool) {
 	if !exists {
 		return nil, false
 	}
+	iq.removeLocked(packetID)
+	return msg, true
+}
+
+// AckMatching removes and returns the inflight message for packetID only if its state matches expectedState.
+func (iq *InflightQueue) AckMatching(packetID uint16, expectedState InflightState) (*InflightMessage, bool) {
+	iq.mu.Lock()
+	defer iq.mu.Unlock()
+
+	msg, exists := iq.byID[packetID]
+	if !exists {
+		return nil, false
+	}
+	state := InflightPublish
+	if msg.PubrelSent {
+		state = InflightPubrel
+	}
+	if state != expectedState {
+		return nil, false
+	}
+	iq.removeLocked(packetID)
+	return msg, true
+}
+
+func (iq *InflightQueue) removeLocked(packetID uint16) {
 	delete(iq.byID, packetID)
 
 	for len(iq.order) > 0 {
@@ -94,8 +151,6 @@ func (iq *InflightQueue) Ack(packetID uint16) (*InflightMessage, bool) {
 		}
 		iq.order = compacted
 	}
-
-	return msg, true
 }
 
 // MarkPubrel marks the QoS 2 inflight message as having sent PUBREL.
@@ -130,6 +185,74 @@ func (iq *InflightQueue) GetPending() []*InflightMessage {
 		}
 	}
 	return res
+}
+
+// DueForRetransmit returns copies of all inflight messages whose LastSentAt is older than
+// retryAfter relative to now, updating LastSentAt on the stored messages to now.
+func (iq *InflightQueue) DueForRetransmit(now time.Time, retryAfter time.Duration) []*InflightMessage {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	nowNano := now.UnixNano()
+	threshold := retryAfter.Nanoseconds()
+	if threshold < 0 {
+		threshold = 0
+	}
+
+	iq.mu.Lock()
+	defer iq.mu.Unlock()
+
+	var due []*InflightMessage
+	for _, id := range iq.order {
+		msg, ok := iq.byID[id]
+		if !ok || msg == nil {
+			continue
+		}
+		if msg.LastSentAt == 0 || nowNano-msg.LastSentAt >= threshold {
+			msg.LastSentAt = nowNano
+			due = append(due, cloneInflightMessage(msg))
+		}
+	}
+	return due
+}
+
+// Snapshot returns an ordered slice of deep-copied inflight messages safe for persistence or inspection.
+func (iq *InflightQueue) Snapshot() []*InflightMessage {
+	iq.mu.Lock()
+	defer iq.mu.Unlock()
+	res := make([]*InflightMessage, 0, len(iq.byID))
+	for _, id := range iq.order {
+		if msg, ok := iq.byID[id]; ok && msg != nil {
+			res = append(res, cloneInflightMessage(msg))
+		}
+	}
+	return res
+}
+
+// Restore replaces the queue contents with copies of msgs in FIFO order.
+func (iq *InflightQueue) Restore(msgs []*InflightMessage) {
+	iq.mu.Lock()
+	defer iq.mu.Unlock()
+
+	clear(iq.byID)
+	iq.order = iq.order[:0]
+	nowNano := time.Now().UnixNano()
+	for _, msg := range msgs {
+		if msg == nil || msg.PacketID == 0 {
+			continue
+		}
+		if _, exists := iq.byID[msg.PacketID]; !exists && len(iq.byID) >= iq.capacity {
+			break
+		}
+		cp := cloneInflightMessage(msg)
+		if cp.LastSentAt == 0 {
+			cp.LastSentAt = nowNano
+		}
+		if _, exists := iq.byID[cp.PacketID]; !exists {
+			iq.order = append(iq.order, cp.PacketID)
+		}
+		iq.byID[cp.PacketID] = cp
+	}
 }
 
 // DrainAll removes and returns all pending inflight messages in FIFO order.

@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 )
 
 // MQTT 5.0 Property Identifiers (OASIS Specification)
@@ -37,6 +38,7 @@ const (
 )
 
 var (
+	// ErrMalformedProperty indicates an unrecognized or truncated MQTT 5.0 property.
 	ErrMalformedProperty = errors.New("malformed mqtt 5.0 property")
 )
 
@@ -194,14 +196,16 @@ func (p *Properties) CloneForForward() *Properties {
 	return c
 }
 
-// EncodeProperties serializes MQTT 5.0 properties into [Property Length (varbyte)][Property Body].
-// If p is nil or empty, returns []byte{0x00} representing 0 property length.
-func EncodeProperties(p *Properties) []byte {
+// EncodePropertiesChecked serializes MQTT 5.0 properties into [Property Length (varbyte)][Property Body],
+// returning an error if any string/binary property exceeds MaxFieldLength, any subscription
+// identifier is invalid, or the encoded property length exceeds MaxRemainingLength.
+func EncodePropertiesChecked(p *Properties) ([]byte, error) {
 	if p == nil || p.IsEmpty() {
-		return []byte{0x00}
+		return []byte{0x00}, nil
 	}
 
 	var raw []byte
+	var err error
 
 	if p.PayloadFormatIndicator != nil {
 		raw = append(raw, PropPayloadFormatIndicator, *p.PayloadFormatIndicator)
@@ -212,27 +216,46 @@ func EncodeProperties(p *Properties) []byte {
 	}
 	if p.ContentType != "" {
 		raw = append(raw, PropContentType)
-		raw = appendString(raw, p.ContentType)
+		if raw, err = appendStringChecked(raw, p.ContentType, "content_type"); err != nil {
+			return nil, err
+		}
 	}
 	if p.ResponseTopic != "" {
 		raw = append(raw, PropResponseTopic)
-		raw = appendString(raw, p.ResponseTopic)
+		if raw, err = appendStringChecked(raw, p.ResponseTopic, "response_topic"); err != nil {
+			return nil, err
+		}
 	}
 	if len(p.CorrelationData) > 0 {
 		raw = append(raw, PropCorrelationData)
-		raw = appendBinaryData(raw, p.CorrelationData)
+		if raw, err = appendBinaryDataChecked(raw, p.CorrelationData, "correlation_data"); err != nil {
+			return nil, err
+		}
 	}
 	if len(p.SubscriptionIdentifiers) > 0 {
 		for _, sid := range p.SubscriptionIdentifiers {
+			if sid <= 0 {
+				return nil, fmt.Errorf("%w: subscription identifier must be positive", ErrProtocolViolation)
+			}
 			raw = append(raw, PropSubscriptionIdentifier)
 			var vb [4]byte
-			vbl := EncodeRemainingLength(sid, vb[:])
+			vbl, err := EncodeRemainingLengthChecked(sid, vb[:])
+			if err != nil {
+				return nil, err
+			}
 			raw = append(raw, vb[:vbl]...)
 		}
 	} else if p.SubscriptionIdentifier != nil {
+		sid := *p.SubscriptionIdentifier
+		if sid <= 0 {
+			return nil, fmt.Errorf("%w: subscription identifier must be positive", ErrProtocolViolation)
+		}
 		raw = append(raw, PropSubscriptionIdentifier)
 		var vb [4]byte
-		vbl := EncodeRemainingLength(*p.SubscriptionIdentifier, vb[:])
+		vbl, err := EncodeRemainingLengthChecked(sid, vb[:])
+		if err != nil {
+			return nil, err
+		}
 		raw = append(raw, vb[:vbl]...)
 	}
 	if p.SessionExpiryInterval != nil {
@@ -241,7 +264,9 @@ func EncodeProperties(p *Properties) []byte {
 	}
 	if p.AssignedClientIdentifier != "" {
 		raw = append(raw, PropAssignedClientIdentifier)
-		raw = appendString(raw, p.AssignedClientIdentifier)
+		if raw, err = appendStringChecked(raw, p.AssignedClientIdentifier, "assigned_client_identifier"); err != nil {
+			return nil, err
+		}
 	}
 	if p.ServerKeepAlive != nil {
 		raw = append(raw, PropServerKeepAlive)
@@ -249,11 +274,15 @@ func EncodeProperties(p *Properties) []byte {
 	}
 	if p.AuthenticationMethod != "" {
 		raw = append(raw, PropAuthenticationMethod)
-		raw = appendString(raw, p.AuthenticationMethod)
+		if raw, err = appendStringChecked(raw, p.AuthenticationMethod, "authentication_method"); err != nil {
+			return nil, err
+		}
 	}
 	if len(p.AuthenticationData) > 0 {
 		raw = append(raw, PropAuthenticationData)
-		raw = appendBinaryData(raw, p.AuthenticationData)
+		if raw, err = appendBinaryDataChecked(raw, p.AuthenticationData, "authentication_data"); err != nil {
+			return nil, err
+		}
 	}
 	if p.RequestProblemInformation != nil {
 		raw = append(raw, PropRequestProblemInformation, *p.RequestProblemInformation)
@@ -267,15 +296,21 @@ func EncodeProperties(p *Properties) []byte {
 	}
 	if p.ResponseInformation != "" {
 		raw = append(raw, PropResponseInformation)
-		raw = appendString(raw, p.ResponseInformation)
+		if raw, err = appendStringChecked(raw, p.ResponseInformation, "response_information"); err != nil {
+			return nil, err
+		}
 	}
 	if p.ServerReference != "" {
 		raw = append(raw, PropServerReference)
-		raw = appendString(raw, p.ServerReference)
+		if raw, err = appendStringChecked(raw, p.ServerReference, "server_reference"); err != nil {
+			return nil, err
+		}
 	}
 	if p.ReasonString != "" {
 		raw = append(raw, PropReasonString)
-		raw = appendString(raw, p.ReasonString)
+		if raw, err = appendStringChecked(raw, p.ReasonString, "reason_string"); err != nil {
+			return nil, err
+		}
 	}
 	if p.ReceiveMaximum != nil {
 		raw = append(raw, PropReceiveMaximum)
@@ -297,8 +332,12 @@ func EncodeProperties(p *Properties) []byte {
 	}
 	for _, up := range p.UserProperties {
 		raw = append(raw, PropUserProperty)
-		raw = appendString(raw, up.Key)
-		raw = appendString(raw, up.Value)
+		if raw, err = appendStringChecked(raw, up.Key, "user_property_key"); err != nil {
+			return nil, err
+		}
+		if raw, err = appendStringChecked(raw, up.Value, "user_property_value"); err != nil {
+			return nil, err
+		}
 	}
 	if p.MaximumPacketSize != nil {
 		raw = append(raw, PropMaximumPacketSize)
@@ -316,11 +355,24 @@ func EncodeProperties(p *Properties) []byte {
 
 	propLen := len(raw)
 	var lenBuf [4]byte
-	lenBytes := EncodeRemainingLength(propLen, lenBuf[:])
+	lenBytes, err := EncodeRemainingLengthChecked(propLen, lenBuf[:])
+	if err != nil {
+		return nil, err
+	}
 
 	res := make([]byte, lenBytes+propLen)
 	copy(res, lenBuf[:lenBytes])
 	copy(res[lenBytes:], raw)
+	return res, nil
+}
+
+// EncodeProperties serializes MQTT 5.0 properties into [Property Length (varbyte)][Property Body].
+// If p is nil, empty, or invalid, returns []byte{0x00} representing 0 property length.
+func EncodeProperties(p *Properties) []byte {
+	res, err := EncodePropertiesChecked(p)
+	if err != nil {
+		return []byte{0x00}
+	}
 	return res
 }
 
@@ -591,16 +643,22 @@ func DecodeProperties(data []byte) (*Properties, int, error) {
 	return props, totalConsumed, nil
 }
 
-func appendString(dst []byte, s string) []byte {
+func appendStringChecked(dst []byte, s string, field string) ([]byte, error) {
+	if err := checkFieldLen(len(s), field); err != nil {
+		return nil, err
+	}
 	dst = binary.BigEndian.AppendUint16(dst, uint16(len(s)))
 	dst = append(dst, s...)
-	return dst
+	return dst, nil
 }
 
-func appendBinaryData(dst []byte, b []byte) []byte {
+func appendBinaryDataChecked(dst []byte, b []byte, field string) ([]byte, error) {
+	if err := checkFieldLen(len(b), field); err != nil {
+		return nil, err
+	}
 	dst = binary.BigEndian.AppendUint16(dst, uint16(len(b)))
 	dst = append(dst, b...)
-	return dst
+	return dst, nil
 }
 
 func readString(data []byte) (string, int, error) {

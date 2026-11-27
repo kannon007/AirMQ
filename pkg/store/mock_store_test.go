@@ -295,3 +295,96 @@ func TestMemoryStore_DeepCloneExpiryAndSessions(t *testing.T) {
 		t.Fatalf("expected 0 sessions after delete, got %d", len(loadedAfter))
 	}
 }
+
+func TestStore_SubIDsBatchBoundedAndInflightSession(t *testing.T) {
+	mem := NewMemoryStore()
+	defer mem.Close()
+
+	// 1. cloneProperties deep-copies SubscriptionIdentifiers
+	pkt := &protocol.PublishPacket{
+		Topic:   "subid/test",
+		Payload: []byte("hello"),
+		QoS:     1,
+		Retain:  true,
+		Properties: &protocol.Properties{
+			SubscriptionIdentifiers: []int{11, 22, 33},
+		},
+	}
+	if err := mem.SetRetained("subid/test", pkt); err != nil {
+		t.Fatalf("SetRetained failed: %v", err)
+	}
+	pkt.Properties.SubscriptionIdentifiers[0] = 999
+
+	got, err := mem.GetRetained("subid/test")
+	if err != nil || got == nil || got.Properties == nil {
+		t.Fatalf("GetRetained failed: %v, got=%v", err, got)
+	}
+	if len(got.Properties.SubscriptionIdentifiers) != 3 || got.Properties.SubscriptionIdentifiers[0] != 11 {
+		t.Fatalf("SubscriptionIdentifiers mutated or lost: %v", got.Properties.SubscriptionIdentifiers)
+	}
+
+	// 2. Bounded offline queue (FIFO eviction) + FetchOfflineBatch
+	mem.SetMaxOfflinePerClient(5)
+	for i := 0; i < 8; i++ {
+		if err := mem.StoreOffline("bounded-c", &protocol.PublishPacket{
+			Topic:   "t",
+			Payload: []byte{byte('0' + i)},
+			QoS:     1,
+		}); err != nil {
+			t.Fatalf("StoreOffline %d failed: %v", i, err)
+		}
+	}
+	// Should retain latest 5: '3','4','5','6','7'
+	b1, hasMore, err := mem.FetchOfflineBatch("bounded-c", 3)
+	if err != nil || !hasMore || len(b1) != 3 {
+		t.Fatalf("FetchOfflineBatch 1 mismatch: err=%v hasMore=%v len=%d", err, hasMore, len(b1))
+	}
+	if b1[0].Payload[0] != '3' || b1[2].Payload[0] != '5' {
+		t.Fatalf("unexpected batch1 payloads: %s %s", b1[0].Payload, b1[2].Payload)
+	}
+	b2, hasMore, err := mem.FetchOfflineBatch("bounded-c", 3)
+	if err != nil || hasMore || len(b2) != 2 {
+		t.Fatalf("FetchOfflineBatch 2 mismatch: err=%v hasMore=%v len=%d", err, hasMore, len(b2))
+	}
+	if b2[0].Payload[0] != '6' || b2[1].Payload[0] != '7' {
+		t.Fatalf("unexpected batch2 payloads: %s %s", b2[0].Payload, b2[1].Payload)
+	}
+
+	// 3. PersistedSession Inflight and QoS2Inflight roundtrip + deep copy
+	sess := &PersistedSession{
+		ClientID:     "inf-c",
+		CleanSession: false,
+		Inflight: []PersistedInflight{
+			{
+				PacketID: 7,
+				State:    1,
+				Message: StoredMessage{
+					Topic:    "a/b",
+					Payload:  []byte("qos2"),
+					QoS:      2,
+					PacketID: 7,
+					Properties: &protocol.Properties{
+						SubscriptionIdentifiers: []int{5},
+					},
+				},
+			},
+		},
+		QoS2Inflight: []uint16{10, 20},
+	}
+	if err := mem.SaveSession(sess); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+	sess.Inflight[0].Message.Payload[0] = 'X'
+	sess.QoS2Inflight[0] = 999
+
+	loaded, err := mem.LoadAllSessions()
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("LoadAllSessions failed: %v, len=%d", err, len(loaded))
+	}
+	if len(loaded[0].Inflight) != 1 || string(loaded[0].Inflight[0].Message.Payload) != "qos2" || loaded[0].Inflight[0].State != 1 {
+		t.Fatalf("Inflight roundtrip mismatch: %+v", loaded[0].Inflight)
+	}
+	if len(loaded[0].QoS2Inflight) != 2 || loaded[0].QoS2Inflight[0] != 10 {
+		t.Fatalf("QoS2Inflight roundtrip mismatch: %v", loaded[0].QoS2Inflight)
+	}
+}

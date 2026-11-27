@@ -2,6 +2,7 @@ package session
 
 import (
 	"hash/fnv"
+	"sort"
 	"sync"
 	"time"
 
@@ -9,21 +10,26 @@ import (
 	"mqtt/pkg/trie"
 )
 
+// MaxPendingOutbound is the bounded capacity of the in-memory pending QoS 1/2 queue on a Session.
+const MaxPendingOutbound = 1024
+
 // Session represents the MQTT client state across network disconnects.
 type Session struct {
-	mu             sync.RWMutex
-	ClientID       string
-	CleanSession   bool
-	Subscriptions  map[string]byte // TopicFilter -> Granted QoS
-	subOpts        map[string]trie.SubOption
-	Inflight       *InflightQueue
-	PacketIDs      *PacketIDAllocator
-	QoS2Inflight   map[uint16]*protocol.PublishPacket // Incoming QoS 2 packets awaiting PUBREL
-	ConnectedAt    time.Time
-	LastActiveAt   time.Time
-	DisconnectedAt time.Time
-	ExpiryInterval uint32
-	IsConnected    bool
+	mu              sync.RWMutex
+	ClientID        string
+	CleanSession    bool
+	Generation      uint64
+	Subscriptions   map[string]byte // TopicFilter -> Granted QoS
+	subOpts         map[string]trie.SubOption
+	Inflight        *InflightQueue
+	PacketIDs       *PacketIDAllocator
+	QoS2Inflight    map[uint16]*protocol.PublishPacket // Incoming QoS 2 packets awaiting PUBREL
+	PendingOutbound []*protocol.PublishPacket
+	ConnectedAt     time.Time
+	LastActiveAt    time.Time
+	DisconnectedAt  time.Time
+	ExpiryInterval  uint32
+	IsConnected     bool
 }
 
 // NewSession creates an active or clean session for a client.
@@ -65,6 +71,87 @@ func (s *Session) ReleaseQoS2Incoming(pid uint16) (*protocol.PublishPacket, bool
 		delete(s.QoS2Inflight, pid)
 	}
 	return p, exists
+}
+
+// ExportQoS2Inflight returns a sorted snapshot of packet IDs currently awaiting PUBREL.
+func (s *Session) ExportQoS2Inflight() []uint16 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.QoS2Inflight) == 0 {
+		return nil
+	}
+	ids := make([]uint16, 0, len(s.QoS2Inflight))
+	for pid := range s.QoS2Inflight {
+		ids = append(ids, pid)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+// RestoreQoS2Inflight restores incoming QoS 2 packet IDs awaiting PUBREL after session recovery.
+func (s *Session) RestoreQoS2Inflight(ids []uint16) {
+	if len(ids) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.QoS2Inflight == nil {
+		s.QoS2Inflight = make(map[uint16]*protocol.PublishPacket, len(ids))
+	}
+	for _, pid := range ids {
+		if pid == 0 {
+			continue
+		}
+		if _, exists := s.QoS2Inflight[pid]; !exists {
+			s.QoS2Inflight[pid] = nil
+		}
+	}
+	s.mu.Unlock()
+}
+
+// EnqueuePending appends a QoS 1/2 packet to the bounded in-memory pending outbound queue.
+// Returns false if pkt is nil or the queue has reached MaxPendingOutbound.
+func (s *Session) EnqueuePending(pkt *protocol.PublishPacket) bool {
+	if pkt == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.PendingOutbound) >= MaxPendingOutbound {
+		return false
+	}
+	s.PendingOutbound = append(s.PendingOutbound, pkt)
+	return true
+}
+
+// DequeuePending pops up to limit packets from the pending outbound queue and reports
+// whether additional packets remain in the queue.
+func (s *Session) DequeuePending(limit int) ([]*protocol.PublishPacket, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.PendingOutbound)
+	if n == 0 {
+		return nil, false
+	}
+	if limit <= 0 || limit > n {
+		limit = n
+	}
+	out := make([]*protocol.PublishPacket, limit)
+	copy(out, s.PendingOutbound[:limit])
+
+	rem := n - limit
+	if rem > 0 {
+		copy(s.PendingOutbound, s.PendingOutbound[limit:])
+		for i := rem; i < n; i++ {
+			s.PendingOutbound[i] = nil
+		}
+		s.PendingOutbound = s.PendingOutbound[:rem]
+		return out, true
+	}
+	for i := 0; i < n; i++ {
+		s.PendingOutbound[i] = nil
+	}
+	s.PendingOutbound = s.PendingOutbound[:0]
+	return out, false
 }
 
 // AddSubscription updates or records a topic subscription on the session.
@@ -116,6 +203,21 @@ func (s *Session) GetSubscriptionOpts() map[string]trie.SubOption {
 	return res
 }
 
+// SetGeneration updates the connection generation token for this session.
+func (s *Session) SetGeneration(gen uint64) {
+	s.mu.Lock()
+	s.Generation = gen
+	s.mu.Unlock()
+}
+
+// GetGeneration returns the current connection generation token for this session.
+func (s *Session) GetGeneration() uint64 {
+	s.mu.RLock()
+	gen := s.Generation
+	s.mu.RUnlock()
+	return gen
+}
+
 // SetConnected marks the session as actively connected.
 func (s *Session) SetConnected() {
 	s.mu.Lock()
@@ -132,6 +234,18 @@ func (s *Session) SetDisconnected(t time.Time, expiry uint32) {
 	s.DisconnectedAt = t
 	s.ExpiryInterval = expiry
 	s.mu.Unlock()
+}
+
+// SetDisconnectedIfGen marks the session as disconnected only if its current generation matches gen.
+func (s *Session) SetDisconnectedIfGen(gen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Generation != gen {
+		return false
+	}
+	s.IsConnected = false
+	s.DisconnectedAt = time.Now()
+	return true
 }
 
 // IsExpired checks whether a disconnected session has expired according to its ExpiryInterval.
@@ -264,6 +378,22 @@ func (sm *SessionManager) Delete(clientID string) {
 	shard.mu.Lock()
 	delete(shard.sessions, clientID)
 	shard.mu.Unlock()
+}
+
+// DeleteIfGen removes the session for clientID only if its current generation matches gen.
+func (sm *SessionManager) DeleteIfGen(clientID string, gen uint64) bool {
+	shard := sm.getShard(clientID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	sess, ok := shard.sessions[clientID]
+	if !ok || sess == nil {
+		return false
+	}
+	if sess.GetGeneration() != gen {
+		return false
+	}
+	delete(shard.sessions, clientID)
+	return true
 }
 
 // CleanExpiredSessions removes all expired disconnected sessions across all shards

@@ -238,6 +238,61 @@ func TestTrie_SharedOnlineFilterRoundRobin(t *testing.T) {
 	}
 }
 
+func TestRouter_WildcardFastPathRecomputeAndSharedCursorPrune(t *testing.T) {
+	r := NewRouter(nil)
+	r.Subscribe("exact/topic", "c1", 1)
+	if r.hasWildSub.Load() {
+		t.Fatalf("expected hasWildSub=false for exact subscription")
+	}
+
+	// Add wildcard subscription
+	r.Subscribe("sensor/+", "c2", 1)
+	if !r.hasWildSub.Load() {
+		t.Fatalf("expected hasWildSub=true after wildcard subscribe")
+	}
+	// Duplicate subscribe + bogus unsubscribe must not underflow
+	r.Subscribe("sensor/+", "c2", 2)
+	r.Unsubscribe("nonexistent/+", "c9")
+	if !r.hasWildSub.Load() {
+		t.Fatalf("expected hasWildSub=true after nonexistent unsubscribe")
+	}
+
+	// Removing actual wildcard drops wildcard count to 0 and restores fast path
+	r.Unsubscribe("sensor/+", "c2")
+	if r.hasWildSub.Load() {
+		t.Fatalf("expected hasWildSub=false after last wildcard unsubscribed")
+	}
+	matched := r.Match("exact/topic")
+	if len(matched) != 1 || matched[0].ClientID != "c1" {
+		t.Fatalf("expected fast-path exact match for c1, got %+v", matched)
+	}
+
+	// Shared cursor pruning on TopicTree
+	r.Subscribe("$share/grpA/a/+", "w1", 1)
+	r.Subscribe("$share/grpA/a/+", "w2", 1)
+	r.Subscribe("$share/grpA/b/+", "w1", 1)
+	_ = r.Match("a/1")
+	if _, ok := r.tree.sharedCursors.Load("grpA"); !ok {
+		t.Fatalf("expected sharedCursor for grpA to exist")
+	}
+
+	// Removing w1 & w2 from a/+ still leaves w1 on b/+
+	r.Unsubscribe("$share/grpA/a/+", "w1")
+	r.Unsubscribe("$share/grpA/a/+", "w2")
+	if _, ok := r.tree.sharedCursors.Load("grpA"); !ok {
+		t.Fatalf("expected sharedCursor for grpA to remain while b/+ has member")
+	}
+
+	// Removing last member of grpA prunes sharedCursors entry
+	r.Unsubscribe("$share/grpA/b/+", "w1")
+	if _, ok := r.tree.sharedCursors.Load("grpA"); ok {
+		t.Fatalf("expected sharedCursor for grpA to be pruned when empty")
+	}
+	if r.hasWildSub.Load() {
+		t.Fatalf("expected hasWildSub=false after all shared/wildcard subs removed")
+	}
+}
+
 func BenchmarkTopicTreeMatch(b *testing.B) {
 	tree := NewTopicTree(nil)
 	// Seed 1000 subscriptions

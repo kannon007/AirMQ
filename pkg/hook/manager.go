@@ -65,6 +65,13 @@ func (m *Manager) HasAuthHooks() bool {
 	return m.hasAuth.Load()
 }
 
+func copyAppend[T any](src []T, item T) []T {
+	next := make([]T, len(src)+1)
+	copy(next, src)
+	next[len(src)] = item
+	return next
+}
+
 // Register appends a hook plugin to the chain, categorizing by implemented capabilities.
 func (m *Manager) Register(h Hook) {
 	if h == nil {
@@ -72,41 +79,42 @@ func (m *Manager) Register(h Hook) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.hooks = append(m.hooks, h)
+	m.hooks = copyAppend(m.hooks, h)
 
 	if ch, ok := h.(ConnectHook); ok {
-		m.connectHooks = append(m.connectHooks, ch)
+		m.connectHooks = copyAppend(m.connectHooks, ch)
 	}
 	if eah, ok := h.(AuthHook); ok {
-		m.enhancedAuthHooks = append(m.enhancedAuthHooks, eah)
+		m.enhancedAuthHooks = copyAppend(m.enhancedAuthHooks, eah)
 		m.hasAuth.Store(true)
 	}
 	if ah, ok := h.(AuthorizeHook); ok {
-		m.authHooks = append(m.authHooks, ah)
+		m.authHooks = copyAppend(m.authHooks, ah)
 		m.hasAuthorize.Store(true)
 	}
 	if ph, ok := h.(PublishHook); ok {
-		m.publishHooks = append(m.publishHooks, ph)
+		m.publishHooks = copyAppend(m.publishHooks, ph)
 		m.hasPublish.Store(true)
 	}
 	if dh, ok := h.(DeliveredHook); ok {
-		m.delivHooks = append(m.delivHooks, dh)
+		m.delivHooks = copyAppend(m.delivHooks, dh)
 		m.hasDelivered.Store(true)
 	}
 	if dch, ok := h.(DisconnectHook); ok {
-		m.discHooks = append(m.discHooks, dch)
+		m.discHooks = copyAppend(m.discHooks, dch)
 	}
 	if clh, ok := h.(CloserHook); ok {
-		m.closerHooks = append(m.closerHooks, clh)
+		m.closerHooks = copyAppend(m.closerHooks, clh)
 	}
 }
 
 // FireConnect runs all OnConnect hooks. If any hook rejects, connection is denied.
 func (m *Manager) FireConnect(ctx *ClientContext, pkt *protocol.ConnectPacket) (bool, byte, error) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	hooks := m.connectHooks
+	m.mu.RUnlock()
 
-	for _, h := range m.connectHooks {
+	for _, h := range hooks {
 		allow, code, err := h.OnConnect(ctx, pkt)
 		if err != nil || !allow {
 			return false, code, err
@@ -121,9 +129,10 @@ func (m *Manager) FireAuthorize(ctx *ClientContext, action AuthAction, topic str
 		return true, nil
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	hooks := m.authHooks
+	m.mu.RUnlock()
 
-	for _, h := range m.authHooks {
+	for _, h := range hooks {
 		allow, err := h.OnAuthorize(ctx, action, topic)
 		if err != nil || !allow {
 			return false, err
@@ -138,9 +147,10 @@ func (m *Manager) FirePublish(ctx *ClientContext, pkt *protocol.PublishPacket) (
 		return false, nil
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	hooks := m.publishHooks
+	m.mu.RUnlock()
 
-	for _, h := range m.publishHooks {
+	for _, h := range hooks {
 		drop, err := h.OnPublish(ctx, pkt)
 		if err != nil || drop {
 			return true, err
@@ -151,10 +161,14 @@ func (m *Manager) FirePublish(ctx *ClientContext, pkt *protocol.PublishPacket) (
 
 // FireDelivered notifies hooks that a message was dispatched to a subscriber.
 func (m *Manager) FireDelivered(ctx *ClientContext, pkt *protocol.PublishPacket) {
+	if !m.hasDelivered.Load() {
+		return
+	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	hooks := m.delivHooks
+	m.mu.RUnlock()
 
-	for _, h := range m.delivHooks {
+	for _, h := range hooks {
 		h.OnDelivered(ctx, pkt)
 	}
 }
@@ -165,9 +179,10 @@ func (m *Manager) FireAuth(ctx *ClientContext, pkt *protocol.AuthPacket) (*proto
 		return nil, true, nil
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	hooks := m.enhancedAuthHooks
+	m.mu.RUnlock()
 
-	for _, h := range m.enhancedAuthHooks {
+	for _, h := range hooks {
 		resp, allow, err := h.OnAuth(ctx, pkt)
 		if err != nil || !allow {
 			return resp, false, err
@@ -182,9 +197,10 @@ func (m *Manager) FireAuth(ctx *ClientContext, pkt *protocol.AuthPacket) (*proto
 // FireDisconnect runs all OnDisconnect hooks.
 func (m *Manager) FireDisconnect(ctx *ClientContext, err error) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	hooks := m.discHooks
+	m.mu.RUnlock()
 
-	for _, h := range m.discHooks {
+	for _, h := range hooks {
 		h.OnDisconnect(ctx, err)
 	}
 }

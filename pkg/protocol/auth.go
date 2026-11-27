@@ -6,17 +6,24 @@ type AuthPacket struct {
 	Properties *Properties
 }
 
+// Type returns the AUTH control packet type identifier.
 func (p *AuthPacket) Type() byte {
 	return AUTH
 }
 
 // Encode serializes the AUTH packet.
 func (p *AuthPacket) Encode() ([]byte, error) {
-	propBytes := EncodeProperties(p.Properties)
+	propBytes, err := EncodePropertiesChecked(p.Properties)
+	if err != nil {
+		return nil, err
+	}
 	remLen := 1 + len(propBytes) // 1 byte ReasonCode + property bytes
 
 	var varByteBuf [4]byte
-	varByteLen := EncodeRemainingLength(remLen, varByteBuf[:])
+	varByteLen, err := EncodeRemainingLengthChecked(remLen, varByteBuf[:])
+	if err != nil {
+		return nil, err
+	}
 
 	totalLen := 1 + varByteLen + remLen
 	buf := make([]byte, totalLen)
@@ -40,9 +47,12 @@ func DecodeAuth(payload []byte) (*AuthPacket, error) {
 	reasonCode := payload[0]
 	var props *Properties
 	if len(payload) > 1 {
-		p, _, err := DecodeProperties(payload[1:])
+		p, consumed, err := DecodeProperties(payload[1:])
 		if err != nil {
 			return nil, err
+		}
+		if 1+consumed != len(payload) {
+			return nil, ErrProtocolViolation
 		}
 		props = p
 	}

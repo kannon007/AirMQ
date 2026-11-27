@@ -182,3 +182,126 @@ func TestHTTPAuthHook_HTTPFailuresAndACL(t *testing.T) {
 		t.Fatalf("expected ACL transport error, got allowed=%v err=%v", allowed, err)
 	}
 }
+
+func TestHTTPAuthHook_KeyIsolationNegCacheHeadersAndInvalidate(t *testing.T) {
+	var authHits atomic.Int32
+	var aclHits atomic.Int32
+	var sawHeader atomic.Bool
+	var allowAuth atomic.Bool
+	allowAuth.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-API-Key") == "secret-key" {
+			sawHeader.Store(true)
+		}
+		switch r.URL.Path {
+		case "/auth":
+			authHits.Add(1)
+			var req struct {
+				ClientID string `json:"client_id"`
+				Username string `json:"username"`
+				PeerIP   string `json:"peer_ip"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if allowAuth.Load() && req.PeerIP == "10.0.0.1:1000" && req.Username == "b:c" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/acl":
+			aclHits.Add(1)
+			var req struct {
+				ClientID string `json:"client_id"`
+				Username string `json:"username"`
+				Topic    string `json:"topic"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Username == "alice" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer srv.Close()
+
+	h := NewHTTPAuthHook(HTTPAuthConfig{
+		AuthURL:     srv.URL + "/auth",
+		ACLURL:      srv.URL + "/acl",
+		CacheTTL:    time.Minute,
+		NegCacheTTL: 80 * time.Millisecond,
+		Headers:     map[string]string{"X-API-Key": "secret-key"},
+	})
+
+	// 1. Collision-free keys & peer_ip isolation on Connect
+	// ("a", "b:c") vs ("a:b", "c") must not collide!
+	ctx1 := hook.NewClientContext("a", "b:c", "10.0.0.1:1000")
+	pkt1 := &protocol.ConnectPacket{ClientID: "a", Username: "b:c", PasswordFlag: true, Password: []byte("pw")}
+	if ok, _, err := h.OnConnect(ctx1, pkt1); !ok || err != nil {
+		t.Fatalf("expected ctx1 auth ok, got ok=%v err=%v", ok, err)
+	}
+	if !sawHeader.Load() {
+		t.Fatalf("expected custom X-API-Key header to be sent")
+	}
+
+	// Same credentials, different peer_ip -> must miss cache and fail
+	ctxDiffIP := hook.NewClientContext("a", "b:c", "10.0.0.2:1000")
+	if ok, code, err := h.OnConnect(ctxDiffIP, pkt1); ok || code != 0x04 || err != nil {
+		t.Fatalf("expected different peer_ip to bypass cache and reject, got ok=%v code=%d err=%v", ok, code, err)
+	}
+	// Collision probe ("a:b", "c")
+	ctxCollision := hook.NewClientContext("a:b", "c", "10.0.0.1:1000")
+	pktCollision := &protocol.ConnectPacket{ClientID: "a:b", Username: "c", PasswordFlag: true, Password: []byte("pw")}
+	if ok, _, _ := h.OnConnect(ctxCollision, pktCollision); ok {
+		t.Fatalf("expected collision probe not to hit ctx1 cache")
+	}
+	if authHits.Load() != 3 {
+		t.Fatalf("expected 3 auth HTTP hits, got %d", authHits.Load())
+	}
+
+	// 2. Negative cache hit prevents repeat HTTP call until NegCacheTTL expires
+	if ok, _, _ := h.OnConnect(ctxDiffIP, pkt1); ok {
+		t.Fatalf("expected negative cache hit to reject")
+	}
+	if authHits.Load() != 3 {
+		t.Fatalf("expected negative cache hit (still 3 hits), got %d", authHits.Load())
+	}
+
+	// 3. Username isolation in ACL cache key
+	aclCtxAlice := hook.NewClientContext("shared-cid", "alice", "10.0.0.1:1000")
+	aclCtxBob := hook.NewClientContext("shared-cid", "bob", "10.0.0.1:1000")
+	if ok, err := h.OnAuthorize(aclCtxAlice, hook.AuthActionPublish, "t/1"); !ok || err != nil {
+		t.Fatalf("expected alice ACL allow")
+	}
+	if ok, err := h.OnAuthorize(aclCtxBob, hook.AuthActionPublish, "t/1"); ok || err != nil {
+		t.Fatalf("expected bob with same clientID to be isolated and denied")
+	}
+	if aclHits.Load() != 2 {
+		t.Fatalf("expected 2 ACL hits, got %d", aclHits.Load())
+	}
+	// Negative cache hit on bob ACL
+	if ok, _ := h.OnAuthorize(aclCtxBob, hook.AuthActionPublish, "t/1"); ok {
+		t.Fatalf("expected negative cache hit for bob")
+	}
+	if aclHits.Load() != 2 {
+		t.Fatalf("expected still 2 ACL hits due to neg cache, got %d", aclHits.Load())
+	}
+
+	// 4. InvalidateCache clears both positive and negative entries
+	h.InvalidateCache()
+	if ok, _ := h.OnAuthorize(aclCtxAlice, hook.AuthActionPublish, "t/1"); !ok {
+		t.Fatalf("expected alice ACL allow after InvalidateCache")
+	}
+	if aclHits.Load() != 3 {
+		t.Fatalf("expected 3 ACL hits after InvalidateCache, got %d", aclHits.Load())
+	}
+
+	// 5. NegCacheTTL expiry triggers fresh HTTP lookup
+	time.Sleep(100 * time.Millisecond)
+	if ok, _, _ := h.OnConnect(ctxDiffIP, pkt1); ok {
+		t.Fatalf("expected denial after neg cache expiry")
+	}
+	if authHits.Load() != 4 {
+		t.Fatalf("expected 4 auth hits after neg cache expiry, got %d", authHits.Load())
+	}
+}

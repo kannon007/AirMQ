@@ -12,6 +12,7 @@ type Router struct {
 	tree       *TopicTree
 	exactMu    sync.Mutex
 	exactSubs  map[string]map[string]Subscriber        // topic -> (clientID -> Subscriber)
+	wildSubs   map[string]map[string]struct{}          // wildcard/shared topic -> set of clientIDs
 	fastCache  atomic.Pointer[map[string][]Subscriber] // Lock-Free read cache for ultra-high throughput
 	hasWildSub atomic.Bool                             // if false globally, we can bypass tree traversal entirely!
 }
@@ -21,6 +22,7 @@ func NewRouter(dict *TokenDictionary) *Router {
 	r := &Router{
 		tree:      NewTopicTree(dict),
 		exactSubs: make(map[string]map[string]Subscriber),
+		wildSubs:  make(map[string]map[string]struct{}),
 	}
 	emptyMap := make(map[string][]Subscriber)
 	r.fastCache.Store(&emptyMap)
@@ -65,8 +67,17 @@ func (r *Router) Subscribe(topic, clientID string, qos byte, opts ...SubOption) 
 		MatchedSubIDs:     matchedSubIDs,
 	}
 
+	// Tree always stores all subscriptions; update tree before fastCache / hasWildSub
+	r.tree.Subscribe(topic, clientID, qos, opts...)
+
 	r.exactMu.Lock()
 	if isWildcard {
+		clients, exists := r.wildSubs[topic]
+		if !exists {
+			clients = make(map[string]struct{})
+			r.wildSubs[topic] = clients
+		}
+		clients[clientID] = struct{}{}
 		r.hasWildSub.Store(true)
 	} else {
 		subMap, exists := r.exactSubs[topic]
@@ -78,15 +89,22 @@ func (r *Router) Subscribe(topic, clientID string, qos byte, opts ...SubOption) 
 		r.rebuildFastCacheLocked()
 	}
 	r.exactMu.Unlock()
-
-	// Tree always stores all subscriptions for unified wildcard resolution
-	r.tree.Subscribe(topic, clientID, qos, opts...)
 }
 
 // Unsubscribe removes a subscription from both exact cache and topic tree.
 func (r *Router) Unsubscribe(topic, clientID string) {
-	if !stringsContainsWildcard(topic) {
-		r.exactMu.Lock()
+	r.tree.Unsubscribe(topic, clientID)
+
+	r.exactMu.Lock()
+	if stringsContainsWildcard(topic) {
+		if clients, exists := r.wildSubs[topic]; exists {
+			delete(clients, clientID)
+			if len(clients) == 0 {
+				delete(r.wildSubs, topic)
+			}
+		}
+		r.hasWildSub.Store(len(r.wildSubs) > 0)
+	} else {
 		if subMap, exists := r.exactSubs[topic]; exists {
 			delete(subMap, clientID)
 			if len(subMap) == 0 {
@@ -94,10 +112,8 @@ func (r *Router) Unsubscribe(topic, clientID string) {
 			}
 			r.rebuildFastCacheLocked()
 		}
-		r.exactMu.Unlock()
 	}
-
-	r.tree.Unsubscribe(topic, clientID)
+	r.exactMu.Unlock()
 }
 
 // Match finds all matching subscribers.

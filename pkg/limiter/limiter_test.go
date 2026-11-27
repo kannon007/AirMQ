@@ -118,6 +118,63 @@ func TestPublishLimiter(t *testing.T) {
 	limiter.Remove(clientA)
 }
 
+func TestLimiter_BurstClampAndBoundedIPBucketsTTL(t *testing.T) {
+	// 1. Burst < 1 with rate > 0 is clamped to 1
+	tb := NewTokenBucket(10, 0)
+	if !tb.Allow() {
+		t.Fatalf("expected first token to be allowed when burst clamped to 1")
+	}
+	if tb.Allow() {
+		t.Fatalf("expected second immediate token to be rejected when burst=1")
+	}
+
+	clClamp := NewConnLimiter(ConnLimiterConfig{
+		GlobalRate:  10,
+		GlobalBurst: 0,
+		IPRate:      10,
+		IPBurst:     -5,
+	})
+	if !clClamp.Allow("10.0.0.1:1000") {
+		t.Fatalf("expected clamped ConnLimiter to allow 1 initial connection")
+	}
+	if clClamp.Allow("10.0.0.1:1001") {
+		t.Fatalf("expected clamped ConnLimiter to reject 2nd immediate connection")
+	}
+
+	// 2. Bounded MaxIPBuckets
+	clBounded := NewConnLimiter(ConnLimiterConfig{
+		IPRate:       100,
+		IPBurst:      5,
+		MaxIPBuckets: 3,
+		IPBucketTTL:  time.Minute,
+	})
+	for i := 0; i < 10; i++ {
+		addr := "192.168.0." + string(rune('1'+i)) + ":5000"
+		_ = clBounded.Allow(addr)
+	}
+	if clBounded.IPBucketCount() > 3 {
+		t.Fatalf("expected IPBucketCount <= 3, got %d", clBounded.IPBucketCount())
+	}
+
+	// 3. TTL eviction of stale IP buckets
+	clTTL := NewConnLimiter(ConnLimiterConfig{
+		IPRate:       100,
+		IPBurst:      5,
+		MaxIPBuckets: 100,
+		IPBucketTTL:  30 * time.Millisecond,
+	})
+	_ = clTTL.Allow("1.1.1.1:1000")
+	_ = clTTL.Allow("2.2.2.2:1000")
+	if clTTL.IPBucketCount() != 2 {
+		t.Fatalf("expected 2 IP buckets, got %d", clTTL.IPBucketCount())
+	}
+	time.Sleep(50 * time.Millisecond)
+	_ = clTTL.Allow("3.3.3.3:1000")
+	if clTTL.IPBucketCount() != 1 {
+		t.Fatalf("expected stale IP buckets evicted leaving 1, got %d", clTTL.IPBucketCount())
+	}
+}
+
 func BenchmarkLimiter_Allow(b *testing.B) {
 	cfg := PublishLimiterConfig{
 		Rate:  100000000,

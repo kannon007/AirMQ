@@ -49,8 +49,11 @@ func (a *PacketIDAllocator) Allocate() (uint16, error) {
 	return 0, ErrNoAvailablePacketID
 }
 
-// Release marks a PacketID as free again.
+// Release marks a PacketID as free again. ID 0 is reserved and ignored.
 func (a *PacketIDAllocator) Release(id uint16) {
+	if id == 0 {
+		return
+	}
 	a.mu.Lock()
 	idx := int(id / 64)
 	bit := id % 64

@@ -6,6 +6,7 @@ import (
 )
 
 var (
+	// ErrInvalidTopicName indicates an invalid topic name in a PUBLISH packet.
 	ErrInvalidTopicName = errors.New("invalid topic name in PUBLISH")
 )
 
@@ -21,6 +22,7 @@ type PublishPacket struct {
 	Payload       []byte
 }
 
+// Type returns the PUBLISH control packet type identifier.
 func (p *PublishPacket) Type() byte {
 	return PUBLISH
 }
@@ -28,6 +30,9 @@ func (p *PublishPacket) Type() byte {
 // Encode serializes a PUBLISH packet into wire format.
 func (p *PublishPacket) Encode() ([]byte, error) {
 	topicLen := len(p.Topic)
+	if err := checkFieldLen(topicLen, "topic"); err != nil {
+		return nil, err
+	}
 	remLen := 2 + topicLen + len(p.Payload)
 	if p.QoS > QoS0 {
 		remLen += 2
@@ -35,12 +40,19 @@ func (p *PublishPacket) Encode() ([]byte, error) {
 
 	var propBytes []byte
 	if p.ProtocolLevel == V50 || (p.ProtocolLevel == 0 && p.Properties != nil && !p.Properties.IsEmpty()) {
-		propBytes = EncodeProperties(p.Properties)
+		var err error
+		propBytes, err = EncodePropertiesChecked(p.Properties)
+		if err != nil {
+			return nil, err
+		}
 		remLen += len(propBytes)
 	}
 
 	var varByteBuf [4]byte
-	varByteLen := EncodeRemainingLength(remLen, varByteBuf[:])
+	varByteLen, err := EncodeRemainingLengthChecked(remLen, varByteBuf[:])
+	if err != nil {
+		return nil, err
+	}
 
 	totalLen := 1 + varByteLen + remLen
 	buf := make([]byte, totalLen)
@@ -174,10 +186,12 @@ type PubackPacket struct {
 	Properties *Properties // MQTT 5.0 Properties
 }
 
+// Type returns the PUBACK control packet type identifier.
 func (p *PubackPacket) Type() byte {
 	return PUBACK
 }
 
+// Encode serializes a PUBACK packet into wire format.
 func (p *PubackPacket) Encode() ([]byte, error) {
 	return encodeAckPacket(PUBACK, 0x00, p.PacketID, p.ReasonCode, p.Properties)
 }
@@ -198,11 +212,15 @@ type PubrecPacket struct {
 	Properties *Properties
 }
 
+// Type returns the PUBREC control packet type identifier.
 func (p *PubrecPacket) Type() byte { return PUBREC }
+
+// Encode serializes a PUBREC packet into wire format.
 func (p *PubrecPacket) Encode() ([]byte, error) {
 	return encodeAckPacket(PUBREC, 0x00, p.PacketID, p.ReasonCode, p.Properties)
 }
 
+// DecodePubrec parses a PUBREC packet payload (excluding fixed header).
 func DecodePubrec(data []byte) (*PubrecPacket, error) {
 	pid, code, props, err := decodeAckPacket(data)
 	if err != nil {
@@ -218,11 +236,15 @@ type PubrelPacket struct {
 	Properties *Properties
 }
 
+// Type returns the PUBREL control packet type identifier.
 func (p *PubrelPacket) Type() byte { return PUBREL }
+
+// Encode serializes a PUBREL packet into wire format.
 func (p *PubrelPacket) Encode() ([]byte, error) {
 	return encodeAckPacket(PUBREL, 0x02, p.PacketID, p.ReasonCode, p.Properties) // Bit 1 reserved
 }
 
+// DecodePubrel parses a PUBREL packet payload (excluding fixed header).
 func DecodePubrel(data []byte) (*PubrelPacket, error) {
 	pid, code, props, err := decodeAckPacket(data)
 	if err != nil {
@@ -238,11 +260,15 @@ type PubcompPacket struct {
 	Properties *Properties
 }
 
+// Type returns the PUBCOMP control packet type identifier.
 func (p *PubcompPacket) Type() byte { return PUBCOMP }
+
+// Encode serializes a PUBCOMP packet into wire format.
 func (p *PubcompPacket) Encode() ([]byte, error) {
 	return encodeAckPacket(PUBCOMP, 0x00, p.PacketID, p.ReasonCode, p.Properties)
 }
 
+// DecodePubcomp parses a PUBCOMP packet payload (excluding fixed header).
 func DecodePubcomp(data []byte) (*PubcompPacket, error) {
 	pid, code, props, err := decodeAckPacket(data)
 	if err != nil {
@@ -262,11 +288,17 @@ func encodeAckPacket(pktType, flags byte, packetID uint16, reasonCode byte, prop
 		return buf, nil
 	}
 
-	propBytes := EncodeProperties(props)
+	propBytes, err := EncodePropertiesChecked(props)
+	if err != nil {
+		return nil, err
+	}
 	remLen := 2 + 1 + len(propBytes) // PacketID (2) + ReasonCode (1) + Properties
 
 	var vb [4]byte
-	vbl := EncodeRemainingLength(remLen, vb[:])
+	vbl, err := EncodeRemainingLengthChecked(remLen, vb[:])
+	if err != nil {
+		return nil, err
+	}
 
 	totalLen := 1 + vbl + remLen
 	buf := make([]byte, totalLen)
@@ -289,6 +321,9 @@ func decodeAckPacket(data []byte) (uint16, byte, *Properties, error) {
 		return 0, 0, nil, ErrIncompletePacket
 	}
 	packetID := binary.BigEndian.Uint16(data[:2])
+	if packetID == 0 {
+		return 0, 0, nil, ErrProtocolViolation
+	}
 	if len(data) == 2 {
 		return packetID, ReasonSuccess, nil, nil
 	}
@@ -296,9 +331,12 @@ func decodeAckPacket(data []byte) (uint16, byte, *Properties, error) {
 	reasonCode := data[2]
 	var props *Properties
 	if len(data) > 3 {
-		p, _, err := DecodeProperties(data[3:])
+		p, consumed, err := DecodeProperties(data[3:])
 		if err != nil {
 			return packetID, reasonCode, nil, err
+		}
+		if 3+consumed != len(data) {
+			return 0, 0, nil, ErrProtocolViolation
 		}
 		props = p
 	}

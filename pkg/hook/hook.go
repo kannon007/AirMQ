@@ -16,10 +16,12 @@ const (
 // ClientContext holds per-client metadata accessible inside hook callbacks.
 type ClientContext struct {
 	context.Context
-	ClientID   string
-	Username   string
-	RemoteAddr string
-	Attrs      map[string]any
+	ClientID       string
+	Username       string
+	RemoteAddr     string
+	ClientCertCN   string
+	ClientCertSANs []string
+	Attrs          map[string]any
 }
 
 func NewClientContext(clientID, username, remoteAddr string) *ClientContext {

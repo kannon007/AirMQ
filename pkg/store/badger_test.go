@@ -214,3 +214,103 @@ func TestBadgerStore_PropertiesPrefixCollisionExpirySessionsAndDoubleClose(t *te
 		t.Fatalf("expected [first, second] across reopen, got %+v (err=%v)", ordered, err)
 	}
 }
+
+func TestBadgerStore_LargeDeleteChunksBatchBoundedAndInflight(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "badger-chunk-test-*")
+	if err != nil {
+		t.Fatalf("Failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	s, err := NewBadgerStore(filepath.Join(tempDir, "data"))
+	if err != nil {
+		t.Fatalf("NewBadgerStore failed: %v", err)
+	}
+	defer s.Close()
+
+	var _ OfflineBatchStore = s
+
+	// 1. Large offline delete (>1000 keys) via FetchOffline & ClearOffline
+	const largeCount = 1200
+	for i := 0; i < largeCount; i++ {
+		if err := s.StoreOffline("big-client", &protocol.PublishPacket{
+			Topic:   "bulk/t",
+			Payload: []byte("msg"),
+			QoS:     1,
+		}); err != nil {
+			t.Fatalf("StoreOffline %d failed: %v", i, err)
+		}
+	}
+	got, err := s.FetchOffline("big-client")
+	if err != nil || len(got) != largeCount {
+		t.Fatalf("FetchOffline large count mismatch: err=%v len=%d", err, len(got))
+	}
+	again, err := s.FetchOffline("big-client")
+	if err != nil || len(again) != 0 {
+		t.Fatalf("expected 0 after FetchOffline, got err=%v len=%d", err, len(again))
+	}
+
+	// ClearOffline >1000 keys
+	for i := 0; i < largeCount; i++ {
+		if err := s.StoreOffline("big-clear", &protocol.PublishPacket{Topic: "bulk/c", Payload: []byte("x"), QoS: 1}); err != nil {
+			t.Fatalf("StoreOffline clear %d failed: %v", i, err)
+		}
+	}
+	if err := s.ClearOffline("big-clear"); err != nil {
+		t.Fatalf("ClearOffline large failed: %v", err)
+	}
+	afterClear, err := s.FetchOffline("big-clear")
+	if err != nil || len(afterClear) != 0 {
+		t.Fatalf("expected 0 after ClearOffline, got err=%v len=%d", err, len(afterClear))
+	}
+
+	// 2. Bounded offline queue + FetchOfflineBatch + SyncWrites + SubscriptionIdentifiers + Inflight
+	s.SetSyncWrites(true)
+	s.SetMaxOfflinePerClient(4)
+	for i := 0; i < 6; i++ {
+		if err := s.StoreOffline("b-batch", &protocol.PublishPacket{
+			Topic:   "t/b",
+			Payload: []byte{byte('0' + i)},
+			QoS:     1,
+			Properties: &protocol.Properties{
+				SubscriptionIdentifiers: []int{200 + i},
+			},
+		}); err != nil {
+			t.Fatalf("StoreOffline bounded %d failed: %v", i, err)
+		}
+	}
+
+	b1, more1, err := s.FetchOfflineBatch("b-batch", 2)
+	if err != nil || !more1 || len(b1) != 2 {
+		t.Fatalf("batch 1 mismatch: err=%v more=%v len=%d", err, more1, len(b1))
+	}
+	if b1[0].Payload[0] != '2' || b1[1].Payload[0] != '3' {
+		t.Fatalf("unexpected bounded batch1 payloads: %s %s", b1[0].Payload, b1[1].Payload)
+	}
+	if b1[0].Properties == nil || len(b1[0].Properties.SubscriptionIdentifiers) != 1 || b1[0].Properties.SubscriptionIdentifiers[0] != 202 {
+		t.Fatalf("SubscriptionIdentifiers lost in BadgerStore: %+v", b1[0].Properties)
+	}
+
+	b2, more2, err := s.FetchOfflineBatch("b-batch", 5)
+	if err != nil || more2 || len(b2) != 2 {
+		t.Fatalf("batch 2 mismatch: err=%v more=%v len=%d", err, more2, len(b2))
+	}
+	if b2[0].Payload[0] != '4' || b2[1].Payload[0] != '5' {
+		t.Fatalf("unexpected batch2 payloads: %s %s", b2[0].Payload, b2[1].Payload)
+	}
+
+	sess := &PersistedSession{
+		ClientID: "b-inf",
+		Inflight: []PersistedInflight{
+			{PacketID: 12, State: 1, Message: StoredMessage{Topic: "t", Payload: []byte("m"), QoS: 2, PacketID: 12}},
+		},
+		QoS2Inflight: []uint16{4, 5},
+	}
+	if err := s.SaveSession(sess); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+	sessions, err := s.LoadAllSessions()
+	if err != nil || len(sessions) != 1 || len(sessions[0].Inflight) != 1 || len(sessions[0].QoS2Inflight) != 2 {
+		t.Fatalf("LoadAllSessions inflight mismatch: err=%v sessions=%+v", err, sessions)
+	}
+}

@@ -5,12 +5,13 @@ import (
 	"errors"
 )
 
+// Common CONNECT validation errors.
 var (
 	ErrInvalidProtocolName = errors.New("invalid protocol name in CONNECT")
 	ErrUnsupportedVersion  = errors.New("unsupported protocol version")
 )
 
-// MQTT 3.1.1 Return Codes
+// MQTT 3.1.1 CONNACK Return Codes.
 const (
 	CodeAccepted                    byte = 0
 	CodeUnacceptableProtocolVersion byte = 1
@@ -41,6 +42,7 @@ type ConnectPacket struct {
 	Password       []byte
 }
 
+// Type returns the CONNECT control packet type identifier.
 func (p *ConnectPacket) Type() byte {
 	return CONNECT
 }
@@ -51,6 +53,13 @@ func (p *ConnectPacket) Encode() ([]byte, error) {
 	if protoName == "" {
 		protoName = "MQTT"
 	}
+	if err := checkFieldLen(len(protoName), "protocol_name"); err != nil {
+		return nil, err
+	}
+	if err := checkFieldLen(len(p.ClientID), "client_id"); err != nil {
+		return nil, err
+	}
+
 	protoLevel := p.ProtocolLevel
 	if protoLevel == 0 {
 		protoLevel = V311
@@ -82,7 +91,10 @@ func (p *ConnectPacket) Encode() ([]byte, error) {
 	varHeader = binary.BigEndian.AppendUint16(varHeader, p.KeepAlive)
 
 	if protoLevel == V50 {
-		propBytes := EncodeProperties(p.Properties)
+		propBytes, err := EncodePropertiesChecked(p.Properties)
+		if err != nil {
+			return nil, err
+		}
 		varHeader = append(varHeader, propBytes...)
 	}
 
@@ -92,8 +104,17 @@ func (p *ConnectPacket) Encode() ([]byte, error) {
 
 	if p.WillFlag {
 		if protoLevel == V50 {
-			willPropBytes := EncodeProperties(p.WillProperties)
+			willPropBytes, err := EncodePropertiesChecked(p.WillProperties)
+			if err != nil {
+				return nil, err
+			}
 			payload = append(payload, willPropBytes...)
+		}
+		if err := checkFieldLen(len(p.WillTopic), "will_topic"); err != nil {
+			return nil, err
+		}
+		if err := checkFieldLen(len(p.WillMessage), "will_message"); err != nil {
+			return nil, err
 		}
 		payload = binary.BigEndian.AppendUint16(payload, uint16(len(p.WillTopic)))
 		payload = append(payload, p.WillTopic...)
@@ -102,18 +123,27 @@ func (p *ConnectPacket) Encode() ([]byte, error) {
 	}
 
 	if p.Username != "" || p.UsernameFlag {
+		if err := checkFieldLen(len(p.Username), "username"); err != nil {
+			return nil, err
+		}
 		payload = binary.BigEndian.AppendUint16(payload, uint16(len(p.Username)))
 		payload = append(payload, p.Username...)
 	}
 
 	if len(p.Password) > 0 || p.PasswordFlag {
+		if err := checkFieldLen(len(p.Password), "password"); err != nil {
+			return nil, err
+		}
 		payload = binary.BigEndian.AppendUint16(payload, uint16(len(p.Password)))
 		payload = append(payload, p.Password...)
 	}
 
 	remLen := len(varHeader) + len(payload)
 	var varByteBuf [4]byte
-	varByteLen := EncodeRemainingLength(remLen, varByteBuf[:])
+	varByteLen, err := EncodeRemainingLengthChecked(remLen, varByteBuf[:])
+	if err != nil {
+		return nil, err
+	}
 
 	totalLen := 1 + varByteLen + remLen
 	buf := make([]byte, totalLen)
@@ -157,6 +187,9 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 		return nil, ErrUnsupportedVersion
 	}
 
+	if offset >= len(payload) {
+		return nil, ErrIncompletePacket
+	}
 	connectFlags := payload[offset]
 	offset++
 
@@ -181,6 +214,9 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 		return nil, ErrProtocolViolation
 	}
 
+	if offset+2 > len(payload) {
+		return nil, ErrIncompletePacket
+	}
 	keepAlive := binary.BigEndian.Uint16(payload[offset:])
 	offset += 2
 
@@ -285,6 +321,10 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 		offset += pwLen
 	}
 
+	if offset != len(payload) {
+		return nil, ErrProtocolViolation
+	}
+
 	return &ConnectPacket{
 		ProtocolName:   protoName,
 		ProtocolLevel:  protoLevel,
@@ -315,10 +355,12 @@ type ConnackPacket struct {
 	Properties     *Properties // MQTT 5.0 Properties
 }
 
+// Type returns the CONNACK control packet type identifier.
 func (p *ConnackPacket) Type() byte {
 	return CONNACK
 }
 
+// Encode serializes a CONNACK packet into wire format.
 func (p *ConnackPacket) Encode() ([]byte, error) {
 	isV5 := p.ProtocolLevel == V50 || (p.ProtocolLevel == 0 && p.Properties != nil && !p.Properties.IsEmpty())
 
@@ -333,11 +375,17 @@ func (p *ConnackPacket) Encode() ([]byte, error) {
 		}
 
 		// MQTT 5.0 CONNACK with Properties
-		propBytes := EncodeProperties(p.Properties)
+		propBytes, err := EncodePropertiesChecked(p.Properties)
+		if err != nil {
+			return nil, err
+		}
 		remLen := 2 + len(propBytes)
 
 		var varByteBuf [4]byte
-		varByteLen := EncodeRemainingLength(remLen, varByteBuf[:])
+		varByteLen, err := EncodeRemainingLengthChecked(remLen, varByteBuf[:])
+		if err != nil {
+			return nil, err
+		}
 
 		totalLen := 1 + varByteLen + remLen
 		buf := make([]byte, totalLen)
@@ -419,9 +467,12 @@ func DecodeConnack(payload []byte) (*ConnackPacket, error) {
 	protoLevel := V311
 	if len(payload) > 2 {
 		protoLevel = V50
-		p, _, err := DecodeProperties(payload[2:])
+		p, consumed, err := DecodeProperties(payload[2:])
 		if err != nil {
 			return nil, err
+		}
+		if 2+consumed != len(payload) {
+			return nil, ErrProtocolViolation
 		}
 		props = p
 	}
