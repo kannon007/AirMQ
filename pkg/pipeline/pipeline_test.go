@@ -130,7 +130,7 @@ func TestPipeline_DiskSpooling_And_CircuitBreaker_Recovery(t *testing.T) {
 		SpoolDir:       spoolDir,
 		CircuitBreaker: CircuitBreakerConfig{
 			FailureThreshold: 2,
-			RecoveryTimeout:  100 * time.Millisecond,
+			RecoveryTimeout:  500 * time.Millisecond,
 			SuccessThreshold: 1,
 		},
 	}
@@ -155,7 +155,7 @@ func TestPipeline_DiskSpooling_And_CircuitBreaker_Recovery(t *testing.T) {
 	// Wait deterministically for worker to trip the circuit breaker and spool all records to disk
 	spoolDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(spoolDeadline) {
-		if pipe.breaker.State() == CircuitOpen && pipe.spool.PendingCount() >= int64(msgCount) {
+		if pipe.breaker.State() == CircuitOpen && pipe.spool.PendingCount() == int64(msgCount) {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)

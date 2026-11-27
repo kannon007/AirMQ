@@ -247,8 +247,23 @@ func TestServer_StreamingPipeline_EndToEnd(t *testing.T) {
 		t.Fatalf("Expected %d delivered records in mockSink, got %d", msgCount, len(delivered))
 	}
 
-	// Verify content of first delivered record
-	if delivered[0].Topic != "factory/machine_0/vibration" {
-		t.Errorf("Unexpected topic in sink record: %s", delivered[0].Topic)
+	// Verify all expected (topic, payload) pairs were delivered regardless of shard/worker ordering
+	expected := make(map[string]string, msgCount)
+	for i := 0; i < msgCount; i++ {
+		expected[fmt.Sprintf(`{"val":%d}`, i)] = fmt.Sprintf("factory/machine_%d/vibration", i%3)
+	}
+	for _, rec := range delivered {
+		wantTopic, ok := expected[string(rec.Value)]
+		if !ok {
+			t.Errorf("Unexpected or duplicate payload in sink record: topic=%s payload=%s", rec.Topic, string(rec.Value))
+			continue
+		}
+		if rec.Topic != wantTopic {
+			t.Errorf("Topic mismatch for payload %s: got %s, want %s", string(rec.Value), rec.Topic, wantTopic)
+		}
+		delete(expected, string(rec.Value))
+	}
+	if len(expected) > 0 {
+		t.Errorf("Missing %d expected records from sink delivery", len(expected))
 	}
 }
