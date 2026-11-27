@@ -6,13 +6,17 @@
 *.dylib
 /broker
 /bench
+dist/
+bin/
 
-# Test binaries and coverage
+# Test binaries, coverage, and profiling
 *.test
 *.out
 coverage.html
+*.pprof
+*.prof
 
-# Local runtime spool and data files
+# Local runtime spool, data, and secrets/env files
 *.seg
 *.meta
 *.log
@@ -22,6 +26,12 @@ data/
 pebble_data/
 badger_data/
 pipeline_spool/
+certs/
+*.pem
+*.key
+*.crt
+.env
+.env.*
 
 # IDE & OS files
 .idea/

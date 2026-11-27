@@ -15,10 +15,14 @@ $brokerExe = Join-Path $tmpRunDir "broker.exe"
 $benchExe = Join-Path $tmpRunDir "bench.exe"
 $spoolDir = Join-Path $tmpRunDir "test_pipeline_spool"
 
+$cpuInfo = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+$cpuName = if ($cpuInfo -and $cpuInfo.Name) { $cpuInfo.Name.Trim() } else { $env:PROCESSOR_IDENTIFIER }
+$cpuCores = if ($cpuInfo -and $cpuInfo.NumberOfLogicalProcessors) { $cpuInfo.NumberOfLogicalProcessors } else { [Environment]::ProcessorCount }
+
 Write-Host "================================================================================" -ForegroundColor Cyan
 Write-Host "        MQTT Broker 架构演进性能影响与全链路压测对比 (Benchmark Suite)         " -ForegroundColor Cyan
 Write-Host "================================================================================" -ForegroundColor Cyan
-Write-Host "测试硬件 CPU: 12th Gen Intel Core i5-12450H (12 Cores)" -ForegroundColor Gray
+Write-Host "测试硬件 CPU: $cpuName ($cpuCores Logical Cores)" -ForegroundColor Gray
 Write-Host "测试单次消息量: $TotalMessages 条 (10 Publishers, 10 Subscribers, Batch=50)`n" -ForegroundColor Gray
 
 $proc1 = $null

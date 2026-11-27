@@ -47,11 +47,23 @@ powershell -ExecutionPolicy Bypass -File scripts/tune_windows.ps1
 
 ---
 
-## 三、 工业级五大实战压测场景指南
+## 三、 工业级七大实战压测场景指南
 
-本项目已随工程内置编译了超高性能的纯 Go 压测工具：`bench.exe`（在 Linux 下编译为 `bench`）。
+本项目提供纯 Go 压测工具 `./tools/bench`。在运行压测前，请先使用 `CGO_ENABLED=0` 将其编译至临时目录（避免在代码仓库根目录遗留构建产物）：
 
-支持通过 `-scenario` 参数自由切换以下 5 大核心场景：
+- **Linux / macOS**：
+  ```bash
+  CGO_ENABLED=0 go build -trimpath -o /tmp/bench ./tools/bench
+  ```
+- **Windows PowerShell**：
+  ```powershell
+  $env:CGO_ENABLED = "0"
+  go build -trimpath -o $env:TEMP\bench.exe ./tools/bench
+  ```
+
+> 以下示例以在工具所在目录（或直接替换为 `/tmp/bench` / `$env:TEMP\bench.exe`）执行为例。
+
+支持通过 `-scenario` 参数自由切换以下 7 大核心场景：
 
 | 场景编号 | 场景名称 | 模式标识 (`-scenario`) | 衡量核心指标 | 典型生产业务对齐 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -60,6 +72,8 @@ powershell -ExecutionPolicy Bypass -File scripts/tune_windows.ps1
 | **场景 3** | **N-to-N 海量设备遥测上报** | `telemetry` | 消息摄入 TPS、通配符多级聚合耗时 | 车联网、智能电表、传感器高频上报 |
 | **场景 4** | **$share 共享订阅消费均衡** | `shared` | 组内成员分发均匀度、任务积压消化 | 后台流式计算、微服务消费者池 |
 | **场景 5** | **客户端断线重连风暴** | `reconnect` | Thundering Herd 惊群吞吐、Session 清理效率 | 网络基站割接、区域停电后设备瞬间上线 |
+| **场景 6** | **QoS 1 饱和推流防丢严格对账** | `loss_proof` | 飞行窗口反压下的端到端 0 丢包精确对账 | 工业控制指令、金融/计费关键事件 |
+| **场景 7** | **200K+ msg/s 极限高吞吐压测** | `speed200k` | 旁路推流极限吞吐 (msg/s) 与丢失率校验 | 超大规模遥测并发与线速吞吐评估 |
 
 ---
 

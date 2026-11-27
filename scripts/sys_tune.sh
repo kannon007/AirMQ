@@ -17,7 +17,8 @@ echo "================================================================="
 
 # 1. 调整系统全局最大文件描述符
 echo "[1/6] 调整文件描述符上限 (File Descriptors)..."
-cat << 'EOF' > /etc/security/limits.d/99-mqtt-limits.conf
+if [ -d /etc/security/limits.d ]; then
+  cat << 'EOF' > /etc/security/limits.d/99-mqtt-limits.conf
 * soft nofile 2097152
 * hard nofile 2097152
 * soft nproc 2097152
@@ -25,10 +26,25 @@ cat << 'EOF' > /etc/security/limits.d/99-mqtt-limits.conf
 root soft nofile 2097152
 root hard nofile 2097152
 EOF
+elif [ -f /etc/security/limits.conf ]; then
+  if ! grep -q "2097152" /etc/security/limits.conf; then
+    cat << 'EOF' >> /etc/security/limits.conf
+* soft nofile 2097152
+* hard nofile 2097152
+* soft nproc 2097152
+* hard nproc 2097152
+root soft nofile 2097152
+root hard nofile 2097152
+EOF
+  fi
+else
+  echo "  [跳过] 未检测到 /etc/security/limits.d 或 /etc/security/limits.conf"
+fi
 
 # 2. 优化 TCP 网络栈与内核内存
 echo "[2/6] 应用 sysctl 网络参数 (TCP Stack & Buffers)..."
-cat << 'EOF' > /etc/sysctl.d/99-mqtt-broker.conf
+if [ -d /etc/sysctl.d ]; then
+  cat << 'EOF' > /etc/sysctl.d/99-mqtt-broker.conf
 # 全局文件句柄
 fs.file-max = 2097152
 fs.nr_open = 2097152
@@ -71,24 +87,39 @@ net.ipv4.tcp_congestion_control = bbr
 net.netfilter.nf_conntrack_max = 1048576
 net.nf_conntrack_max = 1048576
 EOF
+fi
 
-sysctl --system > /dev/null 2>&1 || true
+if command -v sysctl >/dev/null 2>&1; then
+  sysctl --system > /dev/null 2>&1 || true
+fi
 
 # 3. 优化 PAM 会话限制
 echo "[3/6] 配置 PAM 会话限制..."
-if ! grep -q "pam_limits.so" /etc/pam.d/common-session; then
-  echo "session required pam_limits.so" >> /etc/pam.d/common-session
+if [ -f /etc/pam.d/common-session ]; then
+  if ! grep -q "pam_limits.so" /etc/pam.d/common-session; then
+    echo "session required pam_limits.so" >> /etc/pam.d/common-session
+  fi
+elif [ -f /etc/pam.d/system-auth ]; then
+  if ! grep -q "pam_limits.so" /etc/pam.d/system-auth; then
+    echo "session required pam_limits.so" >> /etc/pam.d/system-auth
+  fi
+else
+  echo "  [跳过] 未检测到 /etc/pam.d/common-session 或 /etc/pam.d/system-auth"
 fi
 
 # 4. 配置 Systemd 全局服务限制
 echo "[4/6] 配置 Systemd 服务文件句柄上限..."
-mkdir -p /etc/systemd/system.conf.d/
-cat << 'EOF' > /etc/systemd/system.conf.d/99-mqtt-nofile.conf
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  mkdir -p /etc/systemd/system.conf.d/
+  cat << 'EOF' > /etc/systemd/system.conf.d/99-mqtt-nofile.conf
 [Manager]
 DefaultLimitNOFILE=2097152
 DefaultLimitNPROC=2097152
 EOF
-systemctl daemon-reexec
+  systemctl daemon-reexec
+else
+  echo "  [跳过] 当前环境未运行 systemd (例如容器环境)"
+fi
 
 # 5. 网卡 Ring Buffer 与中断优化
 echo "[5/6] 尝试调优物理网卡 RX/TX 环形队列深度 (以主网卡为例)..."
