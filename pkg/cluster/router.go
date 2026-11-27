@@ -10,24 +10,28 @@ import (
 
 // ClusterRouter manages cross-node routing of MQTT publications and tracks route versions (Epoch).
 type ClusterRouter struct {
-	mu           sync.RWMutex
-	localNodeID  string
-	remoteTree   *trie.TopicTree                // Tracks which remote nodes are subscribed to which topics
-	nodeTopics   map[string]map[string]struct{} // remoteNodeID -> set of topics subscribed by that node
-	localTopics  map[string]int                 // topic -> count of local subscriptions
-	localEpoch   uint64                         // Monotonically increasing epoch of local route changes
-	remoteEpochs map[string]uint64              // remoteNodeID -> last known epoch
-	rpcClient    ClusterRPC
+	mu                sync.RWMutex
+	localNodeID       string
+	remoteTree        *trie.TopicTree                // Tracks all remote node topic subscriptions (kept for compatibility)
+	remoteRegularTree *trie.TopicTree                // Tracks non-shared remote node subscriptions
+	sharedGroupTrees  map[string]*trie.TopicTree     // group -> TopicTree coordinating $share/{group}/{topic} across local + remote nodes
+	nodeTopics        map[string]map[string]struct{} // remoteNodeID -> set of topics subscribed by that node
+	localTopics       map[string]int                 // topic -> count of local subscriptions
+	localEpoch        uint64                         // Monotonically increasing epoch of local route changes
+	remoteEpochs      map[string]uint64              // remoteNodeID -> last known epoch
+	rpcClient         ClusterRPC
 }
 
 func NewClusterRouter(localNodeID string, rpcClient ClusterRPC) *ClusterRouter {
 	return &ClusterRouter{
-		localNodeID:  localNodeID,
-		remoteTree:   trie.NewTopicTree(nil),
-		nodeTopics:   make(map[string]map[string]struct{}),
-		localTopics:  make(map[string]int),
-		remoteEpochs: make(map[string]uint64),
-		rpcClient:    rpcClient,
+		localNodeID:       localNodeID,
+		remoteTree:        trie.NewTopicTree(nil),
+		remoteRegularTree: trie.NewTopicTree(nil),
+		sharedGroupTrees:  make(map[string]*trie.TopicTree),
+		nodeTopics:        make(map[string]map[string]struct{}),
+		localTopics:       make(map[string]int),
+		remoteEpochs:      make(map[string]uint64),
+		rpcClient:         rpcClient,
 	}
 }
 
@@ -55,11 +59,39 @@ func (cr *ClusterRouter) SetRemoteEpoch(remoteNodeID string, epoch uint64) {
 	cr.remoteEpochs[remoteNodeID] = epoch
 }
 
+func (cr *ClusterRouter) subscribeSharedLocked(group, topic, nodeID string) {
+	gt, ok := cr.sharedGroupTrees[group]
+	if !ok {
+		gt = trie.NewTopicTree(nil)
+		cr.sharedGroupTrees[group] = gt
+	}
+	gt.Subscribe(topic, nodeID, 1)
+}
+
+func (cr *ClusterRouter) unsubscribeSharedLocked(group, topic, nodeID string) {
+	if gt, ok := cr.sharedGroupTrees[group]; ok {
+		gt.Unsubscribe(topic, nodeID)
+	}
+}
+
+// HasSharedRoutes reports whether any shared subscription groups are registered locally or remotely.
+func (cr *ClusterRouter) HasSharedRoutes() bool {
+	cr.mu.RLock()
+	has := len(cr.sharedGroupTrees) > 0
+	cr.mu.RUnlock()
+	return has
+}
+
 // AddLocalTopic records a locally subscribed topic and bumps local epoch only on 0 -> 1 transition.
 func (cr *ClusterRouter) AddLocalTopic(topic string) bool {
 	cr.mu.Lock()
 	prev := cr.localTopics[topic]
 	cr.localTopics[topic] = prev + 1
+	if prev == 0 {
+		if group, _, isShared := trie.ParseSharedTopic(topic); isShared {
+			cr.subscribeSharedLocked(group, topic, cr.localNodeID)
+		}
+	}
 	cr.mu.Unlock()
 
 	if prev == 0 {
@@ -79,6 +111,9 @@ func (cr *ClusterRouter) RemoveLocalTopic(topic string) bool {
 	}
 	if count <= 1 {
 		delete(cr.localTopics, topic)
+		if group, _, isShared := trie.ParseSharedTopic(topic); isShared {
+			cr.unsubscribeSharedLocked(group, topic, cr.localNodeID)
+		}
 		cr.mu.Unlock()
 		cr.IncEpoch()
 		return true
@@ -104,6 +139,8 @@ func (cr *ClusterRouter) OnRemoteRouteSync(remoteNodeID, topic string, action by
 	if remoteNodeID == cr.localNodeID {
 		return
 	}
+	group, _, isShared := trie.ParseSharedTopic(topic)
+
 	cr.mu.Lock()
 	defer cr.mu.Unlock()
 
@@ -113,11 +150,21 @@ func (cr *ClusterRouter) OnRemoteRouteSync(remoteNodeID, topic string, action by
 		}
 		cr.nodeTopics[remoteNodeID][topic] = struct{}{}
 		cr.remoteTree.Subscribe(topic, remoteNodeID, 1)
+		if isShared {
+			cr.subscribeSharedLocked(group, topic, remoteNodeID)
+		} else {
+			cr.remoteRegularTree.Subscribe(topic, remoteNodeID, 1)
+		}
 	} else if action == 2 { // Remove
 		if tMap, exists := cr.nodeTopics[remoteNodeID]; exists {
 			delete(tMap, topic)
 		}
 		cr.remoteTree.Unsubscribe(topic, remoteNodeID)
+		if isShared {
+			cr.unsubscribeSharedLocked(group, topic, remoteNodeID)
+		} else {
+			cr.remoteRegularTree.Unsubscribe(topic, remoteNodeID)
+		}
 	}
 }
 
@@ -129,19 +176,60 @@ func (cr *ClusterRouter) SyncRouteSnapshot(remoteNodeID string, topics []string)
 	cr.mu.Lock()
 	defer cr.mu.Unlock()
 
-	// Clear old subscriptions for this node
-	if oldTopics, exists := cr.nodeTopics[remoteNodeID]; exists {
-		for t := range oldTopics {
-			cr.remoteTree.Unsubscribe(t, remoteNodeID)
-		}
-	}
-
 	newMap := make(map[string]struct{}, len(topics))
 	for _, t := range topics {
 		newMap[t] = struct{}{}
+	}
+
+	oldTopics := cr.nodeTopics[remoteNodeID]
+	for t := range oldTopics {
+		if _, keep := newMap[t]; keep {
+			continue
+		}
+		cr.remoteTree.Unsubscribe(t, remoteNodeID)
+		if group, _, isShared := trie.ParseSharedTopic(t); isShared {
+			cr.unsubscribeSharedLocked(group, t, remoteNodeID)
+		} else {
+			cr.remoteRegularTree.Unsubscribe(t, remoteNodeID)
+		}
+	}
+
+	for t := range newMap {
+		if oldTopics != nil {
+			if _, already := oldTopics[t]; already {
+				continue
+			}
+		}
 		cr.remoteTree.Subscribe(t, remoteNodeID, 1)
+		if group, _, isShared := trie.ParseSharedTopic(t); isShared {
+			cr.subscribeSharedLocked(group, t, remoteNodeID)
+		} else {
+			cr.remoteRegularTree.Subscribe(t, remoteNodeID, 1)
+		}
 	}
 	cr.nodeTopics[remoteNodeID] = newMap
+}
+
+// AppendRouteSnapshot adds additional snapshot topics for a remote node without clearing existing ones.
+func (cr *ClusterRouter) AppendRouteSnapshot(remoteNodeID string, topics []string) {
+	if remoteNodeID == cr.localNodeID || len(topics) == 0 {
+		return
+	}
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+
+	if cr.nodeTopics[remoteNodeID] == nil {
+		cr.nodeTopics[remoteNodeID] = make(map[string]struct{}, len(topics))
+	}
+	for _, t := range topics {
+		cr.nodeTopics[remoteNodeID][t] = struct{}{}
+		cr.remoteTree.Subscribe(t, remoteNodeID, 1)
+		if group, _, isShared := trie.ParseSharedTopic(t); isShared {
+			cr.subscribeSharedLocked(group, t, remoteNodeID)
+		} else {
+			cr.remoteRegularTree.Subscribe(t, remoteNodeID, 1)
+		}
+	}
 }
 
 // EvictNode cleans up all remote routes when a peer node goes offline or times out.
@@ -152,28 +240,140 @@ func (cr *ClusterRouter) EvictNode(remoteNodeID string) {
 	if topics, exists := cr.nodeTopics[remoteNodeID]; exists {
 		for t := range topics {
 			cr.remoteTree.Unsubscribe(t, remoteNodeID)
+			if group, _, isShared := trie.ParseSharedTopic(t); isShared {
+				cr.unsubscribeSharedLocked(group, t, remoteNodeID)
+			} else {
+				cr.remoteRegularTree.Unsubscribe(t, remoteNodeID)
+			}
 		}
 		delete(cr.nodeTopics, remoteNodeID)
 	}
 	delete(cr.remoteEpochs, remoteNodeID)
 }
 
+// ScopedClusterRPC is an optional extension of ClusterRPC for forwarding PublishPackets with
+// explicit shared-subscription group delivery scopes so $share groups deliver once cluster-wide.
+type ScopedClusterRPC interface {
+	ForwardPublishPacketScoped(targetNodeID string, pkt *protocol.PublishPacket, allowedSharedGroups []string) error
+}
+
 func (cr *ClusterRouter) matchTargetNodes(topic string) map[string]struct{} {
 	cr.mu.RLock()
-	matches := cr.remoteTree.Match(topic)
+	regMatches := cr.remoteRegularTree.Match(topic)
+	var sharedWinners []string
+	for _, gt := range cr.sharedGroupTrees {
+		if m := gt.Match(topic); len(m) > 0 {
+			sharedWinners = append(sharedWinners, m[0].ClientID)
+		}
+	}
 	cr.mu.RUnlock()
 
-	if len(matches) == 0 {
+	if len(regMatches) == 0 && len(sharedWinners) == 0 {
 		return nil
 	}
 
-	nodeSet := make(map[string]struct{}, len(matches))
-	for _, m := range matches {
+	nodeSet := make(map[string]struct{}, len(regMatches)+len(sharedWinners))
+	for _, m := range regMatches {
 		if m.ClientID != cr.localNodeID {
 			nodeSet[m.ClientID] = struct{}{}
 		}
 	}
+	for _, winner := range sharedWinners {
+		if winner != cr.localNodeID {
+			nodeSet[winner] = struct{}{}
+		}
+	}
 	return nodeSet
+}
+
+// RoutePublishToClusterScoped computes cluster-wide regular and shared-subscription routing for pkt,
+// forwards to selected remote nodes, and returns the set of local shared groups authorized to deliver
+// along with whether any shared group matched cluster-wide.
+func (cr *ClusterRouter) RoutePublishToClusterScoped(pkt *protocol.PublishPacket) (map[string]bool, bool) {
+	if pkt == nil {
+		return nil, false
+	}
+
+	cr.mu.RLock()
+	regMatches := cr.remoteRegularTree.Match(pkt.Topic)
+	hasShared := false
+	var localGroups map[string]bool
+	var remoteGroupTargets map[string][]string
+
+	if len(cr.sharedGroupTrees) > 0 {
+		for group, gt := range cr.sharedGroupTrees {
+			m := gt.Match(pkt.Topic)
+			if len(m) == 0 {
+				continue
+			}
+			hasShared = true
+			winner := m[0].ClientID
+			if winner == cr.localNodeID {
+				if localGroups == nil {
+					localGroups = make(map[string]bool)
+				}
+				localGroups[group] = true
+			} else {
+				if remoteGroupTargets == nil {
+					remoteGroupTargets = make(map[string][]string)
+				}
+				remoteGroupTargets[winner] = append(remoteGroupTargets[winner], group)
+			}
+		}
+	}
+	cr.mu.RUnlock()
+
+	if cr.rpcClient == nil {
+		return localGroups, hasShared
+	}
+
+	if !hasShared {
+		if len(regMatches) == 0 {
+			return nil, false
+		}
+		extRPC, hasExt := cr.rpcClient.(ExtendedClusterRPC)
+		for _, m := range regMatches {
+			if m.ClientID == cr.localNodeID {
+				continue
+			}
+			if hasExt {
+				_ = extRPC.ForwardPublishPacket(m.ClientID, pkt)
+			} else {
+				_ = cr.rpcClient.ForwardPublish(m.ClientID, pkt.Topic, pkt.QoS, pkt.Payload)
+			}
+		}
+		return nil, false
+	}
+
+	// Merge regular remote nodes and shared-group winning remote nodes.
+	allTargets := make(map[string][]string, len(regMatches)+len(remoteGroupTargets))
+	for _, m := range regMatches {
+		if m.ClientID != cr.localNodeID {
+			if _, exists := allTargets[m.ClientID]; !exists {
+				allTargets[m.ClientID] = nil
+			}
+		}
+	}
+	for nodeID, groups := range remoteGroupTargets {
+		allTargets[nodeID] = groups
+	}
+
+	if len(allTargets) == 0 {
+		return localGroups, true
+	}
+
+	scopedRPC, hasScoped := cr.rpcClient.(ScopedClusterRPC)
+	extRPC, hasExt := cr.rpcClient.(ExtendedClusterRPC)
+	for nodeID, groups := range allTargets {
+		if hasScoped {
+			_ = scopedRPC.ForwardPublishPacketScoped(nodeID, pkt, groups)
+		} else if hasExt {
+			_ = extRPC.ForwardPublishPacket(nodeID, pkt)
+		} else {
+			_ = cr.rpcClient.ForwardPublish(nodeID, pkt.Topic, pkt.QoS, pkt.Payload)
+		}
+	}
+	return localGroups, true
 }
 
 // RouteToCluster finds all remote broker nodes that have subscribers matching the topic,

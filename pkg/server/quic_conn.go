@@ -41,15 +41,17 @@ func (q *quicClientConn) Write(b []byte) (int, error) {
 }
 
 func (q *quicClientConn) WriteAndClose(b []byte) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.closed.Load() {
-		return net.ErrClosed
+	if q.closed.CompareAndSwap(false, true) {
+		q.cancel()
+		q.mu.Lock()
+		if len(b) > 0 {
+			_, _ = q.stream.Write(b)
+		}
+		_ = q.stream.Close()
+		q.mu.Unlock()
+		return q.sess.CloseWithError(0, "client disconnected")
 	}
-	_, _ = q.stream.Write(b)
-	q.cancel()
-	q.closed.Store(true)
-	return q.stream.Close()
+	return net.ErrClosed
 }
 
 // Close terminates the stream and signals cancellation to reading goroutines.

@@ -43,7 +43,7 @@ func (s *Server) GetOverview() OverviewStats {
 
 	return OverviewStats{
 		NodeName:          nodeName,
-		Version:           "1.0.0",
+		Version:           BuildVersion,
 		UptimeSeconds:     uptimeSec,
 		ActiveConnections: activeTotal,
 		TCPConnections:    tcpConns,
@@ -68,6 +68,24 @@ func (s *Server) GetOverview() OverviewStats {
 	}
 }
 
+func paginateBounds(page, limit, total int) (int, int, bool) {
+	if page <= 0 {
+		page = 1
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	start := (page - 1) * limit
+	if start >= total {
+		return 0, 0, false
+	}
+	end := start + limit
+	if end > total {
+		end = total
+	}
+	return start, end, true
+}
+
 // GetClients returns a paginated and filtered list of active client connections.
 func (s *Server) GetClients(page, limit int, query string) ([]ClientSummary, int) {
 	var all []ClientSummary
@@ -90,10 +108,10 @@ func (s *Server) GetClients(page, limit int, query string) ([]ClientSummary, int
 		if entry.ctx != nil {
 			username = entry.ctx.Username
 			transport = entry.ctx.Transport
-			if entry.ctx.ProtocolLevel == protocol.V50 {
+			if entry.ctx.GetProtocolLevel() == protocol.V50 {
 				proto = "MQTT 5.0"
 			}
-			keepAlive = int(entry.ctx.KeepAlive.Seconds())
+			keepAlive = int(entry.ctx.GetKeepAlive().Seconds())
 			if entry.ctx.Session != nil {
 				connectedAt = entry.ctx.Session.ConnectedAt
 				cleanSession = entry.ctx.Session.CleanSession
@@ -137,13 +155,9 @@ func (s *Server) GetClients(page, limit int, query string) ([]ClientSummary, int
 	})
 
 	total := len(all)
-	start := (page - 1) * limit
-	if start >= total {
+	start, end, ok := paginateBounds(page, limit, total)
+	if !ok {
 		return []ClientSummary{}, total
-	}
-	end := start + limit
-	if end > total {
-		end = total
 	}
 
 	return all[start:end], total
@@ -190,14 +204,15 @@ func (s *Server) GetClientDetail(clientID string) (*ClientDetail, bool) {
 	willTopic := ""
 	isTLS := false
 	certCN := ""
+	var certSANs []string
 
 	if entry.ctx != nil {
 		username = entry.ctx.Username
 		transport = entry.ctx.Transport
-		if entry.ctx.ProtocolLevel == protocol.V50 {
+		if entry.ctx.GetProtocolLevel() == protocol.V50 {
 			proto = "MQTT 5.0"
 		}
-		keepAlive = int(entry.ctx.KeepAlive.Seconds())
+		keepAlive = int(entry.ctx.GetKeepAlive().Seconds())
 		willTopic = entry.ctx.WillTopic
 		if entry.ctx.Session != nil {
 			connectedAt = entry.ctx.Session.ConnectedAt
@@ -207,7 +222,7 @@ func (s *Server) GetClientDetail(clientID string) (*ClientDetail, bool) {
 			}
 		}
 		isTLS = entry.ctx.IsTLS
-		certCN = entry.ctx.ClientCertCN
+		certCN, certSANs = entry.ctx.GetCertIdentity()
 	}
 
 	remoteAddr := ""
@@ -227,10 +242,11 @@ func (s *Server) GetClientDetail(clientID string) (*ClientDetail, bool) {
 			CleanSession:  cleanSession,
 			Subscriptions: len(subs),
 		},
-		Subscriptions: subs,
-		WillTopic:     willTopic,
-		IsTLS:         isTLS,
-		ClientCertCN:  certCN,
+		Subscriptions:  subs,
+		WillTopic:      willTopic,
+		IsTLS:          isTLS,
+		ClientCertCN:   certCN,
+		ClientCertSANs: certSANs,
 	}, true
 }
 
@@ -276,13 +292,9 @@ func (s *Server) GetSubscriptions(page, limit int, query string) ([]Subscription
 	})
 
 	total := len(all)
-	start := (page - 1) * limit
-	if start >= total {
+	start, end, ok := paginateBounds(page, limit, total)
+	if !ok {
 		return []SubscriptionSummary{}, total
-	}
-	end := start + limit
-	if end > total {
-		end = total
 	}
 
 	return all[start:end], total
@@ -299,9 +311,12 @@ func (s *Server) UnsubscribeClient(clientID, topic string) error {
 		return fmt.Errorf("client %q is not subscribed to %q", clientID, topic)
 	}
 	sess.RemoveSubscription(topic)
-	s.router.Unsubscribe(topic, clientID)
+	s.unsubscribeLocalRouter(topic, clientID)
 	if !sess.CleanSession {
+		mu := s.clientLock(clientID)
+		mu.Lock()
 		s.persistSession(sess)
+		mu.Unlock()
 	}
 	if s.clusterMesh != nil {
 		_ = s.clusterMesh.BroadcastRoute("", topic, 2)
@@ -337,11 +352,14 @@ func (s *Server) GetRetainedMessages() ([]RetainedSummary, error) {
 // DeleteRetainedMessage deletes a retained message for a given topic.
 func (s *Server) DeleteRetainedMessage(topic string) error {
 	err := s.store.DeleteRetained(topic)
-	if err == nil && s.clusterMesh != nil {
-		_ = s.clusterMesh.BroadcastRetained(&protocol.PublishPacket{
-			Topic:  topic,
-			Retain: true,
-		}, true)
+	if err == nil {
+		s.updateRetainedMetric()
+		if s.clusterMesh != nil {
+			_ = s.clusterMesh.BroadcastRetained(&protocol.PublishPacket{
+				Topic:  topic,
+				Retain: true,
+			}, true)
+		}
 	}
 	return err
 }
@@ -404,17 +422,20 @@ func (s *Server) PublishMessage(topic string, qos byte, retain bool, payload []b
 				_ = s.clusterMesh.BroadcastRetained(pkt, false)
 			}
 		}
+		s.updateRetainedMetric()
 	}
 
 	if s.pipeline != nil {
 		s.pipeline.IngestDirect(internalPublisherID, topic, payload, qos)
 	}
 
+	var localSharedGroups map[string]bool
+	var hasShared bool
 	if s.clusterRouter != nil {
-		_ = s.clusterRouter.RoutePublishToCluster(pkt)
+		localSharedGroups, hasShared = s.clusterRouter.RoutePublishToClusterScoped(pkt)
 	}
 
-	s.dispatchPublish(pkt, internalPublisherID)
+	s.dispatchPublishScoped(pkt, internalPublisherID, false, hasShared, localSharedGroups)
 	s.metrics.IncMsgReceived(qos)
 	s.metrics.AddBytesReceived(len(payload))
 	return nil

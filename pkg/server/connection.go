@@ -80,10 +80,17 @@ type ConnContext struct {
 	AssignedClientID     bool
 	SessionExpirySeconds uint32
 	IsTLS                bool
-	ClientCertCN         string // Extracted from client certificate in mTLS
-	Transport            string // "tcp", "tls", "ws", or "quic"
+	ClientCertCN         string   // Extracted from client certificate in mTLS
+	ClientCertSANs       []string // Extracted DNS/URI SANs from client certificate in mTLS
+	Transport            string   // "tcp", "tls", "ws", or "quic"
 	ConnectedAt          time.Time
 	MaxPacketSize        uint32 // MQTT 5.0 Maximum Packet Size (0 = unlimited)
+	SessionGen           uint64 // Connection generation token matching Session.Generation
+
+	protocolLevel atomic.Uint32
+	keepAliveNano atomic.Int64
+	maxPacketSize atomic.Uint32
+	cleanDisc     atomic.Bool
 
 	evicted            atomic.Bool
 	connCounted        atomic.Bool
@@ -97,6 +104,7 @@ type ConnContext struct {
 	AuthMethod           string
 	ClientReceiveMax     uint16
 	InitialSessionExpiry uint32
+	pendingConnect       *protocol.ConnectPacket
 	InboundQoS2Count     atomic.Int32
 	inboundQoS2          map[uint16]struct{}
 }
@@ -110,8 +118,100 @@ func NewConnContext() *ConnContext {
 		Transport:     "tcp",
 		TopicAliases:  make(map[uint16]string),
 	}
+	ctx.protocolLevel.Store(uint32(protocol.V311))
 	ctx.lastActiveNano.Store(now.UnixNano())
 	return ctx
+}
+
+// GetProtocolLevel returns the MQTT protocol version thread-safely.
+func (c *ConnContext) GetProtocolLevel() byte {
+	return byte(c.protocolLevel.Load())
+}
+
+// SetProtocolLevel updates the MQTT protocol version thread-safely.
+func (c *ConnContext) SetProtocolLevel(level byte) {
+	c.protocolLevel.Store(uint32(level))
+	c.mu.Lock()
+	c.ProtocolLevel = level
+	c.mu.Unlock()
+}
+
+// GetKeepAlive returns the negotiated keepalive duration thread-safely.
+func (c *ConnContext) GetKeepAlive() time.Duration {
+	return time.Duration(c.keepAliveNano.Load())
+}
+
+// SetKeepAlive updates the negotiated keepalive duration thread-safely.
+func (c *ConnContext) SetKeepAlive(d time.Duration) {
+	c.keepAliveNano.Store(int64(d))
+	c.mu.Lock()
+	c.KeepAlive = d
+	c.mu.Unlock()
+}
+
+// GetMaxPacketSize returns the client's Maximum Packet Size thread-safely.
+func (c *ConnContext) GetMaxPacketSize() uint32 {
+	return c.maxPacketSize.Load()
+}
+
+// SetMaxPacketSize updates the client's Maximum Packet Size thread-safely.
+func (c *ConnContext) SetMaxPacketSize(sz uint32) {
+	c.maxPacketSize.Store(sz)
+	c.mu.Lock()
+	c.MaxPacketSize = sz
+	c.mu.Unlock()
+}
+
+// IsCleanDisconnect reports whether the client sent a normal DISCONNECT.
+func (c *ConnContext) IsCleanDisconnect() bool {
+	return c.cleanDisc.Load()
+}
+
+// SetCleanDisconnect marks whether the client disconnected cleanly.
+func (c *ConnContext) SetCleanDisconnect(v bool) {
+	c.cleanDisc.Store(v)
+	c.mu.Lock()
+	c.CleanDisconnect = v
+	c.mu.Unlock()
+}
+
+// SetCertIdentity records the peer certificate CN and SANs under the connection mutex.
+func (c *ConnContext) SetCertIdentity(cn string, sans []string) {
+	c.mu.Lock()
+	c.ClientCertCN = cn
+	if len(sans) > 0 {
+		c.ClientCertSANs = append([]string(nil), sans...)
+	} else {
+		c.ClientCertSANs = nil
+	}
+	c.mu.Unlock()
+}
+
+// GetCertIdentity returns a copy of the peer certificate CN and SANs.
+func (c *ConnContext) GetCertIdentity() (string, []string) {
+	c.mu.Lock()
+	cn := c.ClientCertCN
+	var sans []string
+	if len(c.ClientCertSANs) > 0 {
+		sans = append([]string(nil), c.ClientCertSANs...)
+	}
+	c.mu.Unlock()
+	return cn, sans
+}
+
+// SetPendingConnect stores the initial CONNECT packet during pre-CONNACK Enhanced AUTH.
+func (c *ConnContext) SetPendingConnect(p *protocol.ConnectPacket) {
+	c.mu.Lock()
+	c.pendingConnect = p
+	c.mu.Unlock()
+}
+
+// GetPendingConnect retrieves the stashed CONNECT packet during pre-CONNACK Enhanced AUTH.
+func (c *ConnContext) GetPendingConnect() *protocol.ConnectPacket {
+	c.mu.Lock()
+	p := c.pendingConnect
+	c.mu.Unlock()
+	return p
 }
 
 // Touch updates the last-active timestamp lock-free.

@@ -49,8 +49,9 @@ type ClientDetail struct {
 	ClientSummary
 	Subscriptions []string `json:"subscriptions"`
 	WillTopic     string   `json:"will_topic,omitempty"`
-	IsTLS         bool     `json:"is_tls"`
-	ClientCertCN  string   `json:"client_cert_cn,omitempty"`
+	IsTLS          bool     `json:"is_tls"`
+	ClientCertCN   string   `json:"client_cert_cn,omitempty"`
+	ClientCertSANs []string `json:"client_cert_sans,omitempty"`
 }
 
 // SubscriptionSummary represents a topic subscription across the broker.

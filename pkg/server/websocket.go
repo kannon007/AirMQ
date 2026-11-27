@@ -12,6 +12,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"mqtt/pkg/metrics"
 	"mqtt/pkg/protocol"
 )
 
@@ -25,14 +26,20 @@ type WSConfig struct {
 
 // wsClientConn wraps a *websocket.Conn to implement ClientConn thread-safely.
 type wsClientConn struct {
-	conn *websocket.Conn
-	mu   sync.Mutex
-	addr net.Addr
+	conn         *websocket.Conn
+	mu           sync.Mutex
+	addr         net.Addr
+	writeTimeout time.Duration
 }
 
 func (w *wsClientConn) Write(b []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	wt := w.writeTimeout
+	if wt <= 0 {
+		wt = defaultWriteTimeout
+	}
+	_ = w.conn.SetWriteDeadline(time.Now().Add(wt))
 	err := w.conn.WriteMessage(websocket.BinaryMessage, b)
 	if err != nil {
 		return 0, err
@@ -43,7 +50,10 @@ func (w *wsClientConn) Write(b []byte) (int, error) {
 func (w *wsClientConn) WriteAndClose(b []byte) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	_ = w.conn.WriteMessage(websocket.BinaryMessage, b)
+	_ = w.conn.SetWriteDeadline(time.Now().Add(takeoverWriteTimeout))
+	if len(b) > 0 {
+		_ = w.conn.WriteMessage(websocket.BinaryMessage, b)
+	}
 	return w.conn.Close()
 }
 
@@ -142,6 +152,8 @@ func (s *Server) StartWS(cfg WSConfig) (*WSServer, error) {
 		mux.HandleFunc("/", handler)
 	}
 	mux.Handle("/metrics", s.metrics.Handler())
+	mux.Handle("/healthz", metrics.LivenessHandler())
+	mux.Handle("/readyz", metrics.ReadinessHandler(s.isReady))
 
 	httpSrv := &http.Server{
 		Handler: mux,
@@ -192,6 +204,13 @@ func (ws *WSServer) Stop(ctx context.Context) error {
 }
 
 func (ws *WSServer) serveWSConn(c *websocket.Conn) {
+	if !ws.server.allowNewConn() {
+		ws.server.metrics.IncRateLimitDropped("conn")
+		ws.server.metrics.IncConnect("rejected")
+		_ = c.Close()
+		return
+	}
+
 	ws.wg.Add(1)
 	defer ws.wg.Done()
 
@@ -200,8 +219,9 @@ func (ws *WSServer) serveWSConn(c *websocket.Conn) {
 	ws.server.metrics.IncConnActive("ws")
 	ctx.connCounted.Store(true)
 	clientConn := &wsClientConn{
-		conn: c,
-		addr: c.UnderlyingConn().RemoteAddr(),
+		conn:         c,
+		addr:         c.UnderlyingConn().RemoteAddr(),
+		writeTimeout: ws.server.getWriteTimeout(),
 	}
 	ws.activeConns.Store(clientConn, struct{}{})
 
@@ -210,6 +230,12 @@ func (ws *WSServer) serveWSConn(c *websocket.Conn) {
 		ws.activeConns.Delete(clientConn)
 		ws.server.closeClient(ctx, clientConn.RemoteAddr().String(), connErr)
 		_ = clientConn.Close()
+	}()
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[WS] Recovered from panic for client %s (%s): %v", ctx.ClientID, clientConn.RemoteAddr(), r)
+			connErr = fmt.Errorf("panic: %v", r)
+		}
 	}()
 
 	hsTimeout := ws.getHandshakeTimeout()
@@ -224,10 +250,11 @@ func (ws *WSServer) serveWSConn(c *websocket.Conn) {
 		maxIn := ws.server.maxInboundSize(ctx)
 		c.SetReadLimit(int64(maxIn))
 
+		keepAlive := ctx.GetKeepAlive()
 		if !ctx.IsAuthed() {
 			_ = c.SetReadDeadline(time.Now().Add(hsTimeout))
-		} else if ctx.KeepAlive > 0 {
-			timeout := (ctx.KeepAlive * 3) / 2
+		} else if keepAlive > 0 {
+			timeout := (keepAlive * 3) / 2
 			_ = c.SetReadDeadline(time.Now().Add(timeout))
 		} else {
 			_ = c.SetReadDeadline(time.Time{})
@@ -255,7 +282,7 @@ func (ws *WSServer) serveWSConn(c *websocket.Conn) {
 		offset := 0
 		for offset < len(readBuf) {
 			curMaxIn := ws.server.maxInboundSize(ctx)
-			pkt, consumed, err := protocol.DecodePacketLimit(readBuf[offset:], curMaxIn, ctx.ProtocolLevel)
+			pkt, consumed, err := protocol.DecodePacketLimit(readBuf[offset:], curMaxIn, ctx.GetProtocolLevel())
 			if err != nil {
 				log.Printf("WS client %s packet decode error: %v", ctx.ClientID, err)
 				return

@@ -68,12 +68,12 @@ func NewQUICListener(cfg QUICConfig) (*QUICListener, error) {
 	if cfg.TLSConfig != nil {
 		tlsCfg = cfg.TLSConfig.Clone()
 	} else if cfg.CertFile != "" && cfg.KeyFile != "" {
-		cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+		reloader, err := newCertReloader(cfg.CertFile, cfg.KeyFile)
 		if err != nil {
 			return nil, fmt.Errorf("quic: failed to load TLS certificate: %w", err)
 		}
 		tlsCfg = &tls.Config{
-			Certificates: []tls.Certificate{cert},
+			GetCertificate: reloader.getCertificate,
 		}
 	} else {
 		// Ephemeral in-memory TLS 1.3 certificate for testing / dev mode
@@ -211,6 +211,15 @@ func (ql *QUICListener) acceptLoop() {
 }
 
 func (ql *QUICListener) handleConnection(sess *quic.Conn) {
+	if srv, ok := ql.dispatcher.(*Server); ok {
+		if !srv.allowNewConn() {
+			srv.metrics.IncRateLimitDropped("conn")
+			srv.metrics.IncConnect("rejected")
+			_ = sess.CloseWithError(0, "max connections exceeded")
+			return
+		}
+	}
+
 	ql.activeConns.Store(sess, struct{}{})
 	defer ql.activeConns.Delete(sess)
 
@@ -219,6 +228,10 @@ func (ql *QUICListener) handleConnection(sess *quic.Conn) {
 	// In Multi-Stream mode: additional streams (e.g. data streams) share the same connection context.
 	connCtx := NewConnContext()
 	connCtx.Transport = "quic"
+	connCtx.IsTLS = true
+	if cn, sans := extractCertIdentity(sess.ConnectionState().TLS.PeerCertificates); cn != "" || len(sans) > 0 {
+		connCtx.SetCertIdentity(cn, sans)
+	}
 	if srv, ok := ql.dispatcher.(*Server); ok {
 		srv.metrics.IncConnActive("quic")
 		connCtx.connCounted.Store(true)
@@ -269,6 +282,13 @@ func (ql *QUICListener) handleConnection(sess *quic.Conn) {
 				ql.handleStream(c, ctx)
 			}(mainConn, connCtx)
 		} else {
+			// Reject secondary streams until Control Stream completes MQTT CONNECT authentication
+			if !connCtx.IsAuthed() {
+				stream.CancelRead(0)
+				stream.CancelWrite(0)
+				_ = stream.Close()
+				continue
+			}
 			// Stream 1..N: Data Streams sharing existing session context
 			streamConn := NewQUICClientConn(sess, stream)
 			streamWG.Add(1)
@@ -285,6 +305,12 @@ func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContex
 		clientConn.mu.Lock()
 		_ = clientConn.Stream().Close()
 		clientConn.mu.Unlock()
+	}()
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[QUIC] Recovered from panic on stream from %s: %v", clientConn.RemoteAddr(), r)
+			_ = clientConn.Close()
+		}
 	}()
 
 	bufPtr := quicBufferPool.Get().(*[]byte)
@@ -303,10 +329,11 @@ func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContex
 		default:
 		}
 
+		keepAlive := ctx.GetKeepAlive()
 		if !ctx.IsAuthed() {
 			_ = clientConn.Stream().SetReadDeadline(time.Now().Add(hsTimeout))
-		} else if ctx.KeepAlive > 0 {
-			timeout := (ctx.KeepAlive * 3) / 2
+		} else if keepAlive > 0 {
+			timeout := (keepAlive * 3) / 2
 			_ = clientConn.Stream().SetReadDeadline(time.Now().Add(timeout))
 		} else {
 			_ = clientConn.Stream().SetReadDeadline(time.Time{})
@@ -335,7 +362,7 @@ func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContex
 		offset := 0
 		for offset < len(readBuf) {
 			curMaxIn := ql.maxInboundSize(ctx)
-			pkt, consumed, err := protocol.DecodePacketLimit(readBuf[offset:], curMaxIn, ctx.ProtocolLevel)
+			pkt, consumed, err := protocol.DecodePacketLimit(readBuf[offset:], curMaxIn, ctx.GetProtocolLevel())
 			if err != nil {
 				log.Printf("[QUIC] Packet decode error from %s: %v", clientConn.RemoteAddr(), err)
 				_ = clientConn.Close()

@@ -15,7 +15,95 @@ import (
 	"mqtt/pkg/protocol"
 )
 
-const defaultHandshakeTimeout = 10 * time.Second
+const (
+	defaultHandshakeTimeout = 10 * time.Second
+	defaultWriteTimeout     = 5 * time.Second
+	takeoverWriteTimeout    = 2 * time.Second
+)
+
+type certReloader struct {
+	certFile    string
+	keyFile     string
+	mu          sync.RWMutex
+	cert        *tls.Certificate
+	certModTime time.Time
+	keyModTime  time.Time
+}
+
+func newCertReloader(certFile, keyFile string) (*certReloader, error) {
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, err
+	}
+	var cMod, kMod time.Time
+	if info, err := os.Stat(certFile); err == nil {
+		cMod = info.ModTime()
+	}
+	if info, err := os.Stat(keyFile); err == nil {
+		kMod = info.ModTime()
+	}
+	return &certReloader{
+		certFile:    certFile,
+		keyFile:     keyFile,
+		cert:        &cert,
+		certModTime: cMod,
+		keyModTime:  kMod,
+	}, nil
+}
+
+func (r *certReloader) getCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	var cMod, kMod time.Time
+	if info, err := os.Stat(r.certFile); err == nil {
+		cMod = info.ModTime()
+	}
+	if info, err := os.Stat(r.keyFile); err == nil {
+		kMod = info.ModTime()
+	}
+
+	r.mu.RLock()
+	cached := r.cert
+	unchanged := cached != nil && cMod.Equal(r.certModTime) && kMod.Equal(r.keyModTime)
+	r.mu.RUnlock()
+	if unchanged {
+		return cached, nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cert != nil && cMod.Equal(r.certModTime) && kMod.Equal(r.keyModTime) {
+		return r.cert, nil
+	}
+	cert, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	if err != nil {
+		if r.cert != nil {
+			log.Printf("[TLS] Failed to hot-reload certificate (%s), keeping previous cert: %v", r.certFile, err)
+			return r.cert, nil
+		}
+		return nil, err
+	}
+	r.cert = &cert
+	r.certModTime = cMod
+	r.keyModTime = kMod
+	return r.cert, nil
+}
+
+func extractCertIdentity(certs []*x509.Certificate) (cn string, sans []string) {
+	if len(certs) == 0 || certs[0] == nil {
+		return "", nil
+	}
+	leaf := certs[0]
+	cn = leaf.Subject.CommonName
+	if len(leaf.DNSNames) > 0 || len(leaf.URIs) > 0 {
+		sans = make([]string, 0, len(leaf.DNSNames)+len(leaf.URIs))
+		sans = append(sans, leaf.DNSNames...)
+		for _, u := range leaf.URIs {
+			if u != nil {
+				sans = append(sans, u.String())
+			}
+		}
+	}
+	return cn, sans
+}
 
 // TLSConfig defines the TLS server parameters.
 type TLSConfig struct {
@@ -28,20 +116,29 @@ type TLSConfig struct {
 
 // tlsClientConn wraps a net.Conn (such as *tls.Conn) to implement ClientConn thread-safely.
 type tlsClientConn struct {
-	conn net.Conn
-	mu   sync.Mutex
+	conn         net.Conn
+	mu           sync.Mutex
+	writeTimeout time.Duration
 }
 
 func (t *tlsClientConn) Write(b []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	wt := t.writeTimeout
+	if wt <= 0 {
+		wt = defaultWriteTimeout
+	}
+	_ = t.conn.SetWriteDeadline(time.Now().Add(wt))
 	return t.conn.Write(b)
 }
 
 func (t *tlsClientConn) WriteAndClose(b []byte) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	_, _ = t.conn.Write(b)
+	_ = t.conn.SetWriteDeadline(time.Now().Add(takeoverWriteTimeout))
+	if len(b) > 0 {
+		_, _ = t.conn.Write(b)
+	}
 	return t.conn.Close()
 }
 
@@ -92,15 +189,15 @@ func (l *tlsTransportListener) Stop(_ context.Context) error {
 
 // StartTLS initializes and starts the TLS listener using file paths.
 func (s *Server) StartTLS(cfg TLSConfig) (*TLSServer, error) {
-	cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+	reloader, err := newCertReloader(cfg.CertFile, cfg.KeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load TLS key pair: %w", err)
 	}
 
 	tlsCfg := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-		NextProtos:   []string{"mqtt"},
+		GetCertificate: reloader.getCertificate,
+		MinVersion:     tls.VersionTLS12,
+		NextProtos:     []string{"mqtt"},
 	}
 
 	if cfg.ClientCAFile != "" {
@@ -201,6 +298,13 @@ func (ts *TLSServer) serve() {
 }
 
 func (ts *TLSServer) handleConn(rawConn net.Conn) {
+	if !ts.server.allowNewConn() {
+		ts.server.metrics.IncRateLimitDropped("conn")
+		ts.server.metrics.IncConnect("rejected")
+		_ = rawConn.Close()
+		return
+	}
+
 	tlsConn, ok := rawConn.(*tls.Conn)
 	if !ok {
 		_ = rawConn.Close()
@@ -224,13 +328,16 @@ func (ts *TLSServer) handleConn(rawConn net.Conn) {
 	ts.server.metrics.IncConnActive("tls")
 	ctx.connCounted.Store(true)
 
-	// Extract mTLS client certificate Subject Common Name if available
+	// Extract mTLS client certificate Subject Common Name and SANs if available
 	state := tlsConn.ConnectionState()
-	if len(state.PeerCertificates) > 0 {
-		ctx.ClientCertCN = state.PeerCertificates[0].Subject.CommonName
+	if cn, sans := extractCertIdentity(state.PeerCertificates); cn != "" || len(sans) > 0 {
+		ctx.SetCertIdentity(cn, sans)
 	}
 
-	clientConn := &tlsClientConn{conn: rawConn}
+	clientConn := &tlsClientConn{
+		conn:         rawConn,
+		writeTimeout: ts.server.getWriteTimeout(),
+	}
 	ts.activeConns.Store(clientConn, struct{}{})
 
 	var connErr error
@@ -238,6 +345,12 @@ func (ts *TLSServer) handleConn(rawConn net.Conn) {
 		ts.activeConns.Delete(clientConn)
 		ts.server.closeClient(ctx, rawConn.RemoteAddr().String(), connErr)
 		_ = clientConn.Close()
+	}()
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[TLS] Recovered from panic for client %s (%s): %v", ctx.ClientID, rawConn.RemoteAddr(), r)
+			connErr = fmt.Errorf("panic: %v", r)
+		}
 	}()
 
 	buf := make([]byte, 64*1024)
@@ -250,10 +363,11 @@ func (ts *TLSServer) handleConn(rawConn net.Conn) {
 		default:
 		}
 
+		keepAlive := ctx.GetKeepAlive()
 		if !ctx.IsAuthed() {
 			_ = rawConn.SetReadDeadline(time.Now().Add(hsTimeout))
-		} else if ctx.KeepAlive > 0 {
-			timeout := (ctx.KeepAlive * 3) / 2
+		} else if keepAlive > 0 {
+			timeout := (keepAlive * 3) / 2
 			_ = rawConn.SetReadDeadline(time.Now().Add(timeout))
 		} else {
 			_ = rawConn.SetReadDeadline(time.Time{})
@@ -276,7 +390,7 @@ func (ts *TLSServer) handleConn(rawConn net.Conn) {
 		offset := 0
 		for offset < len(readBuf) {
 			maxIn := ts.server.maxInboundSize(ctx)
-			pkt, consumed, err := protocol.DecodePacketLimit(readBuf[offset:], maxIn, ctx.ProtocolLevel)
+			pkt, consumed, err := protocol.DecodePacketLimit(readBuf[offset:], maxIn, ctx.GetProtocolLevel())
 			if err != nil {
 				log.Printf("TLS client %s packet decode error: %v", ctx.ClientID, err)
 				return

@@ -33,8 +33,12 @@ const (
 	MsgPeerList      byte = 7  // Full directory response of known active peers (PEX)
 	MsgPeerLeave     byte = 8  // Graceful departure notification
 	MsgRouteSyncReq  byte = 9  // Request peer to resend full route snapshot
-	MsgRetainSync    byte = 10 // Cross-node retained message replication
-	MsgForwardPubV5  byte = 11 // Cross-node MQTT 5.0 PUBLISH forwarding with properties
+	MsgRetainSync       byte = 10 // Cross-node retained message replication
+	MsgForwardPubV5     byte = 11 // Cross-node MQTT 5.0 PUBLISH forwarding with properties
+	MsgClientKick       byte = 12 // Cross-node ClientID takeover kick notification
+	MsgRetainedSnapshot byte = 13 // Full retained message snapshot on peer handshake
+	MsgRouteSnapshotCont byte = 14 // Continuation chunk for large route snapshots
+	MsgForwardPubScoped byte = 15 // Cross-node MQTT 5.0 PUBLISH with explicit shared-group delivery scope
 )
 
 // NodeInfo contains information about a peer broker in the cluster.
