@@ -9,8 +9,8 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"mqtt/pkg/protocol"
-	"mqtt/pkg/trie"
+	"github.com/kannon007/AirMQ/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/trie"
 )
 
 // StaticUser defines a static user credential entry for StaticAuthHook.

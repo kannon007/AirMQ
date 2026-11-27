@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 type Config struct {

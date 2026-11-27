@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"mqtt/pkg/metrics"
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/metrics"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 type mockServer struct {

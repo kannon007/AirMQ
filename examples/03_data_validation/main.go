@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"mqtt/core"
+	"github.com/kannon007/AirMQ/core"
 )
 
 // TelemetryPayload 定义严格的业务数据结构规范
@@ -90,10 +91,18 @@ func (h *DataValidatorHook) OnPublish(ctx *core.ClientContext, pkt *core.Publish
 func main() {
 	validator := &DataValidatorHook{}
 
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Fatalf("分配空闲端口失败: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
 	// 1. 初始化纯 core Broker 并装配数据校验器
 	broker, err := core.NewBroker(
-		core.WithTCP(":1885"),
+		core.WithTCP(addr),
 		core.WithMemoryStore(),
+		core.WithMulticore(false),
 		core.WithHook(validator), // 挂载数据校验 Hook
 	)
 	if err != nil {
@@ -112,10 +121,18 @@ func main() {
 	defer unsub()
 
 	go func() {
-		log.Println("MQTT Broker (带数据格式与字段校验) 正在运行在 :1885")
+		log.Printf("MQTT Broker (带数据格式与字段校验) 正在运行在 %s", addr)
 		_ = broker.Start()
 	}()
-	time.Sleep(100 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		c, dErr := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if dErr == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 
 	// -------------------------------------------------------------------------
 	// 测试用例 1: 发送完全合规的 JSON 数据 -> 预期: 校验通过，业务后端成功接收

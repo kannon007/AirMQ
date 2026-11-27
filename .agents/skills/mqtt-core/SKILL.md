@@ -2,14 +2,14 @@
 name: mqtt-core
 description: >-
   Guide AI agents and developers on how to embed, configure, and extend the pure Go
-  high-performance MQTT broker core (`mqtt/core`). Activate this skill when the user asks
+  high-performance MQTT broker core (`github.com/kannon007/AirMQ/core`). Activate this skill when the user asks
   how to import `core`, build custom authentication, create self-contained processors (Match/Process),
   validate JSON/Binary payloads, stream data to Kafka/external sinks, or benchmark broker performance.
 ---
 
 # AirMQ Core 开发者与 AI 协同实战指南 (AI-Native Skill & Handbook)
 
-本文档是 `AirMQ (mqtt/core)` 的核心使用手册，采用 **AI Skill 与人类使用文档深度融合** 的组织范式。既作为人类开发者的架构规范与实操手册，也作为 AI 编程助手直接激活并严格遵循的行动准则。
+本文档是 `AirMQ (github.com/kannon007/AirMQ/core)` 的核心使用手册，采用 **AI Skill 与人类使用文档深度融合** 的组织范式。既作为人类开发者的架构规范与实操手册，也作为 AI 编程助手直接激活并严格遵循的行动准则。
 
 ---
 
@@ -18,7 +18,7 @@ description: >-
 在指导或编写基于 `core` 的代码时，必须牢记以下三大核心架构定律：
 
 1. **纯 Go 无头分层解耦，`core` 纯净独立**：
-   - `core` 是纯 Go (`CGO_ENABLED=0`) 实现的独立嵌入式内核（`import "mqtt/core"`），无任何 Web 前端或外部控制面依赖；
+   - `core` 是纯 Go (`CGO_ENABLED=0`) 实现的独立嵌入式内核（`import "github.com/kannon007/AirMQ/core"`），无任何 Web 前端或外部控制面依赖；
    - 任何第三方应用或微服务均可单依赖引入 `core`，并通过 `core.Broker` 程序化遥测接口（`GetOverview`、`GetClients`、`GetRules`、`GetBridges` 等）查询与治理运行状态。
 2. **职责自洽的处理器契约 (`Processor`)**：
    - 处理器严格收敛为且仅为 2 个方法：
@@ -42,7 +42,7 @@ import (
 	"log"
 	"time"
 
-	"mqtt/core"
+	"github.com/kannon007/AirMQ/core"
 )
 
 func main() {
@@ -85,7 +85,7 @@ package main
 
 import (
 	"strings"
-	"mqtt/core"
+	"github.com/kannon007/AirMQ/core"
 )
 
 // 自定义业务结构体
@@ -204,7 +204,7 @@ kafka_sink         | 44500      | 44500      | 0          | 0          | 61ns   
 | ❌ 在 `Match()` 中执行沉重的网络 I/O 或复杂正则 | ✅ `Match()` 仅作轻量级前置判断（前缀/位运算/布尔） | `Match()` 属于第一级门禁，耗时必须控制在 10ns 级别。 |
 | ❌ 在热路径中频繁 `new(core.Message)` | ✅ 使用 `core.AcquireMessage()` 与 `ReleaseMessage()` | 避免在百万 QPS 下引发频繁的 Go 垃圾回收 (GC STW)。 |
 | ❌ 在 `Process()` 中抛出 panic | ✅ 遇到错误返回 `error` 或调用 `c.Abort(err)` / `c.Drop(reason)` | 管道内建优雅控制流，严禁破坏宿主进程稳定性。 |
-| ❌ 在业务代码中强耦合底层私有实现或跨包内部状态 | ✅ 仅引入 `import "mqtt/core"` | 保证微服务嵌入式依赖的纯净性与 API 稳定性。 |
+| ❌ 在业务代码中强耦合底层私有实现或跨包内部状态 | ✅ 仅引入 `import "github.com/kannon007/AirMQ/core"` | 保证微服务嵌入式依赖的纯净性与 API 稳定性。 |
 
 ---
 

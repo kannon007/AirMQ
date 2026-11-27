@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"mqtt/pkg/protocol"
-	"mqtt/pkg/trie"
+	"github.com/kannon007/AirMQ/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/trie"
 )
 
 // MaxPendingOutbound is the bounded capacity of the in-memory pending QoS 1/2 queue on a Session.

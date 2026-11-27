@@ -12,8 +12,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"mqtt/pkg/metrics"
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/metrics"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 // WSConfig defines the WebSocket listener parameters.

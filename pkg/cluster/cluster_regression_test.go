@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 func generateClusterTestTLS(t *testing.T) (serverTLS *tls.Config, clientTLS *tls.Config) {

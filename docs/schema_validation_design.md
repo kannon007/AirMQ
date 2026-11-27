@@ -75,7 +75,7 @@ classDiagram
 ```mermaid
 flowchart TD
     A["MQTT PUBLISH 入站"] --> B{"全局是否有校验规则?<br/>(1 次 CPU L1 缓存原子读)"}
-    B -->|"否 (hasValidators == false)"| C["Fast-Path 裸流转发 (零拷贝 / 0 堆分配)"]
+    B -->|"否 (Router.HasPipelines() == false)"| C["Fast-Path 裸流转发 (零拷贝 / 0 堆分配)"]
     B -->|"是"| D{"Topic 是否命中校验过滤?<br/>(ART 基数树高效匹配)"}
     D -->|"未命中"| C
     D -->|"命中 (如 telemetry/#)"| E["执行栈上校验 (sync.Pool 0 堆分配)"]

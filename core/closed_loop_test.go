@@ -1,6 +1,7 @@
 package core_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,19 +10,20 @@ import (
 	"testing"
 	"time"
 
-	"mqtt/core"
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/core"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 // ==============================================================================
 // 物联网端到端全链路双向业务闭环自动化测试 (Downlink Command & Uplink ACK Closed Loop)
 // ==============================================================================
 
-// 场景 1: 云端下发控制指令 -> 下发管道校验 -> 边缘设备接收执行 -> 设备回传执行回执 -> 上行管道确认识别 (完整业务闭环)
+// TestBidirectional_Command_And_Ack_ClosedLoop verifies:
+// Cloud command -> Downlink Pipeline validation -> Edge device execution -> Uplink ACK -> Uplink Pipeline confirmation.
 func TestBidirectional_Command_And_Ack_ClosedLoop(t *testing.T) {
-	addr := "tcp://127.0.0.1:18894"
+	gnetAddr, dialAddr := allocFreeTCPAddr(t)
 	b, err := core.NewBroker(
-		core.WithTCP(addr),
+		core.WithTCP(gnetAddr),
 		core.WithMemoryStore(),
 		core.WithMulticore(false),
 	)
@@ -29,7 +31,6 @@ func TestBidirectional_Command_And_Ack_ClosedLoop(t *testing.T) {
 		t.Fatalf("Failed to initialize broker: %v", err)
 	}
 
-	// 1. 注册下发控制管道 (Downlink Command Pipeline: 对云端下发的指令进行白名单与格式校验)
 	downlinkPipe := core.NewPipe()
 	var downlinkChecked atomic.Int64
 	downlinkPipe.Add("downlink_validator", core.NewFuncProcessor(
@@ -51,7 +52,6 @@ func TestBidirectional_Command_And_Ack_ClosedLoop(t *testing.T) {
 	))
 	b.Handle("devices/+/cmd", downlinkPipe)
 
-	// 2. 注册上行回执管道 (Uplink ACK Pipeline: 对设备回传的执行状态进行入库与指标确认)
 	uplinkPipe := core.NewPipe()
 	var uplinkAckConfirmed atomic.Int64
 	uplinkPipe.Add("ack_processor", core.NewFuncProcessor(
@@ -65,54 +65,29 @@ func TestBidirectional_Command_And_Ack_ClosedLoop(t *testing.T) {
 	))
 	b.Handle("devices/+/ack", uplinkPipe)
 
-	go func() { _ = b.Start() }()
-	time.Sleep(150 * time.Millisecond)
+	startBrokerAndWait(t, b, dialAddr)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = b.Stop(ctx)
 	}()
 
-	// 3. 模拟真实的物理边缘设备（TCP 客户端连接并订阅其专属指令主题）
-	conn, err := net.Dial("tcp", "127.0.0.1:18894")
+	conn, err := net.Dial("tcp", dialAddr)
 	if err != nil {
 		t.Fatalf("Device failed to connect to broker: %v", err)
 	}
 	defer conn.Close()
 
-	// 设备发送 CONNECT
-	connPkt := &protocol.ConnectPacket{
-		ProtocolName:  "MQTT",
-		ProtocolLevel: protocol.V311,
-		CleanSession:  true,
-		ClientID:      "pump_substation_01",
-	}
-	connRaw, _ := connPkt.Encode()
-	_, _ = conn.Write(connRaw)
+	sendConnect(t, conn, "pump_substation_01", protocol.V311)
+	readConnack(t, conn, protocol.V311)
 
-	buf := make([]byte, 2048)
-	n, err := conn.Read(buf)
-	if err != nil || n < 4 || buf[0] != 0x20 {
-		t.Fatalf("Device failed to receive CONNACK: %v", err)
-	}
-
-	// 设备订阅下行控制指令主题: "devices/pump_substation_01/cmd"
 	cmdTopic := "devices/pump_substation_01/cmd"
-	subPkt := &protocol.SubscribePacket{
+	sendPacket(t, conn, &protocol.SubscribePacket{
 		PacketID: 1,
-		Topics: []protocol.TopicSub{
-			{Topic: cmdTopic, QoS: protocol.QoS0},
-		},
-	}
-	subRaw, _ := subPkt.Encode()
-	_, _ = conn.Write(subRaw)
+		Topics:   []protocol.TopicSub{{Topic: cmdTopic, QoS: protocol.QoS0}},
+	})
+	readSuback(t, conn, protocol.V311)
 
-	n, err = conn.Read(buf)
-	if err != nil || n < 5 || buf[0] != 0x90 {
-		t.Fatalf("Device failed to receive SUBACK: %v", err)
-	}
-
-	// 4. 云端服务监听设备的回执主题 "devices/+/ack"
 	ackReceivedCh := make(chan string, 1)
 	unsubAck, err := b.Subscribe("devices/+/ack", 0, func(topic string, payload []byte) {
 		ackReceivedCh <- string(payload)
@@ -122,58 +97,42 @@ func TestBidirectional_Command_And_Ack_ClosedLoop(t *testing.T) {
 	}
 	defer unsubAck()
 
-	// 5. 【下发环节】：云端业务服务下发调速控制指令
 	reqPayload := `{"req_id":"req_speed_888","action":"adjust_frequency","hz":50.5}`
 	startTime := time.Now()
 	if err := b.Publish(cmdTopic, []byte(reqPayload), 0, false); err != nil {
 		t.Fatalf("Cloud downlink dispatch failed: %v", err)
 	}
 
-	// 6. 设备端从 TCP 套接字读取云端下发的 PUBLISH 指令报文
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	n, err = conn.Read(buf)
-	if err != nil || n == 0 {
-		t.Fatalf("Device did not receive downlink PUBLISH command: %v", err)
-	}
-	pkt, _, err := protocol.DecodePacket(buf[:n], protocol.V311)
-	if err != nil {
-		t.Fatalf("Device failed to decode downlink packet: %v", err)
-	}
-	pubPkt, ok := pkt.(*protocol.PublishPacket)
-	if !ok || pubPkt.Topic != cmdTopic {
-		t.Fatalf("Device received unexpected packet: %T, topic: %v", pkt, pubPkt)
+	pubPkt := readPublish(t, conn, protocol.V311)
+	if pubPkt.Topic != cmdTopic {
+		t.Fatalf("Device received unexpected topic: %q", pubPkt.Topic)
 	}
 
-	// 7. 设备端模拟执行硬件调节动作，并组装【回执报文 (ACK)】
 	var receivedCmd struct {
 		ReqID  string  `json:"req_id"`
 		Action string  `json:"action"`
 		Hz     float64 `json:"hz"`
 	}
-	_ = json.Unmarshal(pubPkt.Payload, &receivedCmd)
+	if err := json.Unmarshal(pubPkt.Payload, &receivedCmd); err != nil {
+		t.Fatalf("Failed to parse downlink payload: %v", err)
+	}
 	if receivedCmd.ReqID != "req_speed_888" || receivedCmd.Hz != 50.5 {
 		t.Fatalf("Device payload mismatch: got %+v", receivedCmd)
 	}
 
-	// 设备端向 "devices/pump_substation_01/ack" 上传执行结果
 	ackTopic := "devices/pump_substation_01/ack"
 	ackPayload := fmt.Sprintf(`{"req_id":"%s","status":"SUCCESS","applied_hz":%.1f}`, receivedCmd.ReqID, receivedCmd.Hz)
-	devicePubPkt := &protocol.PublishPacket{
+	sendPacket(t, conn, &protocol.PublishPacket{
 		ProtocolLevel: protocol.V311,
 		Topic:         ackTopic,
 		Payload:       []byte(ackPayload),
 		QoS:           protocol.QoS0,
-	}
-	devicePubRaw, _ := devicePubPkt.Encode()
-	if _, err := conn.Write(devicePubRaw); err != nil {
-		t.Fatalf("Device failed to upload ACK: %v", err)
-	}
+	})
 
-	// 8. 【闭环验证】：云端服务在超时前收到设备的执行回执，完成请求-响应双向闭环
 	select {
 	case ackStr := <-ackReceivedCh:
 		elapsed := time.Since(startTime)
-		t.Logf(">>> 双向业务端到端闭环耗时 (Round-Trip Latency): %v", elapsed)
+		t.Logf(">>> Round-Trip Latency: %v", elapsed)
 		var ack struct {
 			ReqID     string  `json:"req_id"`
 			Status    string  `json:"status"`
@@ -189,7 +148,6 @@ func TestBidirectional_Command_And_Ack_ClosedLoop(t *testing.T) {
 		t.Fatal("Timeout waiting for device ACK to reach cloud (Closed Loop Broken!)")
 	}
 
-	// 9. 校验下发与上行管道的拦截统计指标
 	if downlinkChecked.Load() != 1 {
 		t.Errorf("Expected downlinkChecked=1, got %d", downlinkChecked.Load())
 	}
@@ -198,11 +156,12 @@ func TestBidirectional_Command_And_Ack_ClosedLoop(t *testing.T) {
 	}
 }
 
-// 场景 2: MQTT 5.0 标准请求-响应闭环 (Request-Response RPC with Correlation Data & ResponseTopic)
+// TestBidirectional_MQTT5_RequestResponse_ClosedLoop verifies genuine MQTT 5.0 Request-Response
+// RPC over wire packets carrying ResponseTopic and CorrelationData properties end-to-end.
 func TestBidirectional_MQTT5_RequestResponse_ClosedLoop(t *testing.T) {
-	addr := "tcp://127.0.0.1:18895"
+	gnetAddr, dialAddr := allocFreeTCPAddr(t)
 	b, err := core.NewBroker(
-		core.WithTCP(addr),
+		core.WithTCP(gnetAddr),
 		core.WithMemoryStore(),
 		core.WithMulticore(false),
 	)
@@ -210,77 +169,73 @@ func TestBidirectional_MQTT5_RequestResponse_ClosedLoop(t *testing.T) {
 		t.Fatalf("Failed to initialize broker: %v", err)
 	}
 
-	go func() { _ = b.Start() }()
-	time.Sleep(150 * time.Millisecond)
+	startBrokerAndWait(t, b, dialAddr)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = b.Stop(ctx)
 	}()
 
-	// 1. 微服务客户端 A（RPC 提供者 / 计算设备）连接并订阅 "rpc/calculator"
-	serverConn, err := net.Dial("tcp", "127.0.0.1:18895")
+	// 1. RPC Provider connects using MQTT 5.0 and subscribes to "rpc/calculator"
+	providerConn, err := net.Dial("tcp", dialAddr)
 	if err != nil {
-		t.Fatalf("Failed to connect: %v", err)
+		t.Fatalf("Provider failed to connect: %v", err)
 	}
-	defer serverConn.Close()
+	defer providerConn.Close()
 
-	// CONNECT V5.0
-	connPkt := &protocol.ConnectPacket{
-		ProtocolName:  "MQTT",
-		ProtocolLevel: protocol.V50,
-		CleanStart:    true,
-		ClientID:      "rpc_provider_node",
-	}
-	raw, _ := connPkt.Encode()
-	_, _ = serverConn.Write(raw)
-	buf := make([]byte, 2048)
-	_, _ = serverConn.Read(buf)
+	sendConnect(t, providerConn, "rpc_provider_node", protocol.V50)
+	readConnack(t, providerConn, protocol.V50)
 
-	// SUBSCRIBE V5.0 "rpc/calculator"
-	subPkt := &protocol.SubscribePacket{
+	sendPacket(t, providerConn, &protocol.SubscribePacket{
 		ProtocolLevel: protocol.V50,
 		PacketID:      1,
-		Topics: []protocol.TopicSub{
-			{Topic: "rpc/calculator", QoS: protocol.QoS0},
-		},
-	}
-	raw, _ = subPkt.Encode()
-	_, _ = serverConn.Write(raw)
-	_, _ = serverConn.Read(buf)
-
-	// 2. 云端调用方 B 监听专属响应主题 "rpc/client_callback/uuid123"
-	responseTopic := "rpc/client_callback/uuid123"
-	replyCh := make(chan string, 1)
-	unsub, err := b.Subscribe(responseTopic, 0, func(topic string, payload []byte) {
-		replyCh <- string(payload)
+		Topics:        []protocol.TopicSub{{Topic: "rpc/calculator", QoS: protocol.QoS0}},
 	})
-	if err != nil {
-		t.Fatalf("Failed to subscribe callback: %v", err)
-	}
-	defer unsub()
+	readSuback(t, providerConn, protocol.V50)
 
-	// 3. 云端调用方 B 下发带 ResponseTopic 的 RPC 请求
+	// 2. RPC Caller connects using MQTT 5.0 and subscribes to its callback ResponseTopic
+	responseTopic := "rpc/client_callback/uuid123"
+	correlationData := []byte("corr-req-98765")
+
+	callerConn, err := net.Dial("tcp", dialAddr)
+	if err != nil {
+		t.Fatalf("Caller failed to connect: %v", err)
+	}
+	defer callerConn.Close()
+
+	sendConnect(t, callerConn, "rpc_caller_node", protocol.V50)
+	readConnack(t, callerConn, protocol.V50)
+
+	sendPacket(t, callerConn, &protocol.SubscribePacket{
+		ProtocolLevel: protocol.V50,
+		PacketID:      2,
+		Topics:        []protocol.TopicSub{{Topic: responseTopic, QoS: protocol.QoS0}},
+	})
+	readSuback(t, callerConn, protocol.V50)
+
+	// 3. Caller publishes an MQTT 5.0 request carrying ResponseTopic & CorrelationData over the wire
 	reqPkt := &protocol.PublishPacket{
-		ProtocolLevel: protocol.V311, // 进程内发布兼容
+		ProtocolLevel: protocol.V50,
 		Topic:         "rpc/calculator",
 		Payload:       []byte(`{"op":"multiply","x":21,"y":2}`),
 		QoS:           protocol.QoS0,
+		Properties: &protocol.Properties{
+			ResponseTopic:   responseTopic,
+			CorrelationData: correlationData,
+		},
 	}
-	if err := b.Publish(reqPkt.Topic, reqPkt.Payload, reqPkt.QoS, reqPkt.Retain); err != nil {
-		t.Fatalf("Failed to dispatch RPC: %v", err)
-	}
+	sendPacket(t, callerConn, reqPkt)
 
-	// 4. 计算设备接收到请求，读取内容并执行计算
-	_ = serverConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	n, err := serverConn.Read(buf)
-	if err != nil || n == 0 {
-		t.Fatalf("RPC provider did not receive request: %v", err)
+	// 4. Provider receives the MQTT 5.0 request and verifies ResponseTopic & CorrelationData properties
+	rxReq := readPublish(t, providerConn, protocol.V50)
+	if rxReq.Properties == nil {
+		t.Fatalf("Expected MQTT 5.0 Properties on forwarded request, got nil")
 	}
-	pkt, _, _ := protocol.DecodePacket(buf[:n], protocol.V50)
-	pubPkt, ok := pkt.(*protocol.PublishPacket)
-	if !ok {
-		t.Fatalf("Expected publish packet, got: %T, raw: %x", pkt, buf[:n])
+	if rxReq.Properties.ResponseTopic != responseTopic {
+		t.Fatalf("Expected ResponseTopic %q, got %q", responseTopic, rxReq.Properties.ResponseTopic)
+	}
+	if !bytes.Equal(rxReq.Properties.CorrelationData, correlationData) {
+		t.Fatalf("Expected CorrelationData %q, got %q", correlationData, rxReq.Properties.CorrelationData)
 	}
 
 	var reqData struct {
@@ -288,44 +243,50 @@ func TestBidirectional_MQTT5_RequestResponse_ClosedLoop(t *testing.T) {
 		X  int    `json:"x"`
 		Y  int    `json:"y"`
 	}
-	if err := json.Unmarshal(pubPkt.Payload, &reqData); err != nil {
+	if err := json.Unmarshal(rxReq.Payload, &reqData); err != nil {
 		t.Fatalf("json unmarshal error: %v", err)
 	}
 	result := reqData.X * reqData.Y // 21 * 2 = 42
 
-	// 5. 计算设备将计算结果回发到指定的 ResponseTopic
+	// 5. Provider sends reply to rxReq.Properties.ResponseTopic echoing CorrelationData
 	replyPkt := &protocol.PublishPacket{
 		ProtocolLevel: protocol.V50,
-		Topic:         responseTopic,
+		Topic:         rxReq.Properties.ResponseTopic,
 		Payload:       []byte(fmt.Sprintf(`{"result":%d}`, result)),
 		QoS:           protocol.QoS0,
+		Properties: &protocol.Properties{
+			CorrelationData: rxReq.Properties.CorrelationData,
+		},
 	}
-	raw, _ = replyPkt.Encode()
-	_, _ = serverConn.Write(raw)
+	sendPacket(t, providerConn, replyPkt)
 
-	// 6. 验证调用方是否在超时前收到 42 的计算结果
-	select {
-	case replyStr := <-replyCh:
-		var reply struct {
-			Result int `json:"result"`
-		}
-		if err := json.Unmarshal([]byte(replyStr), &reply); err != nil {
-			t.Fatalf("Failed to unmarshal replyStr: %v", err)
-		}
-		if reply.Result != 42 {
-			t.Fatalf("Expected RPC result 42, got %d", reply.Result)
-		}
-		t.Logf(">>> MQTT 5.0 RPC 闭环计算成功: %s", replyStr)
-	case <-time.After(2 * time.Second):
-		t.Fatal("Timeout waiting for RPC reply")
+	// 6. Caller receives the MQTT 5.0 reply and verifies CorrelationData + computed result
+	rxReply := readPublish(t, callerConn, protocol.V50)
+	if rxReply.Topic != responseTopic {
+		t.Fatalf("Expected reply topic %q, got %q", responseTopic, rxReply.Topic)
 	}
+	if rxReply.Properties == nil || !bytes.Equal(rxReply.Properties.CorrelationData, correlationData) {
+		t.Fatalf("Expected echoed CorrelationData %q on reply, got %+v", correlationData, rxReply.Properties)
+	}
+
+	var reply struct {
+		Result int `json:"result"`
+	}
+	if err := json.Unmarshal(rxReply.Payload, &reply); err != nil {
+		t.Fatalf("Failed to unmarshal reply payload: %v", err)
+	}
+	if reply.Result != 42 {
+		t.Fatalf("Expected RPC result 42, got %d", reply.Result)
+	}
+	t.Logf(">>> MQTT 5.0 RPC closed-loop succeeded with ResponseTopic=%s CorrelationData=%q result=%d",
+		rxReq.Properties.ResponseTopic, rxReply.Properties.CorrelationData, reply.Result)
 }
 
-// 场景 3: QoS 1 下发可靠确认闭环 (Downlink QoS 1 PUBACK Handshake)
+// TestBidirectional_Downlink_QoS1_Handshake_ClosedLoop verifies QoS 1 downlink PUBACK handshake.
 func TestBidirectional_Downlink_QoS1_Handshake_ClosedLoop(t *testing.T) {
-	addr := "tcp://127.0.0.1:18896"
+	gnetAddr, dialAddr := allocFreeTCPAddr(t)
 	b, err := core.NewBroker(
-		core.WithTCP(addr),
+		core.WithTCP(gnetAddr),
 		core.WithMemoryStore(),
 		core.WithMulticore(false),
 	)
@@ -333,69 +294,40 @@ func TestBidirectional_Downlink_QoS1_Handshake_ClosedLoop(t *testing.T) {
 		t.Fatalf("Failed to initialize broker: %v", err)
 	}
 
-	go func() { _ = b.Start() }()
-	time.Sleep(150 * time.Millisecond)
+	startBrokerAndWait(t, b, dialAddr)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = b.Stop(ctx)
 	}()
 
-	// 设备建立 TCP 连接
-	conn, err := net.Dial("tcp", "127.0.0.1:18896")
+	conn, err := net.Dial("tcp", dialAddr)
 	if err != nil {
 		t.Fatalf("Failed to connect: %v", err)
 	}
 	defer conn.Close()
 
-	// CONNECT
-	connPkt := &protocol.ConnectPacket{
-		ProtocolName:  "MQTT",
-		ProtocolLevel: protocol.V311,
-		CleanSession:  true,
-		ClientID:      "reliable_valve_01",
-	}
-	raw, _ := connPkt.Encode()
-	_, _ = conn.Write(raw)
-	buf := make([]byte, 1024)
-	_, _ = conn.Read(buf)
+	sendConnect(t, conn, "reliable_valve_01", protocol.V311)
+	readConnack(t, conn, protocol.V311)
 
-	// 订阅 QoS 1 主题: "valves/01/control"
-	subPkt := &protocol.SubscribePacket{
+	sendPacket(t, conn, &protocol.SubscribePacket{
 		PacketID: 10,
-		Topics: []protocol.TopicSub{
-			{Topic: "valves/01/control", QoS: protocol.QoS1},
-		},
-	}
-	raw, _ = subPkt.Encode()
-	_, _ = conn.Write(raw)
-	_, _ = conn.Read(buf)
+		Topics:   []protocol.TopicSub{{Topic: "valves/01/control", QoS: protocol.QoS1}},
+	})
+	readSuback(t, conn, protocol.V311)
 
-	// 云端下发 QoS 1 指令
 	if err := b.Publish("valves/01/control", []byte("SHUTDOWN_EMERGENCY"), protocol.QoS1, false); err != nil {
 		t.Fatalf("QoS 1 downlink publish failed: %v", err)
 	}
 
-	// 客户端读取下发的 QoS 1 报文并提取 PacketID
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("Failed to read QoS 1 command: %v", err)
-	}
-	pkt, _, _ := protocol.DecodePacket(buf[:n], protocol.V311)
-	pubPkt, ok := pkt.(*protocol.PublishPacket)
-	if !ok || pubPkt.QoS != protocol.QoS1 {
-		t.Fatalf("Expected QoS 1 packet, got: %+v", pkt)
+	pubPkt := readPublish(t, conn, protocol.V311)
+	if pubPkt.QoS != protocol.QoS1 {
+		t.Fatalf("Expected QoS 1 packet, got QoS %d", pubPkt.QoS)
 	}
 
-	// 设备端回复 PUBACK
-	puback := &protocol.PubackPacket{
+	sendPacket(t, conn, &protocol.PubackPacket{
 		PacketID: pubPkt.PacketID,
-	}
-	ackRaw, _ := puback.Encode()
-	if _, err := conn.Write(ackRaw); err != nil {
-		t.Fatalf("Failed to send PUBACK: %v", err)
-	}
+	})
 
-	t.Logf(">>> QoS 1 下发可靠握手闭环验证通过 (PacketID: %d)", pubPkt.PacketID)
+	t.Logf(">>> QoS 1 downlink PUBACK handshake verified (PacketID: %d)", pubPkt.PacketID)
 }

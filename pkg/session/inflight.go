@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 var (

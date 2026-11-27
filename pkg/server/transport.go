@@ -8,7 +8,7 @@ import (
 
 	"github.com/panjf2000/gnet/v2"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 // PacketDispatcher defines the callback boundary from transport listeners into the broker core engine.

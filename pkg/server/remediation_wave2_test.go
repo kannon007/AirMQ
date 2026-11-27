@@ -10,8 +10,8 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"mqtt/pkg/protocol"
-	"mqtt/pkg/store"
+	"github.com/kannon007/AirMQ/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/store"
 )
 
 func startCustomTestServer(t *testing.T, cfg Config, sStore store.MessageStore) (*Server, string, func()) {

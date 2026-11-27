@@ -6,19 +6,28 @@ import (
 	"log"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
-	"mqtt/pkg/cluster"
-	"mqtt/pkg/hook"
-	"mqtt/pkg/limiter"
-	"mqtt/pkg/pipeline"
-	"mqtt/pkg/server"
-	"mqtt/pkg/store"
+	"github.com/kannon007/AirMQ/pkg/cluster"
+	"github.com/kannon007/AirMQ/pkg/hook"
+	"github.com/kannon007/AirMQ/pkg/limiter"
+	"github.com/kannon007/AirMQ/pkg/pipeline"
+	"github.com/kannon007/AirMQ/pkg/server"
+	"github.com/kannon007/AirMQ/pkg/store"
 )
 
-// Broker is the core MQTT Broker facade.
+type syncWritesSetter interface {
+	SetSyncWrites(sync bool)
+}
+
+type maxOfflineSetter interface {
+	SetMaxOfflinePerClient(limit int)
+}
+
+// Broker is the core headless MQTT Broker facade.
 // It can be run standalone as an embedded Go dependency in external services,
-// or coupled with the optional dashboard management server.
+// or wrapped by the cmd/broker binary with Prometheus metrics and health probes.
 type Broker struct {
 	cfg            *brokerConfig
 	srv            *server.Server
@@ -27,46 +36,65 @@ type Broker struct {
 	pipeline       *pipeline.Pipeline
 	pipelineRouter *pipeline.Router
 	clusterMesh    *cluster.ClusterMesh
+	stopOnce       sync.Once
+	stopErr        error
 }
 
 // NewBroker instantiates an MQTT broker engine with the provided options.
 func NewBroker(opts ...Option) (*Broker, error) {
 	cfg := defaultBrokerConfig()
 	for _, opt := range opts {
-		opt(cfg)
+		if opt != nil {
+			opt(cfg)
+		}
+	}
+
+	cleanupOnInitErr := func() {
+		if cfg.hookMgr != nil {
+			_ = cfg.hookMgr.Close()
+		}
+		if cfg.store != nil {
+			_ = cfg.store.Close()
+		}
 	}
 
 	if cfg.initErr != nil {
+		cleanupOnInitErr()
 		return nil, cfg.initErr
 	}
 
-	tcpAddr := cfg.tcpAddr
-	if tcpAddr != "" && !strings.Contains(tcpAddr, "://") {
-		tcpAddr = "tcp://" + tcpAddr
+	if cfg.buildVersion != "" {
+		server.BuildVersion = cfg.buildVersion
 	}
 
-	srvCfg := server.Config{
-		Addr:         tcpAddr,
-		Multicore:    cfg.multicore,
-		ReusePort:    cfg.reusePort,
-		TCPKeepAlive: cfg.tcpKeepAlive,
-		MetricsAddr:  cfg.metricsAddr,
-		ConnLimit: limiter.ConnLimiterConfig{
-			GlobalRate:  cfg.rateLimitConn,
-			GlobalBurst: cfg.rateLimitConnBst,
-		},
-		PublishLimit: limiter.PublishLimiterConfig{
-			Rate:  cfg.rateLimitPub,
-			Burst: cfg.rateLimitPubBst,
-		},
+	if cfg.store != nil {
+		if cfg.syncWritesSet {
+			if sw, ok := cfg.store.(syncWritesSetter); ok {
+				sw.SetSyncWrites(cfg.syncWrites)
+			}
+		}
+		if cfg.maxOfflineSet {
+			if mo, ok := cfg.store.(maxOfflineSetter); ok {
+				mo.SetMaxOfflinePerClient(cfg.maxOffline)
+			}
+		}
 	}
 
-	srv := server.NewServer(srvCfg, cfg.store, cfg.hookMgr, nil)
+	if cfg.hookMgr == nil {
+		cfg.hookMgr = hook.NewManager()
+	}
+	if cfg.staticAuth != nil {
+		cfg.hookMgr.Register(hook.NewStaticAuthHook(*cfg.staticAuth))
+	}
+	for _, h := range cfg.extraHooks {
+		cfg.hookMgr.Register(h)
+	}
 
 	var pipe *pipeline.Pipeline
 	if cfg.pipelineConfig != nil && cfg.pipelineConfig.driver != "" {
 		driver, err := pipeline.CreateSink(cfg.pipelineConfig.driver)
 		if err != nil {
+			cleanupOnInitErr()
 			return nil, fmt.Errorf("failed to create pipeline sink '%s': %w", cfg.pipelineConfig.driver, err)
 		}
 
@@ -99,9 +127,42 @@ func NewBroker(opts ...Option) (*Broker, error) {
 			SinkConfig:     cfg.pipelineConfig.driverConfig,
 		}, driver)
 		if err != nil {
+			cleanupOnInitErr()
 			return nil, fmt.Errorf("failed to initialize streaming pipeline: %w", err)
 		}
 		pipe = p
+	}
+
+	tcpAddr := cfg.tcpAddr
+	if tcpAddr != "" && !strings.Contains(tcpAddr, "://") {
+		tcpAddr = "tcp://" + tcpAddr
+	}
+
+	srvCfg := server.Config{
+		Addr:             tcpAddr,
+		Multicore:        cfg.multicore,
+		ReusePort:        cfg.reusePort,
+		TCPKeepAlive:     cfg.tcpKeepAlive,
+		MaxPacketSize:    cfg.maxPacketSize,
+		MaxConnections:   cfg.maxConnections,
+		MaxSubscriptions: cfg.maxSubscriptions,
+		MaxTopicLevels:   cfg.maxTopicLevels,
+		WriteTimeout:     cfg.writeTimeout,
+		MetricsAddr:      cfg.metricsAddr,
+		ConnLimit: limiter.ConnLimiterConfig{
+			GlobalRate:  cfg.rateLimitConn,
+			GlobalBurst: cfg.rateLimitConnBst,
+			IPRate:      cfg.rateLimitIP,
+			IPBurst:     cfg.rateLimitIPBst,
+		},
+		PublishLimit: limiter.PublishLimiterConfig{
+			Rate:  cfg.rateLimitPub,
+			Burst: cfg.rateLimitPubBst,
+		},
+	}
+
+	srv := server.NewServer(srvCfg, cfg.store, cfg.hookMgr, nil)
+	if pipe != nil {
 		srv.SetPipeline(pipe)
 	}
 
@@ -110,6 +171,9 @@ func NewBroker(opts ...Option) (*Broker, error) {
 		mesh = cluster.NewClusterMesh(cfg.clusterConfig.nodeID, cfg.clusterConfig.listenAddr, srv)
 		if cfg.clusterConfig.secret != "" {
 			mesh.SetSecret(cfg.clusterConfig.secret)
+		}
+		if cfg.clusterConfig.serverTLS != nil || cfg.clusterConfig.clientTLS != nil {
+			mesh.SetTLSConfig(cfg.clusterConfig.serverTLS, cfg.clusterConfig.clientTLS)
 		}
 		srv.SetClusterMesh(mesh)
 	}
@@ -133,8 +197,15 @@ func NewBroker(opts ...Option) (*Broker, error) {
 // Start boots all configured listeners (Cluster Mesh, TLS, WebSocket, QUIC) and the core TCP engine.
 // This call blocks until the broker is stopped or encounters an error.
 func (b *Broker) Start() error {
+	cleanupOnStartErr := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = b.Stop(ctx)
+	}
+
 	if b.clusterMesh != nil {
 		if err := b.clusterMesh.Start(); err != nil {
+			cleanupOnStartErr()
 			return fmt.Errorf("cluster mesh startup failed: %w", err)
 		}
 		if len(b.cfg.clusterConfig.seeds) > 0 {
@@ -155,36 +226,53 @@ func (b *Broker) Start() error {
 
 	if b.cfg.tlsConfig != nil {
 		if _, err := b.srv.StartTLS(*b.cfg.tlsConfig); err != nil {
+			cleanupOnStartErr()
 			return fmt.Errorf("failed to start TLS listener: %w", err)
 		}
 	}
 
 	if b.cfg.wsConfig != nil {
 		if _, err := b.srv.StartWS(*b.cfg.wsConfig); err != nil {
+			cleanupOnStartErr()
 			return fmt.Errorf("failed to start WebSocket listener: %w", err)
 		}
 	}
 
 	if b.cfg.quicConfig != nil {
 		if _, err := b.srv.StartQUIC(*b.cfg.quicConfig); err != nil {
+			cleanupOnStartErr()
 			return fmt.Errorf("failed to start QUIC listener: %w", err)
 		}
 	}
 
-	return b.srv.Start()
+	if err := b.srv.Start(); err != nil {
+		cleanupOnStartErr()
+		return err
+	}
+	return nil
 }
 
 // Stop gracefully shuts down the broker and all active transport listeners, cluster mesh, and storage.
+// It is idempotent and safe to call multiple times.
 func (b *Broker) Stop(ctx context.Context) error {
-	err := b.srv.Stop(ctx)
-	if b.clusterMesh != nil {
-		b.clusterMesh.BroadcastPeerLeave()
-		_ = b.clusterMesh.Close()
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if b.store != nil {
-		_ = b.store.Close()
-	}
-	return err
+	b.stopOnce.Do(func() {
+		if b.clusterMesh != nil {
+			b.clusterMesh.BroadcastPeerLeave()
+		}
+		if b.srv != nil {
+			// Server.Stop shuts down listeners, metrics HTTP server, gnet engine, pipeline, hookMgr, and store.
+			b.stopErr = b.srv.Stop(ctx)
+		} else if b.store != nil {
+			b.stopErr = b.store.Close()
+		}
+		if b.clusterMesh != nil {
+			_ = b.clusterMesh.Close()
+		}
+	})
+	return b.stopErr
 }
 
 // In-Process Pub/Sub APIs
@@ -226,94 +314,117 @@ func (b *Broker) Server() *server.Server {
 
 // Telemetry & Management APIs (delegated directly to Server)
 
+// GetOverview returns a snapshot of broker runtime, connection, message, and resource statistics.
 func (b *Broker) GetOverview() OverviewStats {
 	return b.srv.GetOverview()
 }
 
+// GetClients returns a paginated, optionally filtered slice of connected client summaries and total count.
 func (b *Broker) GetClients(page, limit int, query string) ([]ClientSummary, int) {
 	return b.srv.GetClients(page, limit, query)
 }
 
+// GetClientDetail returns detailed session, subscription, and mTLS certificate info for clientID.
 func (b *Broker) GetClientDetail(clientID string) (*ClientDetail, bool) {
 	return b.srv.GetClientDetail(clientID)
 }
 
+// KickClient forcefully disconnects the active client identified by clientID.
 func (b *Broker) KickClient(clientID string) error {
 	return b.srv.KickClient(clientID)
 }
 
+// GetSubscriptions returns a paginated, optionally filtered slice of active subscriptions and total count.
 func (b *Broker) GetSubscriptions(page, limit int, query string) ([]SubscriptionSummary, int) {
 	return b.srv.GetSubscriptions(page, limit, query)
 }
 
+// UnsubscribeClient forcibly removes a client's subscription to topic.
 func (b *Broker) UnsubscribeClient(clientID, topic string) error {
 	return b.srv.UnsubscribeClient(clientID, topic)
 }
 
+// GetRetainedMessages returns summaries of all non-expired retained messages stored on the broker.
 func (b *Broker) GetRetainedMessages() ([]RetainedSummary, error) {
 	return b.srv.GetRetainedMessages()
 }
 
+// DeleteRetainedMessage deletes any retained message stored for topic.
 func (b *Broker) DeleteRetainedMessage(topic string) error {
 	return b.srv.DeleteRetainedMessage(topic)
 }
 
+// GetListeners returns summaries of all registered transport listeners.
 func (b *Broker) GetListeners() []ListenerSummary {
 	return b.srv.GetListeners()
 }
 
+// GetClusterNodes returns a snapshot of the cluster mesh node and peer states.
 func (b *Broker) GetClusterNodes() ClusterSummary {
 	return b.srv.GetClusterNodes()
 }
 
+// GetPipelineStatus returns runtime metrics and configuration status for the streaming pipeline, if enabled.
 func (b *Broker) GetPipelineStatus() *PipelineSummary {
 	return b.srv.GetPipelineStatus()
 }
 
+// GetRules returns status snapshots for all configured forwarding rules.
 func (b *Broker) GetRules() []RuleStatus {
 	return b.srv.GetRules()
 }
 
+// GetRule returns the status snapshot for the forwarding rule identified by id.
 func (b *Broker) GetRule(id string) (*RuleStatus, error) {
 	return b.srv.GetRule(id)
 }
 
+// UpdateRule creates or updates a forwarding rule dynamically.
 func (b *Broker) UpdateRule(r Rule) error {
 	return b.srv.UpdateRule(r)
 }
 
+// DeleteRule removes the forwarding rule identified by id.
 func (b *Broker) DeleteRule(id string) error {
 	return b.srv.DeleteRule(id)
 }
 
+// PingRule probes connectivity of the sink bridge bound to the forwarding rule id.
 func (b *Broker) PingRule(ctx context.Context, id string) (*RulePingResult, error) {
 	return b.srv.PingRule(ctx, id)
 }
 
+// TestMatchTopic returns the IDs of all forwarding rules whose topic filters match topic.
 func (b *Broker) TestMatchTopic(topic string) []string {
 	return b.srv.TestMatchTopic(topic)
 }
 
+// GetBridges returns status snapshots for all configured external data bridges.
 func (b *Broker) GetBridges() []BridgeStatus {
 	return b.srv.GetBridges()
 }
 
+// GetBridge returns the status snapshot for the data bridge identified by id.
 func (b *Broker) GetBridge(id string) (*BridgeStatus, error) {
 	return b.srv.GetBridge(id)
 }
 
+// UpdateBridge creates or updates an external data bridge dynamically.
 func (b *Broker) UpdateBridge(br Bridge) error {
 	return b.srv.UpdateBridge(br)
 }
 
+// DeleteBridge removes the data bridge identified by id.
 func (b *Broker) DeleteBridge(id string) error {
 	return b.srv.DeleteBridge(id)
 }
 
+// PingBridge probes live connectivity for the data bridge identified by id.
 func (b *Broker) PingBridge(ctx context.Context, id string) (*RulePingResult, error) {
 	return b.srv.PingBridge(ctx, id)
 }
 
+// GetRegisteredDrivers returns the names of all registered streaming sink drivers.
 func (b *Broker) GetRegisteredDrivers() []string {
 	return b.srv.GetRegisteredDrivers()
 }

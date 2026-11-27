@@ -3,7 +3,7 @@ package hook
 import (
 	"context"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 type AuthAction byte

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 // TestCluster_ThreeNode_DynamicDiscovery verifies that 3 nodes form a full mesh

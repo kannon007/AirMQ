@@ -7,12 +7,13 @@ import (
 	"io"
 	"log"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 type Stats struct {
@@ -25,12 +26,23 @@ type Stats struct {
 	PingsRecv int64
 }
 
+func safeTickerInterval(ratePerSec int) time.Duration {
+	if ratePerSec <= 0 {
+		return time.Second
+	}
+	d := time.Second / time.Duration(ratePerSec)
+	if d <= 0 {
+		return time.Microsecond
+	}
+	return d
+}
+
 func main() {
-	scenario := flag.String("scenario", "conn", "Benchmark scenario: 'conn' (C1000K), 'fanout' (1-to-N), 'telemetry' (N-to-N), 'shared' ($share), 'reconnect' (storm)")
+	scenario := flag.String("scenario", "conn", "Benchmark scenario: 'conn' (C1000K), 'fanout' (1-to-N), 'telemetry' (N-to-N), 'shared' ($share), 'reconnect' (storm), 'loss_proof', 'speed200k'")
 	brokerAddr := flag.String("broker", "127.0.0.1:1883", "MQTT broker target address (host:port)")
 
 	// Connection scenario options
-	targetConns := flag.Int("conns", 10000, "Target total concurrent connections / clients")
+	targetConns := flag.Int("conns", 10000, "Target total concurrent connections / clients / messages")
 	connRate := flag.Int("rate", 2000, "Connection rate (connections per second)")
 	keepalive := flag.Int("keepalive", 60, "MQTT KeepAlive interval in seconds")
 	localIPsStr := flag.String("local-ips", "", "Comma-separated local source IPs for C1000K multi-IP binding")
@@ -41,10 +53,11 @@ func main() {
 	workersCount := flag.Int("workers", 10, "Number of workers for shared subscription scenario")
 	cycles := flag.Int("cycles", 5, "Number of flapping cycles for reconnect storm scenario")
 	inflight := flag.Int("inflight", 100, "Inflight window size for loss_proof scenario backpressure")
-	qos := flag.Int("qos", 1, "MQTT QoS level (0 or 1) for loss_proof scenario")
+	qos := flag.Int("qos", 1, "MQTT QoS level (0, 1, or 2)")
 	pubsCount := flag.Int("pubs", 10, "Number of publisher connections for high-throughput tests")
 	subsCount := flag.Int("subs", 10, "Number of subscriber connections for high-throughput tests")
 	batchSize := flag.Int("batch", 50, "Batch size per TCP socket flush for high-throughput tests")
+	strict := flag.Bool("strict", false, "Exit non-zero if message loss or failure is detected")
 
 	flag.Parse()
 
@@ -63,24 +76,25 @@ func main() {
 	fmt.Println("================================================================")
 	log.Printf("目标 Broker: %s | 压测场景: [%s]", *brokerAddr, strings.ToUpper(*scenario))
 
+	var err error
 	switch strings.ToLower(*scenario) {
 	case "fanout":
-		RunFanout(*brokerAddr, *targetConns, *pubRate, *durationSec, localIPs)
+		err = RunFanout(*brokerAddr, *targetConns, *pubRate, *durationSec, localIPs)
 
 	case "telemetry":
-		RunTelemetry(*brokerAddr, *targetConns, *pubRate, *durationSec, localIPs)
+		err = RunTelemetry(*brokerAddr, *targetConns, *pubRate, *durationSec, localIPs)
 
 	case "shared":
-		RunSharedSub(*brokerAddr, *workersCount, *targetConns)
+		err = RunSharedSub(*brokerAddr, *workersCount, *targetConns)
 
 	case "reconnect":
 		RunReconnectStorm(*brokerAddr, *targetConns, *cycles)
 
 	case "loss_proof":
-		RunLossProof(*brokerAddr, *targetConns, *inflight, byte(*qos))
+		err = RunLossProof(*brokerAddr, *targetConns, *inflight, byte(*qos))
 
 	case "speed200k":
-		RunSpeed200K(*brokerAddr, *targetConns, *pubsCount, *subsCount, *batchSize, byte(*qos))
+		err = RunSpeed200K(*brokerAddr, *targetConns, *pubsCount, *subsCount, *batchSize, byte(*qos))
 
 	case "conn":
 		runConnHold(*brokerAddr, *targetConns, *connRate, *keepalive, localIPs)
@@ -88,9 +102,22 @@ func main() {
 	default:
 		log.Fatalf("未知场景 '%s'，支持: conn, fanout, telemetry, shared, reconnect, loss_proof, speed200k", *scenario)
 	}
+
+	if err != nil {
+		log.Printf("[ERROR] %v", err)
+		if *strict {
+			os.Exit(1)
+		}
+	}
 }
 
 func runConnHold(brokerAddr string, targetConns, connRate, keepalive int, localIPs []string) {
+	if connRate <= 0 {
+		connRate = 1
+	}
+	if keepalive <= 0 {
+		keepalive = 60
+	}
 	log.Printf("[百万长连接压测] 目标并发数: %d | 握手速率: %d conns/s", targetConns, connRate)
 	if len(localIPs) > 0 {
 		log.Printf("启用了多源 IP 绑定 (突破 65K 端口上限): %d 个 IP", len(localIPs))
@@ -100,7 +127,6 @@ func runConnHold(brokerAddr string, targetConns, connRate, keepalive int, localI
 
 	stats := &Stats{}
 
-	// Real-time metrics dashboard printer
 	go func() {
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
@@ -123,8 +149,7 @@ func runConnHold(brokerAddr string, targetConns, connRate, keepalive int, localI
 		}
 	}()
 
-	// Connection rate limiter
-	interval := time.Duration(1e9 / connRate)
+	interval := safeTickerInterval(connRate)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -166,14 +191,12 @@ func runConnClient(clientID, brokerAddr, localIP string, keepalive int, stats *S
 	}
 	defer conn.Close()
 
-	// 1. Send CONNECT
 	connectPkt := buildConnectRaw(clientID, uint16(keepalive))
 	if _, err := conn.Write(connectPkt); err != nil {
 		atomic.AddInt64(&stats.Failed, 1)
 		return
 	}
 
-	// 2. Read CONNACK (4 bytes)
 	var connack [4]byte
 	if _, err := io.ReadFull(conn, connack[:]); err != nil || connack[0] != 0x20 || connack[3] != 0x00 {
 		atomic.AddInt64(&stats.Failed, 1)
@@ -184,7 +207,6 @@ func runConnClient(clientID, brokerAddr, localIP string, keepalive int, stats *S
 	atomic.AddInt64(&stats.Active, 1)
 	defer atomic.AddInt64(&stats.Active, -1)
 
-	// 3. Keepalive PING loop
 	pingInterval := time.Duration(keepalive/2) * time.Second
 	if pingInterval < 5*time.Second {
 		pingInterval = 5 * time.Second

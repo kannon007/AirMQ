@@ -19,7 +19,7 @@ import (
 	"github.com/panjf2000/gnet/v2"
 	"github.com/quic-go/quic-go"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 var quicBufferPool = sync.Pool{

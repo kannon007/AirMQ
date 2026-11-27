@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"mqtt/pkg/hook"
-	"mqtt/pkg/pipeline"
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/hook"
+	"github.com/kannon007/AirMQ/pkg/pipeline"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 // GetOverview returns real-time statistics and system telemetry.

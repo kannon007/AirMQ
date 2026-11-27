@@ -10,7 +10,7 @@
 
 本项目目前已完成自研核心架构设计与工程落地，在核心性能指标上表现卓越：
 
-* **超高性能主题路由**：Token Interning + ART 自适应基数树 + Lock-Free COW Fast-Path，实测达到 **9,600 万次匹配/秒 (12.18ns/op, 0 堆分配)**。
+* **超高性能主题路由**：Token Interning + ART 自适应基数树 + Lock-Free COW Fast-Path，实测达到 **~8,210 万次匹配/秒 (12.18ns/op, 0 堆分配)**。
 * **零拷贝极速分发**：QoS 0 裸流线缆旁路转发，单机瞬时推流冲刺速率突破 **560,000 msg/s**，在 200,000 msg/s 饱和压测下保持 **0.0000% 消息丢失**。
 * **协议双模完备性**：完整覆盖 **MQTT 3.1.1** 与 **MQTT 5.0** 核心规范，包括 QoS 0/1/2 严格 4 步握手、LWT 遗嘱消息与遗嘱延迟、Topic Alias、Message Expiry、Subscription Identifiers、Shared Subscriptions、Enhanced Auth、26+ 种属性 TLV、Reason Codes、NoLocal、RetainHandling 等。
 * **自动化测试防线**：四阶段纯 Go (`CGO_ENABLED=0`) 自动化回归套件 (`tools/testsuite` + `scripts/run_all_tests.ps1/sh`)，覆盖静态构建、全量单元测试、完整 `pkg/server` 协议一致性与传输/集群集成测试及高吞吐压测，100% 通过。
@@ -75,7 +75,7 @@ BadgerDB 将 **Key 与 Value 彻底分离**：
 | **1.2 KeepAlive 心跳超时主动踢除** | **高** | 客户端非正常断网（如断电、NAT 假死、未发送 FIN/RST）时，服务端仅依赖 TCP 本地 KeepAlive，连接长期悬挂，占用服务端 FD 与会话。 | 建立连接活性时间轮（TimeWheel）或定时巡检 Goroutine，当 `time.Since(ctx.LastActive) > 1.5 * ctx.KeepAlive` 时，主动关闭连接，触发遗嘱广播并释放资源。 |
 | **1.3 会话过期淘汰 (Session Expiry)** | **中** | MQTT 5.0 中客户端断开后若携带 `SessionExpiryInterval`，服务端需在其离线指定秒数后销毁会话。当前会话与存储会无限制常驻。 | 引入定时延时任务，在断开时刻启动计时，到期未重连则调用 `sessionMgr.Delete()` 并清理订阅树与持久化离线消息。 |
 | **1.4 PUBLISH 主题合法性防护** | **中** | MQTT 协议严格禁止客户端向带有通配符 `+` 或 `#` 的主题名发送 `PUBLISH` 报文。若异常客户端发送，会导致主题匹配异常。 | 在 `handlePublish` 入口处快速扫描主题字符，若包含 `+` 或 `#`，直接断开或返回 `ReasonTopicNameInvalid (0x90)`。 |
-| **1.5 报文最大长度防护 (Max Packet Size)** | **中** | 若恶意客户端发送异常变长报文长度（如 256MB），可能耗尽服务端接收内存导致 OOM。 | 引入全局 `MaxPacketSize` 配置（默认 10MB），在 `DecodeRemainingLength` 解析出长度超出上限时立即切断连接。 |
+| **1.5 报文最大长度防护 (Max Packet Size)** | **中** | 若恶意客户端发送异常变长报文长度（如 256MB），可能耗尽服务端接收内存导致 OOM。 | 引入全局 `MaxPacketSize` 配置（默认 4MB，认证前限制 64KB），在 `DecodeRemainingLength` 解析出长度超出上限时立即切断连接。 |
 
 ---
 
@@ -169,8 +169,10 @@ BadgerDB 将 **Key 与 Value 彻底分离**：
 1. **阶段一（协议与存储健壮性闭环）**：离线消息队列持久化重放、KeepAlive 1.5倍死连接淘汰、主题非法通配符校验、BadgerDB 定期 GC、Pebble 高性能引擎已全部交付且全量通过。
 2. **阶段二（网络安全与多元接入）**：TLS 1.2/1.3 传输加密、mTLS 客户端双向认证、MQTT over WebSocket (WS/WSS)、TCP/TLS/WS 跨协议互通已全部交付。
 3. **阶段三（生产级监控运维与动态集群高可用）**：
-   - **Prometheus 监控指标**：基于 64 位原生硬件原子操作的零外部依赖指标收集，输出标准 OpenMetrics 文本，单机 50w+ msg/s 性能零损耗；
-   - **双重令牌桶限流**：连接建立速率限制（防止 SYN Flood）与客户端发布 QPS 削峰保护；
+   - **Prometheus 监控指标与探针**：基于 64 位原生硬件原子操作的零外部依赖指标收集，输出标准 OpenMetrics 文本，并提供 `/healthz` 与 `/readyz` 健康/就绪探针；
+   - **双重令牌桶限流与过载防线**：全局与按源 IP 连接速率限流（`-ip-rate`）、客户端发布 QPS 限流、`MaxConnections`、`MaxSubscriptions`、`MaxTopicLevels` 与 `MaxPacketSize`；
+   - **内置静态认证与 mTLS 身份提取**：内置 `StaticAuthHook`（bcrypt/SHA-256 + 有序 ACL）及 mTLS 客户端证书 CN + SANs 提取；
+   - **企业级运维交付**：支持 JSON 配置文件 (`-config`) + `AIRMQ_*` 环境变量覆盖、stdlib `log/slog`（text/json）、`-version` 注入、Docker 静态镜像与 `Makefile`/`GoReleaser`。
    - **去中心化动态自发现 (PEX)**：汲取社区 SWIM/Redis/BitTorrent PEX 精髓，实现种子对等发现、确定性非对称建连破环规则、SWIM 启发式三态健康检测（Alive -> Suspect -> Dead）与 Epoch 路由对账，彻底摆脱外部 K8s/Consul 依赖，单机 Windows 本地多进程可测，生产环境秒级弹性自愈。
 4. **阶段四（工业级流式投递管道）**：
    - **零阻塞极速入队**：Ingest 基于分片 RingBuffer，利用 64 字节 Cache-Line Padding 杜绝伪共享，入队仅耗时 ~20ns，0 堆分配，对现有 MQTT Broker 吞吐性能造成零影响（开启管道前后稳定保持 ~72,000+ msg/s）；

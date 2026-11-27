@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"mqtt/pkg/server"
+	"github.com/kannon007/AirMQ/pkg/server"
 )
 
 // ANSI color codes
@@ -45,9 +45,7 @@ func main() {
 	var results []StageResult
 	allPassed := true
 
-	// -------------------------------------------------------------------------
 	// Stage 1: Build Verification
-	// -------------------------------------------------------------------------
 	fmt.Println(colorBold + "[1/4] 阶段一: 静态构建与全组件编译检查" + colorReset)
 	res1 := runBuildCheck(*verbose)
 	results = append(results, res1)
@@ -55,20 +53,16 @@ func main() {
 		allPassed = false
 	}
 
-	// -------------------------------------------------------------------------
-	// Stage 2: Unit Tests (core & pkg/...)
-	// -------------------------------------------------------------------------
+	// Stage 2: Full Repo Unit & Package Tests (./...)
 	fmt.Println()
-	fmt.Println(colorBold + "[2/4] 阶段二: 核心组件单元测试 (Core, Trie, Session, Store, Protocol, Cluster, Pipeline, Auth)" + colorReset)
+	fmt.Println(colorBold + "[2/4] 阶段二: 全仓库组件单元测试 (go test -count=1 ./...)" + colorReset)
 	res2 := runUnitTests(*verbose)
 	results = append(results, res2)
 	if !res2.Passed {
 		allPassed = false
 	}
 
-	// -------------------------------------------------------------------------
 	// Stage 3: Full Server, Protocol & Transport Integration Tests
-	// -------------------------------------------------------------------------
 	fmt.Println()
 	fmt.Println(colorBold + "[3/4] 阶段三: pkg/server 全量协议一致性 (MQTT 3.1.1/5.0)、传输加密 (TLS/WS/QUIC) 与集群测试" + colorReset)
 	res3 := runProtocolTests(*verbose)
@@ -77,9 +71,7 @@ func main() {
 		allPassed = false
 	}
 
-	// -------------------------------------------------------------------------
 	// Stage 4: High-Throughput Regression Smoke Test
-	// -------------------------------------------------------------------------
 	fmt.Println()
 	if *skipBench {
 		fmt.Println(colorYellow + "[4/4] 阶段四: 高并发高吞吐防丢压测 (已跳过: -skip-bench)" + colorReset)
@@ -98,9 +90,7 @@ func main() {
 		}
 	}
 
-	// -------------------------------------------------------------------------
 	// Test Report Dashboard
-	// -------------------------------------------------------------------------
 	totalDuration := time.Since(startTime)
 	fmt.Println()
 	fmt.Println(colorBold + "================================================================================" + colorReset)
@@ -151,6 +141,7 @@ func runBuildCheck(verbose bool) StageResult {
 	targets := []string{
 		"./cmd/broker",
 		"./tools/bench",
+		"./tools/testsuite",
 		"./examples/...",
 	}
 
@@ -176,28 +167,13 @@ func runBuildCheck(verbose bool) StageResult {
 		Name:     "阶段一: 静态构建编译检查",
 		Passed:   true,
 		Duration: time.Since(start),
-		Details:  "cmd/broker, tools/bench & examples/... 编译通过",
+		Details:  "cmd/broker, tools/bench, tools/testsuite & examples/... 编译通过",
 	}
 }
 
 func runUnitTests(verbose bool) StageResult {
 	start := time.Now()
-	unitPkgs := []string{
-		"./core",
-		"./pkg/cluster",
-		"./pkg/hook",
-		"./pkg/limiter",
-		"./pkg/metrics",
-		"./pkg/pipeline",
-		"./pkg/plugin/auth_http",
-		"./pkg/protocol",
-		"./pkg/session",
-		"./pkg/store",
-		"./pkg/trie",
-	}
-
-	args := append([]string{"test", "-count=1"}, unitPkgs...)
-	cmd := exec.Command("go", args...)
+	cmd := exec.Command("go", "test", "-count=1", "./...")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	out, err := cmd.CombinedOutput()
 	outStr := string(out)
@@ -208,18 +184,18 @@ func runUnitTests(verbose bool) StageResult {
 
 	if err != nil {
 		return StageResult{
-			Name:     "阶段二: 核心组件单元测试",
+			Name:     "阶段二: 全仓库组件单元测试",
 			Passed:   false,
 			Duration: time.Since(start),
-			Details:  "单元测试失败，请查看日志",
+			Details:  fmt.Sprintf("go test ./... 失败: %v", err),
 		}
 	}
 
 	return StageResult{
-		Name:     "阶段二: 核心组件单元测试",
+		Name:     "阶段二: 全仓库组件单元测试",
 		Passed:   true,
 		Duration: time.Since(start),
-		Details:  "core/cluster/hook/limiter/metrics/pipeline/auth_http/protocol/session/store/trie 100% 通过",
+		Details:  "go test -count=1 ./... 100% 通过",
 	}
 }
 
@@ -260,8 +236,18 @@ func runProtocolTests(verbose bool) StageResult {
 
 func runBenchSmoke(verbose bool) StageResult {
 	start := time.Now()
-	benchPort := 18899
-	addr := fmt.Sprintf("127.0.0.1:%d", benchPort)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return StageResult{
+			Name:     "阶段四: 高吞吐防丢烟雾压测",
+			Passed:   false,
+			Duration: time.Since(start),
+			Details:  fmt.Sprintf("分配空闲端口失败: %v", err),
+		}
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
 	gnetAddr := fmt.Sprintf("tcp://%s", addr)
 
 	// 1. Start Broker in background
@@ -271,20 +257,39 @@ func runBenchSmoke(verbose bool) StageResult {
 		TCPKeepAlive: 30 * time.Second,
 	}, nil, nil, nil)
 
+	stopSrv := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Stop(ctx)
+	}
+	defer stopSrv()
+
+	srvErrCh := make(chan error, 1)
 	go func() {
-		_ = srv.Start()
+		srvErrCh <- srv.Start()
 	}()
 
-	// Wait for broker port to become ready
+	// Wait for broker port to become ready or startup failure
 	ready := false
-	for i := 0; i < 20; i++ {
-		time.Sleep(100 * time.Millisecond)
-		c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
-		if err == nil {
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case sErr := <-srvErrCh:
+			return StageResult{
+				Name:     "阶段四: 高吞吐防丢烟雾压测",
+				Passed:   false,
+				Duration: time.Since(start),
+				Details:  fmt.Sprintf("Broker 启动失败: %v", sErr),
+			}
+		default:
+		}
+		c, dialErr := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if dialErr == nil {
 			_ = c.Close()
 			ready = true
 			break
 		}
+		time.Sleep(25 * time.Millisecond)
 	}
 	if !ready {
 		return StageResult{
@@ -295,36 +300,41 @@ func runBenchSmoke(verbose bool) StageResult {
 		}
 	}
 
-	defer func() {
-		_ = srv.Stop(context.Background())
-		time.Sleep(100 * time.Millisecond)
-	}()
-
-	// 2. Run tools/bench in speed200k mode (20,000 messages smoke test)
+	// 2. Run tools/bench in speed200k strict mode (20,000 messages smoke test)
+	const expectedMsgs = 20000
 	cmd := exec.Command("go", "run", "./tools/bench",
 		"-scenario", "speed200k",
 		"-broker", addr,
-		"-conns", "20000",
+		"-conns", fmt.Sprintf("%d", expectedMsgs),
 		"-pubs", "4",
 		"-subs", "4",
 		"-batch", "25",
 		"-qos", "0",
+		"-strict",
 	)
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 
 	out, err := cmd.CombinedOutput()
-	outStr := string(out)
-
 	if verbose {
-		fmt.Println(outStr)
+		fmt.Println(string(out))
 	}
 
-	if err != nil || !strings.Contains(outStr, "丢失率: 0.0000%") {
+	ov := srv.GetOverview()
+	if err != nil {
 		return StageResult{
 			Name:     "阶段四: 高吞吐防丢烟雾压测",
 			Passed:   false,
 			Duration: time.Since(start),
-			Details:  "压测异常或检测到消息丢失",
+			Details:  fmt.Sprintf("压测进程退出异常 (recv=%d sent=%d): %v", ov.TotalMsgReceived, ov.TotalMsgSent, err),
+		}
+	}
+
+	if ov.TotalMsgReceived < expectedMsgs || ov.TotalMsgSent < expectedMsgs {
+		return StageResult{
+			Name:     "阶段四: 高吞吐防丢烟雾压测",
+			Passed:   false,
+			Duration: time.Since(start),
+			Details:  fmt.Sprintf("指标核验未达标: recv=%d sent=%d (expected >= %d)", ov.TotalMsgReceived, ov.TotalMsgSent, expectedMsgs),
 		}
 	}
 
@@ -332,6 +342,6 @@ func runBenchSmoke(verbose bool) StageResult {
 		Name:     "阶段四: 高吞吐防丢烟雾压测",
 		Passed:   true,
 		Duration: time.Since(start),
-		Details:  "20,000 条消息吞吐回归通过 (丢失率: 0.0000%)",
+		Details:  fmt.Sprintf("%d 条消息吞吐回归通过 (recv=%d, sent=%d)", expectedMsgs, ov.TotalMsgReceived, ov.TotalMsgSent),
 	}
 }

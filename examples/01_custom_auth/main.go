@@ -3,15 +3,18 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	"mqtt/core"
+	"github.com/kannon007/AirMQ/core"
 )
 
-// CustomAuthHook 实现了 core.Hook 接口，用于自定义客户端认证与发布/订阅鉴权 (ACL)
+// CustomAuthHook implements core.Hook for custom client authentication (OnConnect)
+// and fine-grained topic ACL authorization (OnAuthorize).
 type CustomAuthHook struct {
 	core.BaseHook
 }
@@ -20,69 +23,49 @@ func (h *CustomAuthHook) Name() string {
 	return "CustomAuthHook"
 }
 
-// OnConnect 在客户端发起 CONNECT 握手时触发
-// 返回:
-//   - allow: 是否允许连接 (true=通过, false=拒绝)
-//   - reasonCode: MQTT 返回原因码 (如 0x00 成功, 0x86 凭据无效, 0x87 未授权)
-//   - err: 错误日志 (可选)
+// OnConnect triggers on client CONNECT handshake.
 func (h *CustomAuthHook) OnConnect(ctx *core.ClientContext, pkt *core.ConnectPacket) (bool, byte, error) {
-	log.Printf("[Auth] 收到连接握手: ClientID=%s, Username=%s, RemoteAddr=%s",
+	log.Printf("[Auth] CONNECT: ClientID=%s, Username=%s, RemoteAddr=%s",
 		pkt.ClientID, pkt.Username, ctx.RemoteAddr)
 
-	// 1. ClientID 基础格式校验 (如必须以 "device-" 或 "admin-" 开头)
 	if pkt.ClientID == "" {
-		log.Printf("[Auth] 拒绝连接: ClientID 不能为空")
 		return false, 0x85, fmt.Errorf("client identifier not valid")
 	}
 
-	// 2. 自定义鉴权逻辑 (模拟查询数据库或校验设备凭据 / JWT)
-	// 例如：管理员账号校验
 	if pkt.Username == "admin" {
 		if string(pkt.Password) != "secret_admin_pass" {
-			log.Printf("[Auth] 拒绝连接: 管理员密码错误")
 			return false, 0x86, fmt.Errorf("bad user name or password")
 		}
-		log.Printf("[Auth] 认证通过: 管理员 %s", pkt.ClientID)
 		return true, 0x00, nil
 	}
 
-	// 例如：物联网设备账号 (设备用户名必须以 dev_ 开头，密码与设备密钥比对)
-	if strings.HasPrefix(pkt.Username, "dev_") {
-		if string(pkt.Password) == "device_token_2026" {
-			log.Printf("[Auth] 认证通过: 工业终端设备 %s", pkt.ClientID)
-			return true, 0x00, nil
-		}
+	if strings.HasPrefix(pkt.Username, "dev_") && string(pkt.Password) == "device_token_2026" {
+		return true, 0x00, nil
 	}
 
-	log.Printf("[Auth] 拒绝连接: 未授权的用户凭据 (User: %s)", pkt.Username)
 	return false, 0x86, fmt.Errorf("bad user name or password")
 }
 
-// OnAuthorize 在客户端发布消息 (PUBLISH) 或订阅主题 (SUBSCRIBE) 时触发细粒度 ACL 访问控制
+// OnAuthorize enforces topic-level ACL rules on PUBLISH and SUBSCRIBE.
 func (h *CustomAuthHook) OnAuthorize(ctx *core.ClientContext, action core.AuthAction, topic string) (bool, error) {
-	// 管理员拥有全部权限
 	if ctx.Username == "admin" {
 		return true, nil
 	}
 
-	// 终端设备权限控制：
-	// 每个设备只能发布/订阅属于自己 ClientID 的主题前缀，严禁跨设备越权
 	expectedPrefix := fmt.Sprintf("devices/%s/", ctx.ClientID)
-
 	switch action {
 	case core.AuthActionPublish:
 		if strings.HasPrefix(topic, expectedPrefix) {
 			return true, nil
 		}
-		log.Printf("[ACL] 越权发布拦截: Client %s 试图向未授权主题 %s 发布消息", ctx.ClientID, topic)
+		log.Printf("[ACL] Denied PUBLISH: Client=%s Topic=%s", ctx.ClientID, topic)
 		return false, fmt.Errorf("permission denied for publish on topic %s", topic)
 
 	case core.AuthActionSubscribe:
-		// 允许订阅自己所属的主题树或全局公共广播
 		if strings.HasPrefix(topic, expectedPrefix) || topic == "broadcast/#" {
 			return true, nil
 		}
-		log.Printf("[ACL] 越权订阅拦截: Client %s 试图订阅未授权主题 %s", ctx.ClientID, topic)
+		log.Printf("[ACL] Denied SUBSCRIBE: Client=%s Topic=%s", ctx.ClientID, topic)
 		return false, fmt.Errorf("permission denied for subscribe on topic %s", topic)
 	}
 
@@ -90,113 +73,250 @@ func (h *CustomAuthHook) OnAuthorize(ctx *core.ClientContext, action core.AuthAc
 }
 
 func main() {
-	port := 18881
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Fatalf("Failed to allocate free port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
 
-	// 启动纯 Go core Broker，仅注册自定义认证钩子
 	broker, err := core.NewBroker(
 		core.WithTCP(addr),
 		core.WithMemoryStore(),
-		core.WithMulticore(true),
-		core.WithHook(&CustomAuthHook{}), // 注入自定义认证插件
+		core.WithMulticore(false),
+		core.WithHook(&CustomAuthHook{}),
 	)
 	if err != nil {
-		log.Fatalf("初始化 Broker 失败: %v", err)
+		log.Fatalf("Failed to initialize broker: %v", err)
 	}
+
+	var deliveredCount atomic.Int32
+	unsub, err := broker.Subscribe("devices/+/telemetry", 0, func(topic string, payload []byte) {
+		deliveredCount.Add(1)
+		log.Printf("[In-Process Sub] Delivered: topic=%s payload=%s", topic, string(payload))
+	})
+	if err != nil {
+		log.Fatalf("In-process subscribe failed: %v", err)
+	}
+	defer unsub()
 
 	go func() {
-		log.Printf("MQTT Broker (带自定义认证) 正在监听 %s ...", addr)
+		log.Printf("MQTT Broker (CustomAuthHook) listening on %s ...", addr)
 		_ = broker.Start()
 	}()
-	time.Sleep(150 * time.Millisecond)
+	waitForTCP(addr)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = broker.Stop(ctx)
+	}()
 
-	// -------------------------------------------------------------------------
-	// 场景 1: 合法终端设备连接 (Username: "dev_sensor_01", Password: "device_token_2026")
-	// -------------------------------------------------------------------------
-	log.Println("\n--- 模拟客户端测试 1: 合法设备账号凭据认证 ---")
-	conn1, err := coreDial(addr)
-	if err == nil {
-		_ = sendConnect(conn1, "device-001", "dev_sensor_01", "device_token_2026")
-		ack, _ := readConnack(conn1)
-		log.Printf(">>> 客户端 1 连接结果: CONNACK ReasonCode = 0x%02X (0x00 表示认证成功通过)", ack)
-		_ = conn1.Close()
+	// 1. Valid device connection
+	log.Println("\n--- Case 1: Valid device credentials ---")
+	conn1, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		log.Fatalf("Dial failed: %v", err)
 	}
-
-	// -------------------------------------------------------------------------
-	// 场景 2: 非法密码攻击连接 (Password 错误)
-	// -------------------------------------------------------------------------
-	log.Println("\n--- 模拟客户端测试 2: 错误密码凭据被拒绝 ---")
-	conn2, err := coreDial(addr)
-	if err == nil {
-		_ = sendConnect(conn2, "device-002", "dev_sensor_02", "WRONG_PASSWORD_HACK")
-		ack, _ := readConnack(conn2)
-		log.Printf(">>> 客户端 2 连接结果: CONNACK ReasonCode = 0x%02X (0x86 拒绝连接 / 凭据错误)", ack)
-		_ = conn2.Close()
+	if err := sendConnect(conn1, "device-001", "dev_sensor_01", "device_token_2026"); err != nil {
+		log.Fatalf("Send CONNECT failed: %v", err)
 	}
-
-	// -------------------------------------------------------------------------
-	// 场景 3: 管理员凭据连接
-	// -------------------------------------------------------------------------
-	log.Println("\n--- 模拟客户端测试 3: 管理员账号凭据认证 ---")
-	conn3, err := coreDial(addr)
-	if err == nil {
-		_ = sendConnect(conn3, "admin-console", "admin", "secret_admin_pass")
-		ack, _ := readConnack(conn3)
-		log.Printf(">>> 客户端 3 连接结果: CONNACK ReasonCode = 0x%02X (0x00 管理员登录成功)", ack)
-		_ = conn3.Close()
+	ack1, err := readConnack(conn1)
+	if err != nil {
+		log.Fatalf("Read CONNACK failed: %v", err)
 	}
+	log.Printf(">>> Client 1 CONNACK code = 0x%02X (expected 0x00)", ack1)
 
-	time.Sleep(100 * time.Millisecond)
-	_ = broker.Stop(context.Background())
+	// 2. Wrong password rejected
+	log.Println("\n--- Case 2: Invalid password rejected ---")
+	conn2, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		log.Fatalf("Dial failed: %v", err)
+	}
+	_ = sendConnect(conn2, "device-002", "dev_sensor_02", "WRONG_PASSWORD_HACK")
+	ack2, err := readConnack(conn2)
+	log.Printf(">>> Client 2 CONNACK code = 0x%02X (err=%v, expected 0x04/0x86 rejection)", ack2, err)
+	_ = conn2.Close()
+
+	// 3. Admin connection
+	log.Println("\n--- Case 3: Admin credentials ---")
+	conn3, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		log.Fatalf("Dial failed: %v", err)
+	}
+	_ = sendConnect(conn3, "admin-console", "admin", "secret_admin_pass")
+	ack3, err := readConnack(conn3)
+	if err != nil {
+		log.Fatalf("Read admin CONNACK failed: %v", err)
+	}
+	log.Printf(">>> Client 3 CONNACK code = 0x%02X (expected 0x00)", ack3)
+	_ = conn3.Close()
+
+	// 4. Exercise OnAuthorize for SUBSCRIBE (allowed vs denied)
+	log.Println("\n--- Case 4: OnAuthorize SUBSCRIBE ACL ---")
+	if err := sendSubscribe(conn1, 1, "devices/device-002/#", 0); err != nil {
+		log.Fatalf("Send unauthorized SUBSCRIBE failed: %v", err)
+	}
+	subCodeDenied, err := readSubackCode(conn1)
+	if err != nil {
+		log.Fatalf("Read SUBACK failed: %v", err)
+	}
+	log.Printf(">>> SUBSCRIBE devices/device-002/# -> SUBACK code = 0x%02X (expected 0x80 denied)", subCodeDenied)
+
+	if err := sendSubscribe(conn1, 2, "devices/device-001/#", 0); err != nil {
+		log.Fatalf("Send authorized SUBSCRIBE failed: %v", err)
+	}
+	subCodeAllowed, err := readSubackCode(conn1)
+	if err != nil {
+		log.Fatalf("Read SUBACK failed: %v", err)
+	}
+	log.Printf(">>> SUBSCRIBE devices/device-001/# -> SUBACK code = 0x%02X (expected 0x00 allowed)", subCodeAllowed)
+
+	// 5. Exercise OnAuthorize for PUBLISH (denied vs allowed)
+	log.Println("\n--- Case 5: OnAuthorize PUBLISH ACL ---")
+	if err := sendPublishQoS0(conn1, "devices/device-002/telemetry", `{"temp":99.9}`); err != nil {
+		log.Fatalf("Send unauthorized PUBLISH failed: %v", err)
+	}
+	if err := sendPublishQoS0(conn1, "devices/device-001/telemetry", `{"temp":24.5}`); err != nil {
+		log.Fatalf("Send authorized PUBLISH failed: %v", err)
+	}
+	// Drain loopback echo to device-001
+	_, _, _ = readPacket(conn1)
+	_ = conn1.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && deliveredCount.Load() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	log.Printf(">>> Delivered authorized telemetry count = %d (expected 1; unauthorized publish was blocked)", deliveredCount.Load())
 }
 
-func coreDial(addr string) (net.Conn, error) {
-	return net.DialTimeout("tcp", addr, 1*time.Second)
+func waitForTCP(addr string) {
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	log.Fatalf("Timed out waiting for broker at %s", addr)
+}
+
+func appendRemainingLength(dst []byte, length int) []byte {
+	for {
+		encodedByte := byte(length % 128)
+		length /= 128
+		if length > 0 {
+			encodedByte |= 0x80
+		}
+		dst = append(dst, encodedByte)
+		if length == 0 {
+			break
+		}
+	}
+	return dst
+}
+
+func buildMQTTFrame(header byte, body []byte) []byte {
+	frame := make([]byte, 0, 1+4+len(body))
+	frame = append(frame, header)
+	frame = appendRemainingLength(frame, len(body))
+	frame = append(frame, body...)
+	return frame
+}
+
+func appendMQTTString(dst []byte, s string) []byte {
+	dst = append(dst, byte(len(s)>>8), byte(len(s)))
+	return append(dst, s...)
 }
 
 func sendConnect(c net.Conn, clientID, user, pass string) error {
 	var body []byte
-	// Protocol Name "MQTT"
-	body = append(body, 0x00, 0x04, 'M', 'Q', 'T', 'T')
-	// Protocol Level 4 (3.1.1)
-	body = append(body, 0x04)
-	// Connect Flags (CleanSession + User + Password)
-	flags := byte(0x02)
+	body = append(body, 0x00, 0x04, 'M', 'Q', 'T', 'T', 0x04)
+	flags := byte(0x02) // CleanSession
 	if user != "" {
 		flags |= 0x80
 	}
 	if pass != "" {
 		flags |= 0x40
 	}
-	body = append(body, flags)
-	// KeepAlive 60s
-	body = append(body, 0x00, 0x3C)
-	// Payload: ClientID
-	body = append(body, byte(len(clientID)>>8), byte(len(clientID)))
-	body = append(body, []byte(clientID)...)
-	// Payload: Username
+	body = append(body, flags, 0x00, 0x3C)
+	body = appendMQTTString(body, clientID)
 	if user != "" {
-		body = append(body, byte(len(user)>>8), byte(len(user)))
-		body = append(body, []byte(user)...)
+		body = appendMQTTString(body, user)
 	}
-	// Payload: Password
 	if pass != "" {
-		body = append(body, byte(len(pass)>>8), byte(len(pass)))
-		body = append(body, []byte(pass)...)
+		body = appendMQTTString(body, pass)
 	}
 
-	header := []byte{0x10, byte(len(body))}
-	_, err := c.Write(append(header, body...))
+	_, err := c.Write(buildMQTTFrame(0x10, body))
 	return err
 }
 
+func sendSubscribe(c net.Conn, packetID uint16, filter string, qos byte) error {
+	var body []byte
+	body = append(body, byte(packetID>>8), byte(packetID))
+	body = appendMQTTString(body, filter)
+	body = append(body, qos)
+	_, err := c.Write(buildMQTTFrame(0x82, body))
+	return err
+}
+
+func sendPublishQoS0(c net.Conn, topic, payload string) error {
+	var body []byte
+	body = appendMQTTString(body, topic)
+	body = append(body, payload...)
+	_, err := c.Write(buildMQTTFrame(0x30, body))
+	return err
+}
+
+func readPacket(c net.Conn) (byte, []byte, error) {
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var hdr [1]byte
+	if _, err := io.ReadFull(c, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	remLen := 0
+	mult := 1
+	for i := 0; i < 4; i++ {
+		var b [1]byte
+		if _, err := io.ReadFull(c, b[:]); err != nil {
+			return 0, nil, err
+		}
+		remLen += int(b[0]&0x7F) * mult
+		mult *= 128
+		if b[0]&0x80 == 0 {
+			break
+		}
+	}
+	body := make([]byte, remLen)
+	if remLen > 0 {
+		if _, err := io.ReadFull(c, body); err != nil {
+			return 0, nil, err
+		}
+	}
+	return hdr[0], body, nil
+}
+
 func readConnack(c net.Conn) (byte, error) {
-	_ = c.SetReadDeadline(time.Now().Add(1 * time.Second))
-	buf := make([]byte, 4)
-	_, err := c.Read(buf)
+	hdr, body, err := readPacket(c)
 	if err != nil {
 		return 0xFF, err
 	}
-	// byte 3 is return code
-	return buf[3], nil
+	if hdr != 0x20 || len(body) < 2 {
+		return 0xFF, fmt.Errorf("unexpected packet 0x%02X len=%d", hdr, len(body))
+	}
+	return body[1], nil
+}
+
+func readSubackCode(c net.Conn) (byte, error) {
+	hdr, body, err := readPacket(c)
+	if err != nil {
+		return 0xFF, err
+	}
+	if hdr != 0x90 || len(body) < 3 {
+		return 0xFF, fmt.Errorf("unexpected packet 0x%02X len=%d", hdr, len(body))
+	}
+	return body[2], nil
 }

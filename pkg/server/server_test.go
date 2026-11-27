@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"mqtt/pkg/pipeline"
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/pipeline"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 func TestEndToEndBrokerPubSub(t *testing.T) {

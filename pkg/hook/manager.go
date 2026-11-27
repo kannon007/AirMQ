@@ -5,7 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 // Manager manages a list of registered hooks and executes them sequentially.

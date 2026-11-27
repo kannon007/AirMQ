@@ -13,7 +13,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/quic-go/quic-go"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 func TestQUIC_Connect_Publish_Subscribe(t *testing.T) {

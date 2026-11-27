@@ -9,14 +9,14 @@ import (
 	"testing"
 	"time"
 
-	"mqtt/core"
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/core"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 func TestStandaloneBrokerLifecycle(t *testing.T) {
-	addr := "tcp://127.0.0.1:18890"
+	gnetAddr, dialAddr := allocFreeTCPAddr(t)
 	b, err := core.NewBroker(
-		core.WithTCP(addr),
+		core.WithTCP(gnetAddr),
 		core.WithMemoryStore(),
 		core.WithMulticore(false),
 	)
@@ -24,10 +24,7 @@ func TestStandaloneBrokerLifecycle(t *testing.T) {
 		t.Fatalf("Failed to create broker: %v", err)
 	}
 
-	go func() {
-		_ = b.Start()
-	}()
-	time.Sleep(150 * time.Millisecond)
+	startBrokerAndWait(t, b, dialAddr)
 
 	stats := b.GetOverview()
 	if stats.NodeName == "" {
@@ -47,9 +44,9 @@ func TestStandaloneBrokerLifecycle(t *testing.T) {
 }
 
 func TestInProcessPubSubAllTopics(t *testing.T) {
-	addr := "tcp://127.0.0.1:18891"
+	gnetAddr, dialAddr := allocFreeTCPAddr(t)
 	b, err := core.NewBroker(
-		core.WithTCP(addr),
+		core.WithTCP(gnetAddr),
 		core.WithMemoryStore(),
 		core.WithMulticore(false),
 	)
@@ -57,10 +54,7 @@ func TestInProcessPubSubAllTopics(t *testing.T) {
 		t.Fatalf("Failed to create broker: %v", err)
 	}
 
-	go func() {
-		_ = b.Start()
-	}()
-	time.Sleep(150 * time.Millisecond)
+	startBrokerAndWait(t, b, dialAddr)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -94,10 +88,9 @@ func TestInProcessPubSubAllTopics(t *testing.T) {
 	}
 
 	// Verify all received
-	time.Sleep(100 * time.Millisecond)
-	if count := receivedCount.Load(); count != 3 {
-		t.Fatalf("Expected 3 messages received, got %d", count)
-	}
+	waitUntil(t, 2*time.Second, "3 in-process messages received", func() bool {
+		return receivedCount.Load() == 3
+	})
 
 	for top, pl := range msgs {
 		val, ok := receivedTopic.Load(top)
@@ -108,17 +101,18 @@ func TestInProcessPubSubAllTopics(t *testing.T) {
 
 	// Test Unsubscribe
 	unsub()
-	_ = b.Publish("another/topic", []byte("val"), 0, false)
-	time.Sleep(50 * time.Millisecond)
+	if err := b.Publish("another/topic", []byte("val"), 0, false); err != nil {
+		t.Fatalf("Publish after unsubscribe failed: %v", err)
+	}
 	if count := receivedCount.Load(); count != 3 {
 		t.Errorf("Received message after unsubscribe: got count %d, expected 3", count)
 	}
 }
 
 func TestInProcessAndTCPInteroperability(t *testing.T) {
-	addr := "tcp://127.0.0.1:18892"
+	gnetAddr, dialAddr := allocFreeTCPAddr(t)
 	b, err := core.NewBroker(
-		core.WithTCP(addr),
+		core.WithTCP(gnetAddr),
 		core.WithMemoryStore(),
 		core.WithMulticore(false),
 	)
@@ -126,10 +120,7 @@ func TestInProcessAndTCPInteroperability(t *testing.T) {
 		t.Fatalf("Failed to create broker: %v", err)
 	}
 
-	go func() {
-		_ = b.Start()
-	}()
-	time.Sleep(150 * time.Millisecond)
+	startBrokerAndWait(t, b, dialAddr)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -147,29 +138,14 @@ func TestInProcessAndTCPInteroperability(t *testing.T) {
 	defer unsub()
 
 	// 2. Connect external TCP client
-	conn, err := net.Dial("tcp", "127.0.0.1:18892")
+	conn, err := net.Dial("tcp", dialAddr)
 	if err != nil {
 		t.Fatalf("Failed to dial TCP listener: %v", err)
 	}
 	defer conn.Close()
 
-	// Handshake: CONNECT
-	connPkt := &protocol.ConnectPacket{
-		ProtocolName:  "MQTT",
-		ProtocolLevel: protocol.V311,
-		CleanSession:  true,
-		ClientID:      "tcp-test-publisher",
-	}
-	connRaw, _ := connPkt.Encode()
-	if _, err := conn.Write(connRaw); err != nil {
-		t.Fatalf("Failed to write CONNECT: %v", err)
-	}
-
-	buf := make([]byte, 1024)
-	n, err := conn.Read(buf)
-	if err != nil || n < 4 {
-		t.Fatalf("Failed to read CONNACK: %v", err)
-	}
+	sendConnect(t, conn, "tcp-test-publisher", protocol.V311)
+	readConnack(t, conn, protocol.V311)
 
 	// Publish via TCP socket: "telemetry/v1/voltage" -> "220V"
 	pubPkt := &protocol.PublishPacket{
@@ -178,10 +154,7 @@ func TestInProcessAndTCPInteroperability(t *testing.T) {
 		Payload:       []byte("220V"),
 		QoS:           protocol.QoS0,
 	}
-	pubRaw, _ := pubPkt.Encode()
-	if _, err := conn.Write(pubRaw); err != nil {
-		t.Fatalf("Failed to send PUBLISH over TCP: %v", err)
-	}
+	sendPacket(t, conn, pubPkt)
 
 	// Verify in-process subscriber received it
 	select {
@@ -189,24 +162,17 @@ func TestInProcessAndTCPInteroperability(t *testing.T) {
 		if msg != "telemetry/v1/voltage:220V" {
 			t.Errorf("Unexpected message: %s", msg)
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(2 * time.Second):
 		t.Fatal("Timeout waiting for in-process subscriber to receive TCP message")
 	}
 
 	// 3. Test reverse: TCP client subscribes to "commands/#", in-process publishes
-	cmdTopic := "commands/#"
-	subRaw := []byte{0x82, byte(2 + 2 + len(cmdTopic) + 1), 0x00, 0x01, 0x00, byte(len(cmdTopic))}
-	subRaw = append(subRaw, []byte(cmdTopic)...)
-	subRaw = append(subRaw, 0x00) // QoS 0
-	if _, err := conn.Write(subRaw); err != nil {
-		t.Fatalf("Failed to write SUBSCRIBE: %v", err)
+	subPkt := &protocol.SubscribePacket{
+		PacketID: 1,
+		Topics:   []protocol.TopicSub{{Topic: "commands/#", QoS: protocol.QoS0}},
 	}
-
-	// Read SUBACK
-	n, err = conn.Read(buf)
-	if err != nil || n < 5 || buf[0] != 0x90 {
-		t.Fatalf("Failed to receive SUBACK: %v, buf=%x", err, buf[:n])
-	}
+	sendPacket(t, conn, subPkt)
+	readSuback(t, conn, protocol.V311)
 
 	// In-process publish to "commands/restart"
 	if err := b.Publish("commands/restart", []byte("now"), 0, false); err != nil {
@@ -214,20 +180,16 @@ func TestInProcessAndTCPInteroperability(t *testing.T) {
 	}
 
 	// Read PUBLISH on TCP socket
-	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-	n, err = conn.Read(buf)
-	if err != nil || n == 0 {
-		t.Fatalf("TCP client failed to receive in-process publish: %v", err)
-	}
-	if buf[0]>>4 != protocol.PUBLISH {
-		t.Errorf("Expected PUBLISH packet, got 0x%x", buf[0])
+	rxPub := readPublish(t, conn, protocol.V311)
+	if rxPub.Topic != "commands/restart" || string(rxPub.Payload) != "now" {
+		t.Errorf("Unexpected TCP PUBLISH: topic=%q payload=%q", rxPub.Topic, string(rxPub.Payload))
 	}
 }
 
 func TestRetainedMessages(t *testing.T) {
-	addr := "tcp://127.0.0.1:18893"
+	gnetAddr, dialAddr := allocFreeTCPAddr(t)
 	b, err := core.NewBroker(
-		core.WithTCP(addr),
+		core.WithTCP(gnetAddr),
 		core.WithMemoryStore(),
 		core.WithMulticore(false),
 	)
@@ -235,10 +197,7 @@ func TestRetainedMessages(t *testing.T) {
 		t.Fatalf("Failed to create broker: %v", err)
 	}
 
-	go func() {
-		_ = b.Start()
-	}()
-	time.Sleep(150 * time.Millisecond)
+	startBrokerAndWait(t, b, dialAddr)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()

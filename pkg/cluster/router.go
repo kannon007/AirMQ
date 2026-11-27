@@ -4,8 +4,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"mqtt/pkg/protocol"
-	"mqtt/pkg/trie"
+	"github.com/kannon007/AirMQ/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/trie"
 )
 
 // ClusterRouter manages cross-node routing of MQTT publications and tracks route versions (Epoch).

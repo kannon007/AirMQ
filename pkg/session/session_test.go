@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"mqtt/pkg/protocol"
-	"mqtt/pkg/trie"
+	"github.com/kannon007/AirMQ/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/trie"
 )
 
 func TestPacketIDAllocator(t *testing.T) {

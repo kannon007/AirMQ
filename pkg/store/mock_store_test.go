@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 var errMockDiskFull = errors.New("mock disk full: write failed")

@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"sync"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 // DefaultMaxOfflinePerClient is the default maximum number of queued offline messages per client.

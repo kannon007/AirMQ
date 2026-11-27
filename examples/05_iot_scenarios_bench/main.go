@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"mqtt/core"
+	"github.com/kannon007/AirMQ/core"
 )
 
 // ==============================================================================
@@ -180,7 +180,10 @@ func (p *V2XPrivacyMaskProcessor) Process(c *core.Context) error {
 	t.Masked = true
 	t.TSGateway = time.Now().UnixMilli()
 
-	maskedBytes, _ := json.Marshal(t)
+	maskedBytes, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
 	c.Message.SetPayload(maskedBytes)
 	return nil
 }
@@ -249,7 +252,8 @@ func (m *BenchMetrics) LatencyPercentile(pct float64) time.Duration {
 
 func main() {
 	fmt.Println("=================================================================================")
-	fmt.Println("      物联网真实业务驱动架构与性能综合评估 (IoT Real-World Business Benchmarks) ")
+	fmt.Println("   In-Memory Pipe.Execute Microbenchmark (IoT Business Pipeline Scenarios)       ")
+	fmt.Println("   Note: Measures in-memory processor pipeline throughput, not TCP wire I/O.     ")
 	fmt.Println("=================================================================================")
 
 	// --------------------------------------------------------------------------

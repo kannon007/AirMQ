@@ -8,8 +8,8 @@ import (
 
 	"github.com/panjf2000/gnet/v2"
 
-	"mqtt/pkg/protocol"
-	"mqtt/pkg/session"
+	"github.com/kannon007/AirMQ/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/session"
 )
 
 // ClientConn defines the common connection interface across TCP (gnet), TLS (crypto/tls), and WebSocket.

@@ -1,6 +1,6 @@
 # AirMQ 核心算法与数据结构深度解析 (Algorithms & Data Structures)
 
-AirMQ 能够实现单机 **627万+ QPS 吞吐**、**9,600 万次/秒主题匹配** 以及 **1.09ns 极速原子穿透**，核心归功于底层在计算机体系结构、硬件缓存行（CPU Cache Line）、零内存分配（0-Alloc）以及无锁并发（Lock-Free）层面的深度算法与数据结构创新。
+AirMQ 能够实现 **`Pipe.Execute` 内存微基准 627万+ msg/s**、**~8,210 万次/秒主题精确匹配 (`12.18ns/op`)** 以及 **1.09ns 极速原子穿透**，核心归功于底层在计算机体系结构、硬件缓存行（CPU Cache Line）、零内存分配（0-Alloc）以及无锁并发（Lock-Free）层面的深度算法与数据结构创新。
 
 本文档深度剖析 AirMQ 内部九大核心算法与关键数据结构的设计细节、内存布局与工程实现。
 
@@ -160,8 +160,8 @@ func (a *PacketIDAllocator) Allocate() (uint16, error) {
 在 x86-64 / ARM64 处理器中，CPU 缓存是以 **64 字节缓存行（Cache Line）** 为基本单位进行加载与失效维护的（MESI 协议）。
 在多核并发推流时，如果多个 Goroutine 同时更新内存上紧挨着的结构体字段，即使业务上毫不相干，也会导致 CPU 核心之间频繁发送 Cache Invalidate 消息，产生严重的总线伪共享颠簸（Cache Ping-Pong）。
 
-### 4.2 64 字节缓存行填充（Padding）
-AirMQ 在异步分片队列 [`shard`](../pkg/pipeline/ringbuffer.go) 结构体中加入了物理隔离填充：
+### 4.2 128 字节缓存行对齐填充（Padding）
+AirMQ 在异步分片队列 [`shard`](../pkg/pipeline/ringbuffer.go) 结构体中加入了物理隔离填充，使每个分片严格对齐到 128 字节（消除 64B Cache Line 伪共享与相邻缓存行硬件预取干扰）：
 
 ```go
 type shard struct {
@@ -171,17 +171,17 @@ type shard struct {
     count         int
     capacity      int
     highWatermark int
-    _             [40]byte // 物理填充：确保该结构体严格独占独立的 64 字节 Cache Line 边界！
     buf           []*Record
+    _             [56]byte // 物理填充：在 64 位架构下总大小恰好为 128 字节 (72B 字段 + 56B 填充)
 }
 ```
 
 ```text
-[CPU 核心 0 专属 Cache Line (64 Bytes)]
-├── mu (8B) ── head (8B) ── tail (8B) ── count (8B) ── _ [40]byte Padding ──┤
+[Shard 0 专属 128-Byte Cache-Line 对齐区域 (64-bit)]
+├── mu(8B) ─ head(8B) ─ tail(8B) ─ count(8B) ─ cap(8B) ─ hw(8B) ─ buf(24B) ─ _ [56]byte Padding ──┤
 
-[CPU 核心 1 专属 Cache Line (64 Bytes)]
-├── mu (8B) ── head (8B) ── tail (8B) ── count (8B) ── _ [40]byte Padding ──┤
+[Shard 1 专属 128-Byte Cache-Line 对齐区域 (64-bit)]
+├── mu(8B) ─ head(8B) ─ tail(8B) ─ count(8B) ─ cap(8B) ─ hw(8B) ─ buf(24B) ─ _ [56]byte Padding ──┤
 ```
 
 ### 4.3 2 的幂掩码路由与 FNV-1a 哈希
@@ -340,7 +340,7 @@ sequenceDiagram
 | **Token Interning** | `pkg/trie` | 双向索引字典 / `uint32` | 内存节省 70%+，主题比对从字符串比较提升为单个整数比对 |
 | **COW FastPath** | `pkg/trie` | `atomic.Pointer[map]` | 匹配速度提升至 **12.18ns**，读路径 **0 互斥锁、0 堆内存分配** |
 | **硬件级 PacketID** | `pkg/session` | `[1024]uint64` 位图 + **TZCNT 指令** | 8KB 固定内存，单周期找空闲 ID，避免 Map 动态分配 |
-| **缓存行隔离队列** | `pkg/pipeline` | `shard` + `[40]byte` Padding | **100% 消除多核 CPU False Sharing**，总线颠簸归零 |
+| **缓存行隔离队列** | `pkg/pipeline` | `shard` + `[56]byte` Padding (128B) | **100% 消除多核 CPU False Sharing**，总线颠簸归零 |
 | **对象池 + 共享编码扇出** | `pkg/pipeline` / `pkg/server` | `sync.Pool` (`recordPool`, `bufferPool`, `messagePool`, `quicBufferPool`) + `qos0BytesV3/V5` | 1-to-N 广播只编码 1 次并零冗余共享，热路径实现 **0 堆分配** |
 | **飞行窗口环形索引** | `pkg/session` | `RingBuffer` + `map[uint16]int` 索引 | 面对乱序 ACK 依然保持 **$O(1)$ 查找与懒惰压紧清除** |
 | **预分配连续磁盘段** | `pkg/pipeline` | 16MB Truncated 段文件 + `WriteAt` | 消除 OS 文件系统 Inode 元数据锁，写削峰冲刺数百万吞吐 |

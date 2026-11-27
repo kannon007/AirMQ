@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"mqtt/pkg/hook"
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/hook"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 func TestHTTPAuthHook_CacheHitAndPasswordBinding(t *testing.T) {

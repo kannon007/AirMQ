@@ -18,7 +18,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 // generateTestPKI creates in-memory CA, server, and client certificates for TLS and mTLS testing.

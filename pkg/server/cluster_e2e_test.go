@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"mqtt/pkg/cluster"
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/cluster"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 func TestServer_Cluster_DynamicDiscovery_FullMesh_E2E(t *testing.T) {

@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"mqtt/core"
+	"github.com/kannon007/AirMQ/core"
 )
 
 // 自动化回归测试：验证 3 大物联网真实业务场景（简单、一般、复杂）的正确性与边界行为

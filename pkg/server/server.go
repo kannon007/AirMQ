@@ -17,15 +17,15 @@ import (
 
 	"github.com/panjf2000/gnet/v2"
 
-	"mqtt/pkg/cluster"
-	"mqtt/pkg/hook"
-	"mqtt/pkg/limiter"
-	"mqtt/pkg/metrics"
-	"mqtt/pkg/pipeline"
-	"mqtt/pkg/protocol"
-	"mqtt/pkg/session"
-	"mqtt/pkg/store"
-	"mqtt/pkg/trie"
+	"github.com/kannon007/AirMQ/pkg/cluster"
+	"github.com/kannon007/AirMQ/pkg/hook"
+	"github.com/kannon007/AirMQ/pkg/limiter"
+	"github.com/kannon007/AirMQ/pkg/metrics"
+	"github.com/kannon007/AirMQ/pkg/pipeline"
+	"github.com/kannon007/AirMQ/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/session"
+	"github.com/kannon007/AirMQ/pkg/store"
+	"github.com/kannon007/AirMQ/pkg/trie"
 )
 
 const (
@@ -35,7 +35,7 @@ const (
 	defaultInflightRetryInterval = 5 * time.Second
 )
 
-// BuildVersion is the broker build version, overridable via -ldflags "-X mqtt/pkg/server.BuildVersion=...".
+// BuildVersion is the broker build version, overridable via -ldflags "-X github.com/kannon007/AirMQ/pkg/server.BuildVersion=...".
 var BuildVersion = "1.0.0"
 
 // Config configures the MQTT server engine.

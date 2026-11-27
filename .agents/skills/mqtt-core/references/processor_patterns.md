@@ -33,7 +33,7 @@ import (
 	"strings"
 	"sync"
 
-	"mqtt/core"
+	"github.com/kannon007/AirMQ/core"
 )
 
 type MultiTenantAuthProcessor struct {
@@ -110,7 +110,7 @@ import (
 	"errors"
 	"strings"
 
-	"mqtt/core"
+	"github.com/kannon007/AirMQ/core"
 )
 
 var (
@@ -180,7 +180,7 @@ import (
 	"strings"
 	"time"
 
-	"mqtt/core"
+	"github.com/kannon007/AirMQ/core"
 )
 
 type MetadataEnricher struct {
@@ -232,7 +232,7 @@ import (
 	"log"
 	"strings"
 
-	"mqtt/core"
+	"github.com/kannon007/AirMQ/core"
 )
 
 type KafkaBridgeProducer interface {
@@ -296,7 +296,7 @@ import (
 	"sync"
 	"time"
 
-	"mqtt/core"
+	"github.com/kannon007/AirMQ/core"
 )
 
 type AlarmDebounceProcessor struct {
@@ -380,7 +380,7 @@ import (
 	"sync"
 	"time"
 
-	"mqtt/core"
+	"github.com/kannon007/AirMQ/core"
 )
 
 var (

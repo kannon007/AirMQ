@@ -1,4 +1,4 @@
-module mqtt
+module github.com/kannon007/AirMQ
 
 go 1.26.0
 

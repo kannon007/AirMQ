@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 // MemoryStore is an ultra-fast in-memory implementation of MessageStore and OfflineBatchStore.

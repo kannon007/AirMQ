@@ -1,36 +1,43 @@
 package main
 
 import (
+	"math/rand/v2"
 	"sort"
 	"sync"
 	"time"
 )
 
-// LatencyRecorder tracks and calculates latency percentiles.
+// LatencyRecorder tracks and calculates latency percentiles using unbiased Algorithm R reservoir sampling.
 type LatencyRecorder struct {
-	mu      sync.Mutex
-	samples []time.Duration
-	maxSize int
+	mu        sync.Mutex
+	samples   []time.Duration
+	maxSize   int
+	totalSeen int64
+	rng       *rand.Rand
 }
 
 func NewLatencyRecorder(maxSamples int) *LatencyRecorder {
 	if maxSamples <= 0 {
 		maxSamples = 100000
 	}
+	seed := uint64(time.Now().UnixNano())
 	return &LatencyRecorder{
 		samples: make([]time.Duration, 0, maxSamples),
 		maxSize: maxSamples,
+		rng:     rand.New(rand.NewPCG(seed, 0x9e3779b97f4a7c15)),
 	}
 }
 
 func (lr *LatencyRecorder) Record(d time.Duration) {
 	lr.mu.Lock()
+	lr.totalSeen++
 	if len(lr.samples) < lr.maxSize {
 		lr.samples = append(lr.samples, d)
 	} else {
-		// Reservoir sampling if capacity exceeded
-		idx := int(time.Now().UnixNano() % int64(lr.maxSize))
-		lr.samples[idx] = d
+		j := lr.rng.Int64N(lr.totalSeen)
+		if j < int64(lr.maxSize) {
+			lr.samples[j] = d
+		}
 	}
 	lr.mu.Unlock()
 }

@@ -1,12 +1,13 @@
 package core
 
 import (
+	"crypto/tls"
 	"fmt"
 	"time"
 
-	"mqtt/pkg/hook"
-	"mqtt/pkg/server"
-	"mqtt/pkg/store"
+	"github.com/kannon007/AirMQ/pkg/hook"
+	"github.com/kannon007/AirMQ/pkg/server"
+	"github.com/kannon007/AirMQ/pkg/store"
 )
 
 type brokerConfig struct {
@@ -16,12 +17,26 @@ type brokerConfig struct {
 	reusePort        bool
 	tcpKeepAlive     time.Duration
 	store            store.MessageStore
+	syncWritesSet    bool
+	syncWrites       bool
+	maxOfflineSet    bool
+	maxOffline       int
 	hookMgr          *hook.Manager
+	extraHooks       []Hook
+	staticAuth       *StaticAuthConfig
+	buildVersion     string
 	metricsAddr      string
 	rateLimitConn    float64
 	rateLimitConnBst int64
+	rateLimitIP      float64
+	rateLimitIPBst   int64
 	rateLimitPub     float64
 	rateLimitPubBst  int64
+	maxConnections   int
+	maxSubscriptions int
+	maxTopicLevels   int
+	maxPacketSize    uint32
+	writeTimeout     time.Duration
 	tlsConfig        *server.TLSConfig
 	wsConfig         *server.WSConfig
 	quicConfig       *server.QUICConfig
@@ -51,6 +66,8 @@ type clusterConfigWrapper struct {
 	seeds      []string
 	peers      []string
 	secret     string
+	serverTLS  *tls.Config
+	clientTLS  *tls.Config
 }
 
 // Option configures the Broker during initialization.
@@ -65,8 +82,16 @@ func defaultBrokerConfig() *brokerConfig {
 		store:            store.NewMemoryStore(),
 		hookMgr:          hook.NewManager(),
 		rateLimitConnBst: 1000,
+		rateLimitIPBst:   100,
 		rateLimitPubBst:  500,
 	}
+}
+
+func replaceStore(c *brokerConfig, next store.MessageStore) {
+	if c.store != nil && c.store != next {
+		_ = c.store.Close()
+	}
+	c.store = next
 }
 
 // WithTCP sets the listening TCP address for standard MQTT (default: ":1883").
@@ -94,7 +119,7 @@ func WithReusePort(reusePort bool) Option {
 func WithStore(s store.MessageStore) Option {
 	return func(c *brokerConfig) {
 		if s != nil {
-			c.store = s
+			replaceStore(c, s)
 		}
 	}
 }
@@ -102,7 +127,7 @@ func WithStore(s store.MessageStore) Option {
 // WithMemoryStore uses ultra-fast in-memory storage (default).
 func WithMemoryStore() Option {
 	return func(c *brokerConfig) {
-		c.store = store.NewMemoryStore()
+		replaceStore(c, store.NewMemoryStore())
 	}
 }
 
@@ -117,7 +142,7 @@ func WithPebbleStore(dataDir string) Option {
 			c.initErr = fmt.Errorf("failed to initialize pebble store at %q: %w", dataDir, err)
 			return
 		}
-		c.store = ps
+		replaceStore(c, ps)
 	}
 }
 
@@ -132,7 +157,24 @@ func WithBadgerStore(dataDir string) Option {
 			c.initErr = fmt.Errorf("failed to initialize badger store at %q: %w", dataDir, err)
 			return
 		}
-		c.store = bs
+		replaceStore(c, bs)
+	}
+}
+
+// WithSyncWrites configures whether persistent storage engines flush writes synchronously to disk.
+func WithSyncWrites(sync bool) Option {
+	return func(c *brokerConfig) {
+		c.syncWritesSet = true
+		c.syncWrites = sync
+	}
+}
+
+// WithMaxOfflinePerClient configures the maximum number of queued offline messages per client.
+// Values <= 0 disable the per-client cap.
+func WithMaxOfflinePerClient(limit int) Option {
+	return func(c *brokerConfig) {
+		c.maxOfflineSet = true
+		c.maxOffline = limit
 	}
 }
 
@@ -148,13 +190,26 @@ func WithHookManager(mgr *hook.Manager) Option {
 // WithHook registers a lifecycle, authentication, or validator hook into the broker.
 func WithHook(h Hook) Option {
 	return func(c *brokerConfig) {
-		if h == nil {
-			return
+		if h != nil {
+			c.extraHooks = append(c.extraHooks, h)
 		}
-		if c.hookMgr == nil {
-			c.hookMgr = hook.NewManager()
+	}
+}
+
+// WithStaticAuth enables built-in static user authentication and ordered topic ACLs.
+func WithStaticAuth(cfg StaticAuthConfig) Option {
+	return func(c *brokerConfig) {
+		cp := cfg
+		c.staticAuth = &cp
+	}
+}
+
+// WithBuildVersion sets the reported broker build version string (server.BuildVersion).
+func WithBuildVersion(version string) Option {
+	return func(c *brokerConfig) {
+		if version != "" {
+			c.buildVersion = version
 		}
-		c.hookMgr.Register(h)
 	}
 }
 
@@ -162,11 +217,32 @@ func WithHook(h Hook) Option {
 func WithWebSocket(addr, path string) Option {
 	return func(c *brokerConfig) {
 		if addr != "" {
-			c.wsConfig = &server.WSConfig{
-				Addr: addr,
-				Path: path,
+			if c.wsConfig == nil {
+				c.wsConfig = &server.WSConfig{}
 			}
+			c.wsConfig.Addr = addr
+			c.wsConfig.Path = path
 		}
+	}
+}
+
+// WithWebSocketTLS enables MQTT over secure WebSocket (WSS) listener using certFile and keyFile.
+func WithWebSocketTLS(addr, path, certFile, keyFile string) Option {
+	return func(c *brokerConfig) {
+		if addr == "" && c.wsConfig == nil {
+			return
+		}
+		if c.wsConfig == nil {
+			c.wsConfig = &server.WSConfig{}
+		}
+		if addr != "" {
+			c.wsConfig.Addr = addr
+		}
+		if path != "" {
+			c.wsConfig.Path = path
+		}
+		c.wsConfig.CertFile = certFile
+		c.wsConfig.KeyFile = keyFile
 	}
 }
 
@@ -191,6 +267,49 @@ func WithRateLimit(connRate, connBurst, pubRate, pubBurst float64) Option {
 		c.rateLimitConnBst = int64(connBurst)
 		c.rateLimitPub = pubRate
 		c.rateLimitPubBst = int64(pubBurst)
+	}
+}
+
+// WithIPRateLimit configures per-source-IP connection handshake rate limiting.
+func WithIPRateLimit(ipRate float64, ipBurst int64) Option {
+	return func(c *brokerConfig) {
+		c.rateLimitIP = ipRate
+		c.rateLimitIPBst = ipBurst
+	}
+}
+
+// WithMaxConnections sets the maximum concurrent connections across all listeners (0 = unlimited).
+func WithMaxConnections(n int) Option {
+	return func(c *brokerConfig) {
+		c.maxConnections = n
+	}
+}
+
+// WithMaxSubscriptions sets the maximum active subscriptions per session (0 = unlimited).
+func WithMaxSubscriptions(n int) Option {
+	return func(c *brokerConfig) {
+		c.maxSubscriptions = n
+	}
+}
+
+// WithMaxTopicLevels sets the maximum allowed topic hierarchy levels separated by '/' (0 = unlimited).
+func WithMaxTopicLevels(n int) Option {
+	return func(c *brokerConfig) {
+		c.maxTopicLevels = n
+	}
+}
+
+// WithMaxPacketSize sets the maximum inbound MQTT packet size post-authentication (0 = default 4MB).
+func WithMaxPacketSize(size uint32) Option {
+	return func(c *brokerConfig) {
+		c.maxPacketSize = size
+	}
+}
+
+// WithWriteTimeout sets the write deadline applied to TLS and WebSocket connections.
+func WithWriteTimeout(d time.Duration) Option {
+	return func(c *brokerConfig) {
+		c.writeTimeout = d
 	}
 }
 
@@ -285,6 +404,25 @@ func WithClusterSecret(secret string) Option {
 			c.clusterConfig = &clusterConfigWrapper{}
 		}
 		c.clusterConfig.secret = secret
+	}
+}
+
+// WithClusterTLS configures optional TLS encryption for inter-node cluster mesh connections.
+func WithClusterTLS(serverTLS, clientTLS *tls.Config) Option {
+	return func(c *brokerConfig) {
+		if c.clusterConfig == nil {
+			c.clusterConfig = &clusterConfigWrapper{}
+		}
+		if serverTLS != nil {
+			c.clusterConfig.serverTLS = serverTLS.Clone()
+		} else {
+			c.clusterConfig.serverTLS = nil
+		}
+		if clientTLS != nil {
+			c.clusterConfig.clientTLS = clientTLS.Clone()
+		} else {
+			c.clusterConfig.clientTLS = nil
+		}
 	}
 }
 

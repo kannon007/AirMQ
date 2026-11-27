@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"mqtt/pkg/hook"
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/hook"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 const (

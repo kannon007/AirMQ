@@ -11,16 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"mqtt/core"
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/core"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
-
-var authPortSeq int32 = 19300
-
-func getNextAuthAddr() (string, string) {
-	port := atomic.AddInt32(&authPortSeq, 1)
-	return fmt.Sprintf("tcp://127.0.0.1:%d", port), fmt.Sprintf("127.0.0.1:%d", port)
-}
 
 // aclHook implements custom ACL rules:
 // - devA can only subscribe and publish to "devices/devA/#"
@@ -33,18 +26,33 @@ func (h *aclHook) Name() string { return "DeviceACLHook" }
 
 func (h *aclHook) OnAuthorize(ctx *core.ClientContext, action core.AuthAction, topic string) (bool, error) {
 	prefix := fmt.Sprintf("devices/%s/", ctx.ClientID)
-	// Allow only if topic starts with prefix or equals topic without trailing slash
 	if strings.HasPrefix(topic, prefix) || topic == strings.TrimSuffix(prefix, "/") {
 		return true, nil
 	}
 	return false, nil
 }
 
+// retainedReplayACLHook allows wildcard subscription to "devices/+/state" so SUBSCRIBE succeeds,
+// while restricting per-topic retained message replay and publish strictly to each device's own topic.
+type retainedReplayACLHook struct {
+	core.BaseHook
+}
+
+func (h *retainedReplayACLHook) Name() string { return "RetainedReplayACLHook" }
+
+func (h *retainedReplayACLHook) OnAuthorize(ctx *core.ClientContext, action core.AuthAction, topic string) (bool, error) {
+	if action == core.AuthActionSubscribe && topic == "devices/+/state" {
+		return true, nil
+	}
+	expectedPrefix := fmt.Sprintf("devices/%s/", ctx.ClientID)
+	return strings.HasPrefix(topic, expectedPrefix), nil
+}
+
 // TestIssue1_SubscribeAuthorization_CrossDeviceLeak verifies Issue 1:
 // OnAuthorize is called during SUBSCRIBE. Unauthorized subscriptions are rejected with 0x80 (MQTT 3.1.1)
 // or 0x87 (MQTT 5.0), and cross-device telemetry is NEVER leaked.
 func TestIssue1_SubscribeAuthorization_CrossDeviceLeak(t *testing.T) {
-	gnetAddr, dialAddr := getNextAuthAddr()
+	gnetAddr, dialAddr := allocFreeTCPAddr(t)
 	b, err := core.NewBroker(
 		core.WithTCP(gnetAddr),
 		core.WithMemoryStore(),
@@ -55,8 +63,7 @@ func TestIssue1_SubscribeAuthorization_CrossDeviceLeak(t *testing.T) {
 		t.Fatalf("Failed to initialize broker: %v", err)
 	}
 
-	go func() { _ = b.Start() }()
-	time.Sleep(150 * time.Millisecond)
+	startBrokerAndWait(t, b, dialAddr)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -71,18 +78,14 @@ func TestIssue1_SubscribeAuthorization_CrossDeviceLeak(t *testing.T) {
 	defer connA.Close()
 
 	sendConnect(t, connA, "devA", protocol.V311)
-	readConnack(t, connA)
+	readConnack(t, connA, protocol.V311)
 
 	// 2. Client A attempts to subscribe to devB's private topic: "devices/devB/#"
-	subPkt := &protocol.SubscribePacket{
+	sendPacket(t, connA, &protocol.SubscribePacket{
 		PacketID: 10,
-		Topics: []protocol.TopicSub{
-			{Topic: "devices/devB/#", QoS: 0},
-		},
-	}
-	sendPacket(t, connA, subPkt)
+		Topics:   []protocol.TopicSub{{Topic: "devices/devB/#", QoS: 0}},
+	})
 
-	// In MQTT 3.1.1, unauthorized topic filter in SUBACK MUST return 0x80 (Failure)
 	suback := readSuback(t, connA, protocol.V311)
 	if len(suback.ReturnCodes) != 1 || suback.ReturnCodes[0] != 0x80 {
 		t.Fatalf("Expected SUBACK return code 0x80 (failure), got: 0x%x", suback.ReturnCodes)
@@ -96,42 +99,35 @@ func TestIssue1_SubscribeAuthorization_CrossDeviceLeak(t *testing.T) {
 	defer connB.Close()
 
 	sendConnect(t, connB, "devB", protocol.V50)
-	readConnack(t, connB)
+	readConnack(t, connB, protocol.V50)
 
-	// Client B attempts to subscribe to devA's private topic: "devices/devA/#"
-	subPktB := &protocol.SubscribePacket{
+	sendPacket(t, connB, &protocol.SubscribePacket{
 		ProtocolLevel: protocol.V50,
 		PacketID:      20,
-		Topics: []protocol.TopicSub{
-			{Topic: "devices/devA/#", QoS: 1},
-		},
-	}
-	sendPacket(t, connB, subPktB)
+		Topics:        []protocol.TopicSub{{Topic: "devices/devA/#", QoS: 1}},
+	})
 
-	// In MQTT 5.0, SUBACK MUST return ReasonNotAuthorized (0x87)
 	subackB := readSuback(t, connB, protocol.V50)
 	if len(subackB.ReturnCodes) != 1 || subackB.ReturnCodes[0] != protocol.ReasonNotAuthorized {
 		t.Fatalf("Expected SUBACK return code 0x87 (ReasonNotAuthorized), got: 0x%x", subackB.ReturnCodes)
 	}
 
-	// 4. Now devB publishes telemetry to "devices/devB/telemetry".
-	// Even though devA tried to subscribe to it, devA must NEVER receive it.
-	pubPkt := &protocol.PublishPacket{
-		Topic:   "devices/devB/telemetry",
-		Payload: []byte(`{"temperature":25}`),
-		QoS:     0,
-	}
-	sendPacket(t, connB, pubPkt)
+	// 4. devB publishes telemetry to "devices/devB/telemetry"; devA must NEVER receive it.
+	sendPacket(t, connB, &protocol.PublishPacket{
+		ProtocolLevel: protocol.V50,
+		Topic:         "devices/devB/telemetry",
+		Payload:       []byte(`{"temperature":25}`),
+		QoS:           0,
+	})
 
-	// Verify devA receives nothing
-	assertNoData(t, connA, 300*time.Millisecond)
+	assertNoData(t, connA, 200*time.Millisecond)
 }
 
 // TestIssue1_PublishAuthorization verifies Issue 1:
 // OnAuthorize is called during PUBLISH. Unauthorized publishes are blocked, and for QoS 1 in MQTT 5.0,
 // broker returns PUBACK with ReasonNotAuthorized (0x87).
 func TestIssue1_PublishAuthorization(t *testing.T) {
-	gnetAddr, dialAddr := getNextAuthAddr()
+	gnetAddr, dialAddr := allocFreeTCPAddr(t)
 	b, err := core.NewBroker(
 		core.WithTCP(gnetAddr),
 		core.WithMemoryStore(),
@@ -142,15 +138,13 @@ func TestIssue1_PublishAuthorization(t *testing.T) {
 		t.Fatalf("Failed to initialize broker: %v", err)
 	}
 
-	go func() { _ = b.Start() }()
-	time.Sleep(150 * time.Millisecond)
+	startBrokerAndWait(t, b, dialAddr)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = b.Stop(ctx)
 	}()
 
-	// devA connects with MQTT 5.0
 	connA, err := net.Dial("tcp", dialAddr)
 	if err != nil {
 		t.Fatalf("devA failed to connect: %v", err)
@@ -158,19 +152,16 @@ func TestIssue1_PublishAuthorization(t *testing.T) {
 	defer connA.Close()
 
 	sendConnect(t, connA, "devA", protocol.V50)
-	readConnack(t, connA)
+	readConnack(t, connA, protocol.V50)
 
-	// devA attempts to publish to devB's topic: "devices/devB/cmd" (QoS 1)
-	pubPkt := &protocol.PublishPacket{
+	sendPacket(t, connA, &protocol.PublishPacket{
 		ProtocolLevel: protocol.V50,
 		PacketID:      101,
 		Topic:         "devices/devB/cmd",
 		Payload:       []byte(`{"command":"reboot"}`),
 		QoS:           1,
-	}
-	sendPacket(t, connA, pubPkt)
+	})
 
-	// Broker should reject and return PUBACK with ReasonNotAuthorized (0x87)
 	puback := readPuback(t, connA, protocol.V50)
 	if puback.PacketID != 101 || puback.ReasonCode != protocol.ReasonNotAuthorized {
 		t.Fatalf("Expected PUBACK with ReasonNotAuthorized (0x87), got code: 0x%x", puback.ReasonCode)
@@ -178,28 +169,28 @@ func TestIssue1_PublishAuthorization(t *testing.T) {
 }
 
 // TestIssue2_RetainedMessageReplay_Authorization verifies Issue 2:
-// Retained messages are subjected to OnAuthorize checks before delivery.
+// Retained messages matching a wildcard subscription are subjected to per-topic OnAuthorize checks:
+// authorized retained messages are replayed while unauthorized retained messages are suppressed.
 func TestIssue2_RetainedMessageReplay_Authorization(t *testing.T) {
-	gnetAddr, dialAddr := getNextAuthAddr()
+	gnetAddr, dialAddr := allocFreeTCPAddr(t)
 	b, err := core.NewBroker(
 		core.WithTCP(gnetAddr),
 		core.WithMemoryStore(),
 		core.WithMulticore(false),
-		core.WithHook(&aclHook{}),
+		core.WithHook(&retainedReplayACLHook{}),
 	)
 	if err != nil {
 		t.Fatalf("Failed to initialize broker: %v", err)
 	}
 
-	go func() { _ = b.Start() }()
-	time.Sleep(150 * time.Millisecond)
+	startBrokerAndWait(t, b, dialAddr)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = b.Stop(ctx)
 	}()
 
-	// 1. devB connects and publishes a retained message to "devices/devB/state"
+	// 1. devB connects and publishes a QoS 1 retained message to "devices/devB/state"
 	connB, err := net.Dial("tcp", dialAddr)
 	if err != nil {
 		t.Fatalf("devB dial failed: %v", err)
@@ -207,18 +198,18 @@ func TestIssue2_RetainedMessageReplay_Authorization(t *testing.T) {
 	defer connB.Close()
 
 	sendConnect(t, connB, "devB", protocol.V311)
-	readConnack(t, connB)
+	readConnack(t, connB, protocol.V311)
 
-	retainedMsg := &protocol.PublishPacket{
-		Topic:   "devices/devB/state",
-		Payload: []byte(`{"secret_state":"confidential"}`),
-		QoS:     0,
-		Retain:  true,
-	}
-	sendPacket(t, connB, retainedMsg)
-	time.Sleep(100 * time.Millisecond)
+	sendPacket(t, connB, &protocol.PublishPacket{
+		PacketID: 1,
+		Topic:    "devices/devB/state",
+		Payload:  []byte(`{"secret_state":"confidential"}`),
+		QoS:      1,
+		Retain:   true,
+	})
+	readPuback(t, connB, protocol.V311)
 
-	// 2. devA connects and subscribes to its own authorized topic "devices/devA/#"
+	// 2. devA connects and publishes an authorized QoS 1 retained message to "devices/devA/state"
 	connA, err := net.Dial("tcp", dialAddr)
 	if err != nil {
 		t.Fatalf("devA dial failed: %v", err)
@@ -226,25 +217,42 @@ func TestIssue2_RetainedMessageReplay_Authorization(t *testing.T) {
 	defer connA.Close()
 
 	sendConnect(t, connA, "devA", protocol.V311)
-	readConnack(t, connA)
+	readConnack(t, connA, protocol.V311)
 
-	subA := &protocol.SubscribePacket{
-		PacketID: 1,
-		Topics: []protocol.TopicSub{
-			{Topic: "devices/devA/#", QoS: 0},
-		},
+	sendPacket(t, connA, &protocol.PublishPacket{
+		PacketID: 2,
+		Topic:    "devices/devA/state",
+		Payload:  []byte(`{"public_state":"ok"}`),
+		QoS:      1,
+		Retain:   true,
+	})
+	readPuback(t, connA, protocol.V311)
+
+	// 3. devA subscribes to wildcard "devices/+/state" which matches BOTH retained topics.
+	// OnAuthorize allows "devices/+/state" at SUBSCRIBE, allows replay of "devices/devA/state",
+	// and DENIES replay of "devices/devB/state".
+	sendPacket(t, connA, &protocol.SubscribePacket{
+		PacketID: 3,
+		Topics:   []protocol.TopicSub{{Topic: "devices/+/state", QoS: 0}},
+	})
+	suback := readSuback(t, connA, protocol.V311)
+	if len(suback.ReturnCodes) != 1 || suback.ReturnCodes[0] != 0x00 {
+		t.Fatalf("Expected SUBACK 0x00 for wildcard subscription, got %v", suback.ReturnCodes)
 	}
-	sendPacket(t, connA, subA)
-	readSuback(t, connA, protocol.V311)
 
-	// devA must NOT receive devB's retained message
-	assertNoData(t, connA, 300*time.Millisecond)
+	// devA MUST receive its own authorized retained message...
+	rx := readPublish(t, connA, protocol.V311)
+	if rx.Topic != "devices/devA/state" || string(rx.Payload) != `{"public_state":"ok"}` {
+		t.Fatalf("Expected allowed retained message for devA, got topic=%q payload=%q", rx.Topic, string(rx.Payload))
+	}
+
+	// ...and MUST NOT receive devB's unauthorized retained message!
+	assertNoData(t, connA, 200*time.Millisecond)
 }
 
 // TestIssue3_StoreError_Propagation verifies Issue 3:
 // WithPebbleStore and WithBadgerStore surface filesystem errors instead of silently swallowing them.
 func TestIssue3_StoreError_Propagation(t *testing.T) {
-	// Create a regular temporary file
 	tmpFile, err := os.CreateTemp("", "airmq-store-file-*.tmp")
 	if err != nil {
 		t.Fatalf("Failed to create temp file: %v", err)
@@ -253,7 +261,6 @@ func TestIssue3_StoreError_Propagation(t *testing.T) {
 	tmpFile.Close()
 	defer os.Remove(tmpFilePath)
 
-	// Pebble requires a directory, passing a file must fail
 	_, err = core.NewBroker(
 		core.WithTCP(":0"),
 		core.WithPebbleStore(tmpFilePath),
@@ -265,7 +272,6 @@ func TestIssue3_StoreError_Propagation(t *testing.T) {
 		t.Fatalf("Expected error message mentioning pebble store, got: %v", err)
 	}
 
-	// BadgerDB on an invalid path (file instead of dir) must also fail
 	_, err = core.NewBroker(
 		core.WithTCP(":0"),
 		core.WithBadgerStore(tmpFilePath),
@@ -287,7 +293,7 @@ func TestIssue4_ConnectOnlyHook_PublishBypass(t *testing.T) {
 	}
 
 	ch := &connectHook{}
-	gnetAddr, dialAddr := getNextAuthAddr()
+	gnetAddr, dialAddr := allocFreeTCPAddr(t)
 	b, err := core.NewBroker(
 		core.WithTCP(gnetAddr),
 		core.WithMemoryStore(),
@@ -298,7 +304,6 @@ func TestIssue4_ConnectOnlyHook_PublishBypass(t *testing.T) {
 		t.Fatalf("Failed to initialize broker: %v", err)
 	}
 
-	// HasPublishHooks MUST be false
 	if b.Server().HookManager().HasPublishHooks() {
 		t.Fatal("Expected HasPublishHooks() to be false when only a connect hook is registered")
 	}
@@ -306,8 +311,7 @@ func TestIssue4_ConnectOnlyHook_PublishBypass(t *testing.T) {
 		t.Fatal("Expected HasAuthorizeHooks() to be false when only a connect hook is registered")
 	}
 
-	go func() { _ = b.Start() }()
-	time.Sleep(150 * time.Millisecond)
+	startBrokerAndWait(t, b, dialAddr)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -321,21 +325,16 @@ func TestIssue4_ConnectOnlyHook_PublishBypass(t *testing.T) {
 	defer conn.Close()
 
 	sendConnect(t, conn, "client-test", protocol.V311)
-	readConnack(t, conn)
+	readConnack(t, conn, protocol.V311)
 }
 
 // TestPebbleStore_BrokerPersistence_AcrossRestart verifies data persistence across server restarts.
 func TestPebbleStore_BrokerPersistence_AcrossRestart(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "airmq-pebble-restart-*")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
-
+	tempDir := t.TempDir()
 	pebbleDir := filepath.Join(tempDir, "pebble_data")
 
-	// Phase 1: Start Broker 1 with PebbleStore, publish a retained message
-	gnetAddr1, dialAddr1 := getNextAuthAddr()
+	// Phase 1: Start Broker 1 with PebbleStore, publish a QoS 1 retained message
+	gnetAddr1, dialAddr1 := allocFreeTCPAddr(t)
 	b1, err := core.NewBroker(
 		core.WithTCP(gnetAddr1),
 		core.WithPebbleStore(pebbleDir),
@@ -345,34 +344,35 @@ func TestPebbleStore_BrokerPersistence_AcrossRestart(t *testing.T) {
 		t.Fatalf("Broker 1 creation failed: %v", err)
 	}
 
-	go func() { _ = b1.Start() }()
-	time.Sleep(150 * time.Millisecond)
+	startBrokerAndWait(t, b1, dialAddr1)
 
 	conn1, err := net.Dial("tcp", dialAddr1)
 	if err != nil {
 		t.Fatalf("Failed to connect to Broker 1: %v", err)
 	}
 	sendConnect(t, conn1, "publisher-1", protocol.V311)
-	readConnack(t, conn1)
+	readConnack(t, conn1, protocol.V311)
 
-	retainedMsg := &protocol.PublishPacket{
-		Topic:   "system/config/mode",
-		Payload: []byte("industrial-mode-active"),
-		QoS:     0,
-		Retain:  true,
-	}
-	sendPacket(t, conn1, retainedMsg)
-	time.Sleep(100 * time.Millisecond)
-	conn1.Close()
+	sendPacket(t, conn1, &protocol.PublishPacket{
+		PacketID: 1,
+		Topic:    "system/config/mode",
+		Payload:  []byte("industrial-mode-active"),
+		QoS:      1,
+		Retain:   true,
+	})
+	readPuback(t, conn1, protocol.V311)
+	_ = conn1.Close()
 
 	// Gracefully stop Broker 1
 	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
-	_ = b1.Stop(ctx1)
+	if err := b1.Stop(ctx1); err != nil {
+		cancel1()
+		t.Fatalf("Broker 1 stop failed: %v", err)
+	}
 	cancel1()
-	time.Sleep(100 * time.Millisecond)
 
 	// Phase 2: Start Broker 2 on the SAME PebbleStore directory
-	gnetAddr2, dialAddr2 := getNextAuthAddr()
+	gnetAddr2, dialAddr2 := allocFreeTCPAddr(t)
 	b2, err := core.NewBroker(
 		core.WithTCP(gnetAddr2),
 		core.WithPebbleStore(pebbleDir),
@@ -382,15 +382,13 @@ func TestPebbleStore_BrokerPersistence_AcrossRestart(t *testing.T) {
 		t.Fatalf("Broker 2 creation failed with persisted store: %v", err)
 	}
 
-	go func() { _ = b2.Start() }()
-	time.Sleep(150 * time.Millisecond)
+	startBrokerAndWait(t, b2, dialAddr2)
 	defer func() {
 		ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel2()
 		_ = b2.Stop(ctx2)
 	}()
 
-	// Connect a new subscriber to Broker 2 and subscribe to "system/config/+"
 	conn2, err := net.Dial("tcp", dialAddr2)
 	if err != nil {
 		t.Fatalf("Failed to connect to Broker 2: %v", err)
@@ -398,7 +396,7 @@ func TestPebbleStore_BrokerPersistence_AcrossRestart(t *testing.T) {
 	defer conn2.Close()
 
 	sendConnect(t, conn2, "subscriber-after-restart", protocol.V311)
-	readConnack(t, conn2)
+	readConnack(t, conn2, protocol.V311)
 
 	sendPacket(t, conn2, &protocol.SubscribePacket{
 		PacketID: 55,
@@ -406,105 +404,8 @@ func TestPebbleStore_BrokerPersistence_AcrossRestart(t *testing.T) {
 	})
 	readSuback(t, conn2, protocol.V311)
 
-	// The subscriber must receive the persisted retained message across broker restart
-	_ = conn2.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 512)
-	n, err := conn2.Read(buf)
-	if err != nil {
-		t.Fatalf("Failed to read retained message after restart: %v", err)
-	}
-	pkt, _, err := protocol.DecodePacket(buf[:n], protocol.V311)
-	if err != nil {
-		t.Fatalf("Failed to decode packet: %v", err)
-	}
-	pubPkt, ok := pkt.(*protocol.PublishPacket)
-	if !ok || pubPkt.Topic != "system/config/mode" || string(pubPkt.Payload) != "industrial-mode-active" {
-		t.Fatalf("Persisted retained message mismatch: %v", pkt)
-	}
-}
-
-// Helper test utilities
-
-func sendPacket(t *testing.T, conn net.Conn, pkt protocol.Packet) {
-	t.Helper()
-	data, err := pkt.Encode()
-	if err != nil {
-		t.Fatalf("Encode failed: %v", err)
-	}
-	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	if _, err := conn.Write(data); err != nil {
-		t.Fatalf("Write failed: %v", err)
-	}
-}
-
-func sendConnect(t *testing.T, conn net.Conn, clientID string, protoLevel byte) {
-	t.Helper()
-	pkt := &protocol.ConnectPacket{
-		ProtocolName:  "MQTT",
-		ProtocolLevel: protoLevel,
-		CleanSession:  true,
-		ClientID:      clientID,
-	}
-	sendPacket(t, conn, pkt)
-}
-
-func readConnack(t *testing.T, conn net.Conn) {
-	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 64)
-	n, err := conn.Read(buf)
-	if err != nil || n < 4 || buf[0] != 0x20 {
-		t.Fatalf("Failed to read CONNACK: %v, n=%d", err, n)
-	}
-}
-
-func readSuback(t *testing.T, conn net.Conn, protoLevel byte) *protocol.SubackPacket {
-	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 256)
-	n, err := conn.Read(buf)
-	if err != nil || n < 3 {
-		t.Fatalf("Failed to read SUBACK: %v, n=%d", err, n)
-	}
-	pkt, _, err := protocol.DecodePacket(buf[:n], protoLevel)
-	if err != nil {
-		t.Fatalf("Failed to decode SUBACK: %v", err)
-	}
-	suback, ok := pkt.(*protocol.SubackPacket)
-	if !ok {
-		t.Fatalf("Expected SubackPacket, got: %T", pkt)
-	}
-	return suback
-}
-
-func readPuback(t *testing.T, conn net.Conn, protoLevel byte) *protocol.PubackPacket {
-	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 256)
-	n, err := conn.Read(buf)
-	if err != nil || n < 4 {
-		t.Fatalf("Failed to read PUBACK: %v, n=%d", err, n)
-	}
-	pkt, _, err := protocol.DecodePacket(buf[:n], protoLevel)
-	if err != nil {
-		t.Fatalf("Failed to decode PUBACK: %v", err)
-	}
-	puback, ok := pkt.(*protocol.PubackPacket)
-	if !ok {
-		t.Fatalf("Expected PubackPacket, got: %T", pkt)
-	}
-	return puback
-}
-
-func assertNoData(t *testing.T, conn net.Conn, d time.Duration) {
-	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(d))
-	buf := make([]byte, 256)
-	n, err := conn.Read(buf)
-	if n > 0 {
-		t.Fatalf("Expected no data, but received %d bytes: %x", n, buf[:n])
-	}
-	if err == nil {
-		t.Fatalf("Expected timeout error, got nil")
+	pubPkt := readPublish(t, conn2, protocol.V311)
+	if pubPkt.Topic != "system/config/mode" || string(pubPkt.Payload) != "industrial-mode-active" {
+		t.Fatalf("Persisted retained message mismatch: topic=%q payload=%q", pubPkt.Topic, string(pubPkt.Payload))
 	}
 }

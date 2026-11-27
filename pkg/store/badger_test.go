@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 func TestBadgerStoreRetainedAndOffline(t *testing.T) {

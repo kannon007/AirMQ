@@ -14,7 +14,7 @@ import (
 	"time"
 	"unsafe"
 
-	"mqtt/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
 func TestRecord_EncodeDecode_CRC(t *testing.T) {

@@ -25,11 +25,11 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"mqtt/pkg/cluster"
-	"mqtt/pkg/hook"
-	"mqtt/pkg/pipeline"
-	"mqtt/pkg/protocol"
-	"mqtt/pkg/store"
+	"github.com/kannon007/AirMQ/pkg/cluster"
+	"github.com/kannon007/AirMQ/pkg/hook"
+	"github.com/kannon007/AirMQ/pkg/pipeline"
+	"github.com/kannon007/AirMQ/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/store"
 )
 
 func TestRegression_MQIsdp12ByteAndPanicImmunity(t *testing.T) {
