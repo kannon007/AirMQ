@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -24,12 +26,35 @@ type NATSBatchWriter interface {
 	Close() error
 }
 
-// NATSSink delivers records to a NATS JetStream server.
+type natsWireOptions struct {
+	tlsEnabled       bool
+	tlsSkipVerify    bool
+	tlsServerName    string
+	token            string
+	user             string
+	pass             string
+	stream           string
+	requireJetStream bool
+}
+
+type natsServerInfo struct {
+	ServerID     string `json:"server_id"`
+	TLSRequired  bool   `json:"tls_required"`
+	AuthRequired bool   `json:"auth_required"`
+	Headers      bool   `json:"headers"`
+	MaxPayload   int64  `json:"max_payload"`
+	JetStream    bool   `json:"jetstream"`
+}
+
+// NATSSink delivers records to a NATS / JetStream server using pure-Go NATS wire protocol.
+// Messages are published to NATS subjects via PUB/HPUB; when JetStream is enabled on the
+// target server, any stream configured to capture those subjects persists them automatically.
 type NATSSink struct {
 	mu             sync.RWMutex
 	servers        []string
 	defaultSubject string
 	stream         string
+	opts           natsWireOptions
 	writer         NATSBatchWriter
 	customWriter   bool
 }
@@ -62,20 +87,78 @@ func (n *NATSSink) Init(ctx context.Context, config map[string]any) error {
 		} else if topic, ok := config["topic"].(string); ok && topic != "" {
 			n.defaultSubject = topic
 		}
-		if stream, ok := config["stream"].(string); ok && stream != "" {
-			n.stream = stream
+		if rawStream, exists := config["stream"]; exists {
+			if stream, ok := rawStream.(string); ok {
+				n.stream = stream
+			}
 		}
+		n.opts = parseNATSOptions(config, n.stream)
+	} else {
+		n.opts.stream = n.stream
 	}
 
 	if !n.customWriter {
 		if n.writer != nil {
 			_ = n.writer.Close()
 		}
-		n.writer = newNATSWireWriter(n.servers, n.defaultSubject)
+		n.writer = newNATSWireWriterWithOptions(n.servers, n.defaultSubject, n.opts)
 	}
 
-	log.Printf("[NATSSink] Initialized for servers=%v, defaultSubject=%s, stream=%s", n.servers, n.defaultSubject, n.stream)
+	log.Printf("[NATSSink] Initialized for servers=%v, defaultSubject=%s, stream=%s, tls=%v",
+		n.servers, n.defaultSubject, n.stream, n.opts.tlsEnabled)
 	return nil
+}
+
+// Stream returns the configured JetStream stream name (for subject-capture metadata/diagnostics).
+func (n *NATSSink) Stream() string {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.stream
+}
+
+func parseNATSOptions(cfg map[string]any, stream string) natsWireOptions {
+	opts := natsWireOptions{
+		stream:           stream,
+		tlsEnabled:       extractBool(cfg, "tls"),
+		tlsSkipVerify:    extractBool(cfg, "tls_insecure_skip_verify") || extractBool(cfg, "insecure_skip_verify"),
+		requireJetStream: extractBool(cfg, "jetstream") || extractBool(cfg, "require_jetstream"),
+	}
+	if sn, ok := cfg["tls_server_name"].(string); ok {
+		opts.tlsServerName = sn
+	}
+	if tok, ok := cfg["token"].(string); ok {
+		opts.token = tok
+	}
+	if u, ok := cfg["user"].(string); ok && u != "" {
+		opts.user = u
+	} else if u, ok := cfg["username"].(string); ok && u != "" {
+		opts.user = u
+	}
+	if p, ok := cfg["pass"].(string); ok && p != "" {
+		opts.pass = p
+	} else if p, ok := cfg["password"].(string); ok && p != "" {
+		opts.pass = p
+	}
+	return opts
+}
+
+func extractBool(cfg map[string]any, key string) bool {
+	if cfg == nil {
+		return false
+	}
+	raw, ok := cfg[key]
+	if !ok || raw == nil {
+		return false
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v
+	case string:
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		return err == nil && b
+	default:
+		return false
+	}
 }
 
 // SetWriter allows injecting a custom or mock NATS writer for testing.
@@ -114,6 +197,7 @@ func (n *NATSSink) Ping(ctx context.Context) error {
 	n.mu.RLock()
 	servers := make([]string, len(n.servers))
 	copy(servers, n.servers)
+	opts := n.opts
 	n.mu.RUnlock()
 
 	if len(servers) == 0 {
@@ -123,7 +207,7 @@ func (n *NATSSink) Ping(ctx context.Context) error {
 	var lastErr error
 	for _, srv := range servers {
 		addr := cleanServerAddr(srv, "4222")
-		if err := probeNATSServer(ctx, addr); err == nil {
+		if err := probeNATSServer(ctx, addr, opts); err == nil {
 			return nil
 		} else {
 			lastErr = err
@@ -152,7 +236,7 @@ func (n *NATSSink) UpdateServers(servers []string) {
 			if n.writer != nil {
 				_ = n.writer.Close()
 			}
-			n.writer = newNATSWireWriter(n.servers, n.defaultSubject)
+			n.writer = newNATSWireWriterWithOptions(n.servers, n.defaultSubject, n.opts)
 		}
 	}
 }
@@ -170,46 +254,141 @@ func (n *NATSSink) Close() error {
 	return nil
 }
 
-// probeNATSServer establishes a TCP connection and verifies a real NATS INFO + CONNECT + PING/PONG handshake.
-func probeNATSServer(ctx context.Context, addr string) error {
+func buildNATSTLSConfig(addr string, opts natsWireOptions) *tls.Config {
+	serverName := opts.tlsServerName
+	if serverName == "" {
+		host, _, err := net.SplitHostPort(addr)
+		if err == nil {
+			serverName = host
+		}
+	}
+	return &tls.Config{
+		InsecureSkipVerify: opts.tlsSkipVerify,
+		ServerName:         serverName,
+		MinVersion:         tls.VersionTLS12,
+	}
+}
+
+func dialAndHandshakeNATS(ctx context.Context, addr string, opts natsWireOptions) (net.Conn, *bufio.Reader, *bufio.Writer, error) {
 	d := net.Dialer{Timeout: 3 * time.Second}
+	if opts.tlsEnabled {
+		tlsCfg := buildNATSTLSConfig(addr, opts)
+		tlsDialer := tls.Dialer{NetDialer: &d, Config: tlsCfg}
+		tlsConn, err := tlsDialer.DialContext(ctx, "tcp", addr)
+		if err == nil {
+			setConnDeadline(tlsConn, ctx, 3*time.Second)
+			br := bufio.NewReaderSize(tlsConn, 32*1024)
+			bw := bufio.NewWriterSize(tlsConn, 64*1024)
+			if _, _, _, hsErr := performNATSHandshake(tlsConn, br, bw, true, addr, opts); hsErr != nil {
+				_ = tlsConn.Close()
+				return nil, nil, nil, hsErr
+			}
+			return tlsConn, br, bw, nil
+		}
+		// If server sent plaintext INFO first (standard NATS STARTTLS), fall back to TCP + INFO -> tls.Client upgrade.
+		var rhe tls.RecordHeaderError
+		if !errors.As(err, &rhe) || (!bytes.HasPrefix(rhe.RecordHeader[:], []byte("INFO ")) && !bytes.HasPrefix(rhe.RecordHeader[:], []byte("INFO{"))) {
+			return nil, nil, nil, err
+		}
+	}
+
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
-	defer conn.Close()
-
 	setConnDeadline(conn, ctx, 3*time.Second)
-	reader := bufio.NewReader(conn)
-	writer := bufio.NewWriter(conn)
+	br := bufio.NewReaderSize(conn, 32*1024)
+	bw := bufio.NewWriterSize(conn, 64*1024)
+	finalConn, br, bw, err := performNATSHandshake(conn, br, bw, false, addr, opts)
+	if err != nil {
+		_ = finalConn.Close()
+		return nil, nil, nil, err
+	}
+	return finalConn, br, bw, nil
+}
 
-	if err := performNATSHandshake(reader, writer); err != nil {
+// probeNATSServer establishes a TCP/TLS connection and verifies a real NATS INFO + CONNECT + PING/PONG handshake.
+func probeNATSServer(ctx context.Context, addr string, opts natsWireOptions) error {
+	conn, _, _, err := dialAndHandshakeNATS(ctx, addr, opts)
+	if err != nil {
 		return fmt.Errorf("nats handshake failed on %s: %w", addr, err)
 	}
+	_ = conn.Close()
 	return nil
 }
 
-func performNATSHandshake(reader *bufio.Reader, writer *bufio.Writer) error {
+func performNATSHandshake(conn net.Conn, reader *bufio.Reader, writer *bufio.Writer, alreadyTLS bool, addr string, opts natsWireOptions) (net.Conn, *bufio.Reader, *bufio.Writer, error) {
 	line, err := reader.ReadString('\n')
 	if err != nil {
-		return fmt.Errorf("failed to read INFO: %w", err)
+		return conn, reader, writer, fmt.Errorf("failed to read INFO: %w", err)
 	}
 	if !strings.HasPrefix(line, "INFO ") && !strings.HasPrefix(line, "INFO{") {
-		return fmt.Errorf("unexpected NATS greeting: %q", strings.TrimSpace(line))
+		return conn, reader, writer, fmt.Errorf("unexpected NATS greeting: %q", strings.TrimSpace(line))
 	}
 
-	if _, err := writer.WriteString("CONNECT {\"verbose\":false,\"pedantic\":false,\"lang\":\"go\",\"version\":\"1.0.0\"}\r\nPING\r\n"); err != nil {
-		return fmt.Errorf("failed to write CONNECT/PING: %w", err)
+	infoPayload := strings.TrimSpace(strings.TrimPrefix(line, "INFO"))
+	var info natsServerInfo
+	if err := json.Unmarshal([]byte(infoPayload), &info); err != nil {
+		return conn, reader, writer, fmt.Errorf("invalid NATS INFO JSON: %w", err)
+	}
+
+	if opts.requireJetStream && !info.JetStream {
+		return conn, reader, writer, fmt.Errorf("nats server %s does not have JetStream enabled (stream=%q)", addr, opts.stream)
+	}
+
+	if (info.TLSRequired || opts.tlsEnabled) && !alreadyTLS {
+		tlsConn := tls.Client(conn, buildNATSTLSConfig(addr, opts))
+		if err := tlsConn.Handshake(); err != nil {
+			return conn, reader, writer, fmt.Errorf("nats TLS upgrade failed: %w", err)
+		}
+		conn = tlsConn
+		reader = bufio.NewReaderSize(conn, 32*1024)
+		writer = bufio.NewWriterSize(conn, 64*1024)
+	}
+
+	connectPayload := struct {
+		Verbose  bool   `json:"verbose"`
+		Pedantic bool   `json:"pedantic"`
+		Lang     string `json:"lang"`
+		Version  string `json:"version"`
+		Token    string `json:"auth_token,omitempty"`
+		User     string `json:"user,omitempty"`
+		Pass     string `json:"pass,omitempty"`
+	}{
+		Verbose:  false,
+		Pedantic: false,
+		Lang:     "go",
+		Version:  "1.0.0",
+		Token:    opts.token,
+		User:     opts.user,
+		Pass:     opts.pass,
+	}
+	connectJSON, err := json.Marshal(connectPayload)
+	if err != nil {
+		return conn, reader, writer, fmt.Errorf("failed to marshal CONNECT: %w", err)
+	}
+
+	if _, err := writer.WriteString("CONNECT "); err != nil {
+		return conn, reader, writer, fmt.Errorf("failed to write CONNECT: %w", err)
+	}
+	if _, err := writer.Write(connectJSON); err != nil {
+		return conn, reader, writer, fmt.Errorf("failed to write CONNECT payload: %w", err)
+	}
+	if _, err := writer.WriteString("\r\nPING\r\n"); err != nil {
+		return conn, reader, writer, fmt.Errorf("failed to write PING: %w", err)
 	}
 	if err := writer.Flush(); err != nil {
-		return fmt.Errorf("failed to flush CONNECT/PING: %w", err)
+		return conn, reader, writer, fmt.Errorf("failed to flush CONNECT/PING: %w", err)
 	}
 
-	return waitForNATSPong(reader)
+	if err := waitForNATSPong(reader, writer); err != nil {
+		return conn, reader, writer, err
+	}
+	return conn, reader, writer, nil
 }
 
-func waitForNATSPong(reader *bufio.Reader) error {
-	for i := 0; i < 8; i++ {
+func waitForNATSPong(reader *bufio.Reader, writer *bufio.Writer) error {
+	for i := 0; i < 64; i++ {
 		resp, err := reader.ReadString('\n')
 		if err != nil {
 			return fmt.Errorf("failed to read PONG: %w", err)
@@ -218,7 +397,16 @@ func waitForNATSPong(reader *bufio.Reader) error {
 		if trimmed == "PONG" {
 			return nil
 		}
-		if trimmed == "+OK" || trimmed == "PING" {
+		if trimmed == "+OK" {
+			continue
+		}
+		if trimmed == "PING" {
+			if _, err := writer.WriteString("PONG\r\n"); err != nil {
+				return fmt.Errorf("failed to write PONG for server PING: %w", err)
+			}
+			if err := writer.Flush(); err != nil {
+				return fmt.Errorf("failed to flush PONG for server PING: %w", err)
+			}
 			continue
 		}
 		if strings.HasPrefix(trimmed, "-ERR") {
@@ -291,11 +479,12 @@ func extractStringList(cfg map[string]any, key string) []string {
 	return nil
 }
 
-// natsWireWriter is a persistent pure-Go NATS TCP wire-protocol client.
+// natsWireWriter is a persistent pure-Go NATS TCP/TLS wire-protocol client.
 type natsWireWriter struct {
 	mu             sync.Mutex
 	servers        []string
 	defaultSubject string
+	opts           natsWireOptions
 	conn           net.Conn
 	br             *bufio.Reader
 	bw             *bufio.Writer
@@ -304,6 +493,10 @@ type natsWireWriter struct {
 }
 
 func newNATSWireWriter(servers []string, defaultSubject string) *natsWireWriter {
+	return newNATSWireWriterWithOptions(servers, defaultSubject, natsWireOptions{})
+}
+
+func newNATSWireWriterWithOptions(servers []string, defaultSubject string, opts natsWireOptions) *natsWireWriter {
 	cp := make([]string, len(servers))
 	copy(cp, servers)
 	if defaultSubject == "" {
@@ -312,6 +505,7 @@ func newNATSWireWriter(servers []string, defaultSubject string) *natsWireWriter 
 	return &natsWireWriter{
 		servers:        cp,
 		defaultSubject: defaultSubject,
+		opts:           opts,
 	}
 }
 
@@ -322,23 +516,12 @@ func (w *natsWireWriter) dialAndHandshakeLocked(ctx context.Context) error {
 
 	var lastErr error
 	n := len(w.servers)
-	d := net.Dialer{Timeout: 3 * time.Second}
 
 	for i := 0; i < n; i++ {
 		idx := (w.nextIdx + i) % n
 		addr := cleanServerAddr(w.servers[idx], "4222")
-		conn, err := d.DialContext(ctx, "tcp", addr)
+		conn, br, bw, err := dialAndHandshakeNATS(ctx, addr, w.opts)
 		if err != nil {
-			lastErr = err
-			continue
-		}
-
-		setConnDeadline(conn, ctx, 3*time.Second)
-		br := bufio.NewReaderSize(conn, 32*1024)
-		bw := bufio.NewWriterSize(conn, 64*1024)
-
-		if err := performNATSHandshake(br, bw); err != nil {
-			_ = conn.Close()
 			lastErr = err
 			continue
 		}
@@ -363,9 +546,40 @@ func (w *natsWireWriter) closeLocked() {
 	}
 }
 
+func validateNATSBatch(records []*Record, defaultSubject string) error {
+	for _, rec := range records {
+		subj := rec.Target
+		if subj == "" {
+			subj = defaultSubject
+		}
+		if strings.ContainsAny(subj, "\r\n\t\x00") {
+			return fmt.Errorf("nats: invalid control characters in subject %q", subj)
+		}
+		subj = strings.ReplaceAll(subj, " ", "_")
+		if subj == "" {
+			return errors.New("nats: empty subject")
+		}
+		for k, v := range rec.Headers {
+			if k == "_rule_id" {
+				continue
+			}
+			if k == "" || strings.ContainsAny(k, "\r\n:\x00") {
+				return fmt.Errorf("nats: invalid header key %q", k)
+			}
+			if strings.ContainsAny(v, "\r\n\x00") {
+				return fmt.Errorf("nats: invalid header value for key %q", k)
+			}
+		}
+	}
+	return nil
+}
+
 func (w *natsWireWriter) WriteMessages(ctx context.Context, records []*Record) error {
 	if len(records) == 0 {
 		return nil
+	}
+	if err := validateNATSBatch(records, w.defaultSubject); err != nil {
+		return err
 	}
 
 	w.mu.Lock()
@@ -451,7 +665,7 @@ func (w *natsWireWriter) sendBatchLocked(records []*Record) error {
 	if err := w.bw.Flush(); err != nil {
 		return err
 	}
-	return waitForNATSPong(w.br)
+	return waitForNATSPong(w.br, w.bw)
 }
 
 func (w *natsWireWriter) Close() error {

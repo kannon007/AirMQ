@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -436,6 +437,77 @@ func TestPipeline_ProcessorPanicRecovery(t *testing.T) {
 	))
 	if err := p2.Execute(context.Background(), msg); err != nil {
 		t.Fatalf("Normal pipeline should execute cleanly: %v", err)
+	}
+}
+
+func TestPipe_ConcurrentClearAddRemoveAndProcess(t *testing.T) {
+	p := NewPipe()
+	p.Add("", NewFuncProcessor(func(c *Context) bool { return true }, func(c *Context) error { return nil }))
+	if names := p.ProcessorNames(); len(names) != 1 || names[0] != "proc_1" {
+		t.Fatalf("expected default proc_1, got %v", names)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			p.Add("pA", NewFuncProcessor(func(c *Context) bool { return true }, func(c *Context) error { return nil }))
+			p.Remove("pA")
+			p.Clear()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = p.Execute(context.Background(), &Message{Topic: "t/1", Payload: []byte("ok")})
+		}
+	}()
+	wg.Wait()
+}
+
+func TestPipe_AbortNilReturnCountsError_And_SampleRatePowerOfTwo(t *testing.T) {
+	p := NewPipe().SetSampleRate(10)
+	if p.sampleMask != 15 {
+		t.Fatalf("expected SetSampleRate(10) to round up to 16 (mask=15), got mask=%d", p.sampleMask)
+	}
+
+	abortErr := errors.New("aborted via context")
+	p.Add("abort_nil", NewFuncProcessor(
+		func(c *Context) bool { return true },
+		func(c *Context) error {
+			c.Abort(abortErr)
+			return nil
+		},
+	))
+
+	err := p.Execute(context.Background(), &Message{Topic: "t/abort"})
+	if !errors.Is(err, abortErr) {
+		t.Fatalf("expected abortErr, got %v", err)
+	}
+	stats := p.Stats()
+	if stats[0].ErrorCount != 1 {
+		t.Fatalf("expected ErrorCount=1 when c.Abort(err) returns nil, got %d", stats[0].ErrorCount)
+	}
+}
+
+func TestRouter_LeadingSlashMultiLevelWildcard(t *testing.T) {
+	r := NewRouter()
+	var hits int
+	p := NewPipe().Add("hit", NewFuncProcessor(
+		func(c *Context) bool { return true },
+		func(c *Context) error {
+			hits++
+			return nil
+		},
+	))
+	r.Handle("/#", p)
+
+	_ = r.Process(context.Background(), &Message{Topic: "/sensors/temp"})
+	_ = r.Process(context.Background(), &Message{Topic: "/"})
+	_ = r.Process(context.Background(), &Message{Topic: "sensors/temp"})
+	if hits != 2 {
+		t.Fatalf("expected /# to match '/sensors/temp' and '/' (2 hits), got %d", hits)
 	}
 }
 

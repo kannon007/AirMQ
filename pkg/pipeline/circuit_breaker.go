@@ -123,6 +123,28 @@ func (cb *CircuitBreaker) RecordFailure() {
 	cb.halfOpenProbing.Store(false)
 }
 
+// AbortProbe releases an in-flight Half-Open probe reservation without tripping the breaker.
+func (cb *CircuitBreaker) AbortProbe() {
+	cb.halfOpenProbing.Store(false)
+}
+
+// CanAttempt reports whether the breaker is currently likely to accept a call without mutating state.
+func (cb *CircuitBreaker) CanAttempt() bool {
+	cb.mu.RLock()
+	defer cb.mu.RUnlock()
+
+	switch cb.state {
+	case CircuitClosed:
+		return true
+	case CircuitOpen:
+		return time.Since(cb.openedAt) >= cb.cfg.RecoveryTimeout
+	case CircuitHalfOpen:
+		return !cb.halfOpenProbing.Load()
+	default:
+		return false
+	}
+}
+
 // State returns the current circuit state.
 func (cb *CircuitBreaker) State() CircuitState {
 	cb.mu.RLock()

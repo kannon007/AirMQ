@@ -3,6 +3,8 @@ package pipeline
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"io"
 	"net"
 	"strconv"
@@ -259,5 +261,182 @@ func TestNATSSink_SendBatch_UnreachableFails(t *testing.T) {
 	}
 	if len(failed) != 1 {
 		t.Fatalf("expected 1 failed record, got %d", len(failed))
+	}
+}
+
+func TestNATSSink_CRLFInjectionRejected(t *testing.T) {
+	addr, msgs, mu, stop := startMockNATSServer(t)
+	defer stop()
+
+	sink := NewNATSSink()
+	defer sink.Close()
+	_ = sink.Init(context.Background(), map[string]any{"servers": []string{addr}})
+
+	// 1. Subject CRLF injection must be rejected before writing to wire
+	badSubj := AcquireRecord()
+	badSubj.Target = "legit\r\nPUB injected 4\r\nevil"
+	badSubj.Value = []byte("ok")
+	defer ReleaseRecord(badSubj)
+	if failed, err := sink.SendBatch(context.Background(), []*Record{badSubj}); err == nil || len(failed) != 1 {
+		t.Fatalf("expected CRLF subject injection to be rejected, got failed=%d err=%v", len(failed), err)
+	}
+
+	// 2. Header key CRLF injection
+	badHdrKey := AcquireRecord()
+	badHdrKey.Target = "safe.subj"
+	badHdrKey.Headers["X-Test\r\nInjected"] = "val"
+	badHdrKey.Value = []byte("ok")
+	defer ReleaseRecord(badHdrKey)
+	if failed, err := sink.SendBatch(context.Background(), []*Record{badHdrKey}); err == nil || len(failed) != 1 {
+		t.Fatalf("expected CRLF header key to be rejected, got failed=%d err=%v", len(failed), err)
+	}
+
+	// 3. Header value CRLF injection
+	badHdrVal := AcquireRecord()
+	badHdrVal.Target = "safe.subj"
+	badHdrVal.Headers["X-Test"] = "val\r\nPUB injected 1\r\nx"
+	badHdrVal.Value = []byte("ok")
+	defer ReleaseRecord(badHdrVal)
+	if failed, err := sink.SendBatch(context.Background(), []*Record{badHdrVal}); err == nil || len(failed) != 1 {
+		t.Fatalf("expected CRLF header value to be rejected, got failed=%d err=%v", len(failed), err)
+	}
+
+	mu.Lock()
+	count := len(*msgs)
+	mu.Unlock()
+	if count != 0 {
+		t.Fatalf("expected 0 messages sent on CRLF rejections, got %d", count)
+	}
+}
+
+func TestNATSSink_ServerPingPongHandled(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var pongCount int
+	var mu sync.Mutex
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = conn.Write([]byte("INFO {\"server_id\":\"ping-test\"}\r\n"))
+				r := bufio.NewReader(conn)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					trimmed := strings.TrimSpace(line)
+					switch {
+					case strings.HasPrefix(trimmed, "CONNECT "):
+						// Send a server PING before answering client's PING
+						_, _ = conn.Write([]byte("PING\r\n"))
+					case trimmed == "PONG":
+						mu.Lock()
+						pongCount++
+						mu.Unlock()
+						// Now reply to client's PING
+						_, _ = conn.Write([]byte("PONG\r\n"))
+					case trimmed == "PING":
+						// Wait for client's PONG first; handled above
+					}
+				}
+			}(c)
+		}
+	}()
+
+	sink := NewNATSSink()
+	defer sink.Close()
+	_ = sink.Init(context.Background(), map[string]any{"servers": []string{ln.Addr().String()}})
+
+	if err := sink.Ping(context.Background()); err != nil {
+		t.Fatalf("expected Ping with server PING->PONG challenge to succeed, got: %v", err)
+	}
+	mu.Lock()
+	gotPongs := pongCount
+	mu.Unlock()
+	if gotPongs < 1 {
+		t.Fatalf("expected client to respond PONG to server PING, got %d", gotPongs)
+	}
+}
+
+func TestNATSSink_TLS_And_Auth(t *testing.T) {
+	cert := generateSelfSignedCert(t)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = conn.Write([]byte("INFO {\"server_id\":\"tls-nats\",\"auth_required\":true,\"tls_required\":true}\r\n"))
+				r := bufio.NewReader(conn)
+				authed := false
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					trimmed := strings.TrimSpace(line)
+					if strings.HasPrefix(trimmed, "CONNECT ") {
+						var opts map[string]any
+						_ = json.Unmarshal([]byte(strings.TrimPrefix(trimmed, "CONNECT ")), &opts)
+						if opts["auth_token"] == "secret-tok" {
+							authed = true
+						} else {
+							_, _ = conn.Write([]byte("-ERR 'Authorization Violation'\r\n"))
+							return
+						}
+					} else if trimmed == "PING" {
+						if !authed {
+							_, _ = conn.Write([]byte("-ERR 'Authorization Violation'\r\n"))
+							return
+						}
+						_, _ = conn.Write([]byte("PONG\r\n"))
+					} else if strings.HasPrefix(trimmed, "PUB ") {
+						parts := strings.Fields(trimmed)
+						sz, _ := strconv.Atoi(parts[len(parts)-1])
+						buf := make([]byte, sz+2)
+						if _, err := io.ReadFull(r, buf); err != nil {
+							return
+						}
+					}
+				}
+			}(c)
+		}
+	}()
+
+	sink := NewNATSSink()
+	defer sink.Close()
+	_ = sink.Init(context.Background(), map[string]any{
+		"servers":                  []string{ln.Addr().String()},
+		"tls":                      true,
+		"tls_insecure_skip_verify": true,
+		"token":                    "secret-tok",
+	})
+
+	if err := sink.Ping(context.Background()); err != nil {
+		t.Fatalf("TLS+Auth NATSSink.Ping failed: %v", err)
+	}
+	rec := AcquireRecord()
+	rec.Target = "secure.subj"
+	rec.Value = []byte("secure-msg")
+	defer ReleaseRecord(rec)
+	if failed, err := sink.SendBatch(context.Background(), []*Record{rec}); err != nil || len(failed) != 0 {
+		t.Fatalf("TLS+Auth SendBatch failed: err=%v failed=%d", err, len(failed))
 	}
 }

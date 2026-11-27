@@ -39,33 +39,88 @@ type PipelineStats struct {
 	OverflowWarnings atomic.Uint64
 }
 
-type managedBridge struct {
-	id        string
-	cfg       Bridge
-	sink      Sink
-	breaker   *CircuitBreaker
+type bridgeMetrics struct {
 	delivered atomic.Uint64
 	dropped   atomic.Uint64
 	latencyMs atomic.Int64
-	shared    bool
 }
 
-// Pipeline coordinates zero-overhead Ingest, Sharded RingBuffers, batch disk spooling, and multi-bridge Egress workers.
+type managedBridge struct {
+	id      string
+	cfg     Bridge
+	sink    Sink
+	breaker *CircuitBreaker
+	spool   *DiskSpooler
+	metrics *bridgeMetrics
+	shared  bool
+}
+
+// Pipeline coordinates zero-overhead Ingest, Sharded RingBuffers, per-bridge batch disk spooling, and multi-bridge Egress workers.
 type Pipeline struct {
-	cfg         Config
-	sink        Sink
-	ruleEngine  *RuleEngine
-	shardedRing *ShardedRingBuffer
-	spool       *DiskSpooler
-	breaker     *CircuitBreaker
-	bridgesMu   sync.RWMutex
-	bridges     map[string]*managedBridge
-	stats       PipelineStats
-	seq         atomic.Uint64
-	stopCh      chan struct{}
-	notifyCh    chan struct{}
-	closeOnce   sync.Once
-	workerWg    sync.WaitGroup
+	cfg             Config
+	sink            Sink
+	defaultBridgeID string
+	ruleEngine      *RuleEngine
+	shardedRing     *ShardedRingBuffer
+	spool           *DiskSpooler
+	breaker         *CircuitBreaker
+	bridgesMu       sync.RWMutex
+	bridges         map[string]*managedBridge
+	stats           PipelineStats
+	seq             atomic.Uint64
+	ringPending     atomic.Int64
+	drainCursor     atomic.Uint64
+	closed          atomic.Bool
+	ingestMu        sync.RWMutex
+	stopCh          chan struct{}
+	notifyCh        chan struct{}
+	closeOnce       sync.Once
+	workerWg        sync.WaitGroup
+}
+
+func sanitizeBridgeID(bridgeID string) string {
+	if bridgeID == "" {
+		return "_default"
+	}
+	var b strings.Builder
+	b.Grow(len(bridgeID))
+	for i := 0; i < len(bridgeID); i++ {
+		c := bridgeID[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	res := b.String()
+	if res == "" || res == "." || res == ".." {
+		return "_default"
+	}
+	return res
+}
+
+func defaultBridgeIDForDriver(driver string) string {
+	switch driver {
+	case "kafka":
+		return "bridge_kafka_default"
+	case "redpanda":
+		return "bridge_redpanda_default"
+	case "nats":
+		return "bridge_nats_default"
+	default:
+		return "bridge_" + sanitizeBridgeID(driver) + "_default"
+	}
+}
+
+func cloneSinkConfig(src map[string]any) map[string]any {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 
 // NewPipeline initializes and launches the streaming pipeline with worker threads.
@@ -97,23 +152,6 @@ func NewPipeline(cfg Config, sink Sink) (*Pipeline, error) {
 		}
 	}
 
-	spool, err := NewDiskSpooler(cfg.SpoolDir, cfg.MaxSegmentSize, cfg.MaxDiskQuota)
-	if err != nil {
-		return nil, fmt.Errorf("pipeline: failed to init disk spooler: %w", err)
-	}
-
-	// Initialize Rule Engine with persistence
-	ruleFile := filepath.Join(cfg.SpoolDir, "data_integration.json")
-	if _, err := filepath.Glob(ruleFile); err != nil || !fileExists(ruleFile) {
-		legacyFile := filepath.Join(cfg.SpoolDir, "rules.json")
-		if fileExists(legacyFile) {
-			ruleFile = legacyFile
-		}
-	}
-	filters := cfg.TopicFilters
-	if len(filters) == 0 {
-		filters = []string{"#"}
-	}
 	driver := cfg.SinkDriver
 	if driver == "" {
 		if sink != nil {
@@ -122,12 +160,28 @@ func NewPipeline(cfg Config, sink Sink) (*Pipeline, error) {
 			driver = "kafka"
 		}
 	}
-	defaultBridgeID := "bridge_kafka_default"
-	switch driver {
-	case "nats":
-		defaultBridgeID = "bridge_nats_default"
-	case "redpanda":
-		defaultBridgeID = "bridge_redpanda_default"
+	cfg.SinkDriver = driver
+	defaultBridgeID := defaultBridgeIDForDriver(driver)
+
+	defaultSpoolDir := filepath.Join(cfg.SpoolDir, sanitizeBridgeID(defaultBridgeID))
+	spool, err := NewDiskSpooler(defaultSpoolDir, cfg.MaxSegmentSize, cfg.MaxDiskQuota)
+	if err != nil {
+		return nil, fmt.Errorf("pipeline: failed to init disk spooler: %w", err)
+	}
+
+	// Initialize Rule Engine with persistence
+	ruleFile := filepath.Join(cfg.SpoolDir, "data_integration.json")
+	if !fileExists(ruleFile) {
+		legacyFile := filepath.Join(cfg.SpoolDir, "rules.json")
+		if fileExists(legacyFile) {
+			ruleFile = legacyFile
+		}
+	}
+	ruleFileExisted := fileExists(ruleFile)
+
+	filters := cfg.TopicFilters
+	if len(filters) == 0 {
+		filters = []string{"#"}
 	}
 
 	targetTopic := "mqtt_events"
@@ -154,16 +208,21 @@ func NewPipeline(cfg Config, sink Sink) (*Pipeline, error) {
 	}
 	ruleEngine := NewRuleEngine(ruleFile, defaultRule)
 
+	if !ruleFileExisted {
+		ensureDefaultBridgeInEngine(ruleEngine, defaultBridgeID, driver, cfg.SinkConfig)
+	}
+
 	p := &Pipeline{
-		cfg:         cfg,
-		sink:        sink,
-		ruleEngine:  ruleEngine,
-		shardedRing: NewShardedRingBuffer(cfg.RingBufferSize, cfg.NumShards),
-		spool:       spool,
-		breaker:     NewCircuitBreaker(cfg.CircuitBreaker),
-		bridges:     make(map[string]*managedBridge),
-		stopCh:      make(chan struct{}),
-		notifyCh:    make(chan struct{}, 4),
+		cfg:             cfg,
+		sink:            sink,
+		defaultBridgeID: defaultBridgeID,
+		ruleEngine:      ruleEngine,
+		shardedRing:     NewShardedRingBuffer(cfg.RingBufferSize, cfg.NumShards),
+		spool:           spool,
+		breaker:         NewCircuitBreaker(cfg.CircuitBreaker),
+		bridges:         make(map[string]*managedBridge),
+		stopCh:          make(chan struct{}),
+		notifyCh:        make(chan struct{}, 4),
 	}
 
 	if p.sink != nil {
@@ -172,7 +231,10 @@ func NewPipeline(cfg Config, sink Sink) (*Pipeline, error) {
 		cancel()
 	}
 
-	p.initBridges()
+	if err := p.initBridges(); err != nil {
+		_ = spool.Close()
+		return nil, err
+	}
 
 	// Launch fixed long-running Egress workers (e.g. 2 dedicated workers)
 	numWorkers := 2
@@ -186,6 +248,39 @@ func NewPipeline(cfg Config, sink Sink) (*Pipeline, error) {
 	go p.syncLoop()
 
 	return p, nil
+}
+
+func ensureDefaultBridgeInEngine(re *RuleEngine, bridgeID, driver string, sinkCfg map[string]any) {
+	if re == nil || bridgeID == "" {
+		return
+	}
+	existing, err := re.GetBridge(bridgeID)
+	if err == nil && existing != nil {
+		if len(sinkCfg) > 0 {
+			updated := *existing
+			if brokers := ExtractBrokers(sinkCfg); len(brokers) > 0 {
+				updated.Servers = brokers
+			}
+			merged := cloneSinkConfig(existing.Config)
+			if merged == nil {
+				merged = make(map[string]any, len(sinkCfg))
+			}
+			for k, v := range sinkCfg {
+				merged[k] = v
+			}
+			updated.Config = merged
+			_ = re.UpdateBridge(updated)
+		}
+		return
+	}
+	b := Bridge{
+		ID:      bridgeID,
+		Name:    fmt.Sprintf("%s 默认数据桥接", strings.ToUpper(driver)),
+		Type:    driver,
+		Servers: ExtractBrokers(sinkCfg),
+		Config:  cloneSinkConfig(sinkCfg),
+	}
+	_ = re.UpdateBridge(b)
 }
 
 func mergeBridgeConfig(b Bridge) map[string]any {
@@ -223,9 +318,19 @@ func (p *Pipeline) instantiateBridgeSink(b Bridge) (Sink, bool) {
 	return s, false
 }
 
-func (p *Pipeline) initBridges() {
+func (p *Pipeline) openBridgeSpool(bridgeID string) (*DiskSpooler, error) {
+	if bridgeID == "" || bridgeID == p.defaultBridgeID {
+		if p.spool != nil {
+			return p.spool, nil
+		}
+	}
+	dir := filepath.Join(p.cfg.SpoolDir, sanitizeBridgeID(bridgeID))
+	return NewDiskSpooler(dir, p.cfg.MaxSegmentSize, p.cfg.MaxDiskQuota)
+}
+
+func (p *Pipeline) initBridges() error {
 	if p.ruleEngine == nil {
-		return
+		return nil
 	}
 	bridges := p.ruleEngine.GetBridges()
 	p.bridgesMu.Lock()
@@ -237,49 +342,52 @@ func (p *Pipeline) initBridges() {
 		if shared {
 			br = p.breaker
 		}
+		sp, err := p.openBridgeSpool(b.ID)
+		if err != nil {
+			if s != nil && !shared {
+				_ = s.Close()
+			}
+			return fmt.Errorf("pipeline: failed to init spooler for bridge %s: %w", b.ID, err)
+		}
 		p.bridges[b.ID] = &managedBridge{
 			id:      b.ID,
 			cfg:     b,
 			sink:    s,
 			breaker: br,
+			spool:   sp,
+			metrics: &bridgeMetrics{},
 			shared:  shared,
 		}
 	}
+	return nil
 }
 
 func (p *Pipeline) syncBridge(b Bridge) {
-	p.bridgesMu.Lock()
-	defer p.bridgesMu.Unlock()
-
+	p.bridgesMu.RLock()
 	existing, ok := p.bridges[b.ID]
-	if ok && existing.sink != nil && existing.sink.Name() == b.Type {
-		existing.cfg = b
-		switch s := existing.sink.(type) {
-		case *KafkaSink:
-			if len(b.Servers) > 0 {
-				s.UpdateBrokers(b.Servers)
-			}
-		case *RedpandaSink:
-			if len(b.Servers) > 0 {
-				s.UpdateBrokers(b.Servers)
-			}
-		case *NATSSink:
-			if len(b.Servers) > 0 {
-				s.UpdateServers(b.Servers)
-			}
-		default:
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = existing.sink.Init(ctx, mergeBridgeConfig(b))
-			cancel()
-		}
-		return
-	}
+	p.bridgesMu.RUnlock()
 
-	var oldSink Sink
-	var oldShared bool
-	if ok {
-		oldSink = existing.sink
-		oldShared = existing.shared
+	if ok && existing.sink != nil && existing.sink.Name() == b.Type {
+		// Apply full Bridge.Config + Bridge.Servers changes (topic/subject/stream/tls/auth/servers)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = existing.sink.Init(ctx, mergeBridgeConfig(b))
+		cancel()
+
+		p.bridgesMu.Lock()
+		cur := p.bridges[b.ID]
+		if cur == existing {
+			p.bridges[b.ID] = &managedBridge{
+				id:      b.ID,
+				cfg:     b,
+				sink:    existing.sink,
+				breaker: existing.breaker,
+				spool:   existing.spool,
+				metrics: existing.metrics,
+				shared:  existing.shared,
+			}
+		}
+		p.bridgesMu.Unlock()
+		return
 	}
 
 	newSink, shared := p.instantiateBridgeSink(b)
@@ -288,22 +396,38 @@ func (p *Pipeline) syncBridge(b Bridge) {
 		br = p.breaker
 	}
 
-	if ok {
-		existing.cfg = b
-		existing.sink = newSink
-		existing.shared = shared
-		if shared {
-			existing.breaker = br
-		}
-	} else {
-		p.bridges[b.ID] = &managedBridge{
-			id:      b.ID,
-			cfg:     b,
-			sink:    newSink,
-			breaker: br,
-			shared:  shared,
+	p.bridgesMu.Lock()
+	cur, curOK := p.bridges[b.ID]
+	var oldSink Sink
+	var oldShared bool
+	var sp *DiskSpooler
+	var metrics *bridgeMetrics
+	if curOK {
+		oldSink = cur.sink
+		oldShared = cur.shared
+		sp = cur.spool
+		metrics = cur.metrics
+	}
+	if metrics == nil {
+		metrics = &bridgeMetrics{}
+	}
+	if sp == nil {
+		var err error
+		sp, err = p.openBridgeSpool(b.ID)
+		if err != nil {
+			log.Printf("[Pipeline] Failed to open spooler for bridge %s: %v", b.ID, err)
 		}
 	}
+	p.bridges[b.ID] = &managedBridge{
+		id:      b.ID,
+		cfg:     b,
+		sink:    newSink,
+		breaker: br,
+		spool:   sp,
+		metrics: metrics,
+		shared:  shared,
+	}
+	p.bridgesMu.Unlock()
 
 	if oldSink != nil && !oldShared {
 		_ = oldSink.Close()
@@ -318,59 +442,88 @@ func (p *Pipeline) removeManagedBridge(id string) {
 	}
 	p.bridgesMu.Unlock()
 
-	if ok && mb.sink != nil && !mb.shared {
-		_ = mb.sink.Close()
+	if ok {
+		if mb.sink != nil && !mb.shared {
+			_ = mb.sink.Close()
+		}
+		if mb.spool != nil && mb.spool != p.spool {
+			_ = mb.spool.Close()
+		}
 	}
 }
 
-func (p *Pipeline) resolveBridgeTarget(bridgeID string) (mb *managedBridge, sink Sink, breaker *CircuitBreaker) {
+func (p *Pipeline) resolveBridgeTarget(bridgeID string) (mb *managedBridge, sink Sink, breaker *CircuitBreaker, spool *DiskSpooler) {
 	if bridgeID != "" {
 		p.bridgesMu.RLock()
 		mb = p.bridges[bridgeID]
-		p.bridgesMu.RUnlock()
-		if mb != nil && mb.sink != nil {
-			return mb, mb.sink, mb.breaker
+		if mb != nil {
+			sink = mb.sink
+			breaker = mb.breaker
+			spool = mb.spool
 		}
+		p.bridgesMu.RUnlock()
+		if mb != nil && sink != nil {
+			return mb, sink, breaker, spool
+		}
+		// Deleted or unknown bridgeID must NOT silently fall back to p.sink
+		return mb, nil, nil, nil
 	}
-	return nil, p.sink, p.breaker
+	return nil, p.sink, p.breaker, p.spool
 }
 
-func (p *Pipeline) anyBreakerAllows() bool {
-	p.bridgesMu.RLock()
-	defer p.bridgesMu.RUnlock()
+type bridgeSpoolCandidate struct {
+	bridgeID string
+	spool    *DiskSpooler
+	breaker  *CircuitBreaker
+}
 
-	if len(p.bridges) == 0 {
-		return p.breaker.State() != CircuitOpen
-	}
-	for _, mb := range p.bridges {
-		if mb.breaker != nil && mb.breaker.State() != CircuitOpen {
-			return true
+func (p *Pipeline) collectSpoolCandidates() []bridgeSpoolCandidate {
+	p.bridgesMu.RLock()
+	candidates := make([]bridgeSpoolCandidate, 0, len(p.bridges)+1)
+	seen := make(map[*DiskSpooler]struct{}, len(p.bridges)+1)
+	for id, mb := range p.bridges {
+		if mb != nil && mb.spool != nil {
+			seen[mb.spool] = struct{}{}
+			candidates = append(candidates, bridgeSpoolCandidate{
+				bridgeID: id,
+				spool:    mb.spool,
+				breaker:  mb.breaker,
+			})
 		}
 	}
-	if p.breaker != nil && p.breaker.State() != CircuitOpen {
-		return true
+	p.bridgesMu.RUnlock()
+
+	if p.spool != nil {
+		if _, ok := seen[p.spool]; !ok {
+			candidates = append(candidates, bridgeSpoolCandidate{
+				bridgeID: "",
+				spool:    p.spool,
+				breaker:  p.breaker,
+			})
+		}
 	}
-	// Check if any Open breaker's RecoveryTimeout has elapsed by checking state/Allow during dispatch,
-	// or probe primary/bridge Allow() safely. Let's check p.breaker and bridge breakers:
+	return candidates
+}
+
+func (p *Pipeline) uniqueSpoolers() []*DiskSpooler {
+	p.bridgesMu.RLock()
+	seen := make(map[*DiskSpooler]struct{}, len(p.bridges)+1)
+	res := make([]*DiskSpooler, 0, len(p.bridges)+1)
 	for _, mb := range p.bridges {
-		if mb.breaker != nil {
-			mb.breaker.mu.RLock()
-			ready := mb.breaker.state == CircuitOpen && time.Since(mb.breaker.openedAt) >= mb.breaker.cfg.RecoveryTimeout
-			mb.breaker.mu.RUnlock()
-			if ready {
-				return true
+		if mb != nil && mb.spool != nil {
+			if _, ok := seen[mb.spool]; !ok {
+				seen[mb.spool] = struct{}{}
+				res = append(res, mb.spool)
 			}
 		}
 	}
-	if p.breaker != nil {
-		p.breaker.mu.RLock()
-		ready := p.breaker.state == CircuitOpen && time.Since(p.breaker.openedAt) >= p.breaker.cfg.RecoveryTimeout
-		p.breaker.mu.RUnlock()
-		if ready {
-			return true
+	p.bridgesMu.RUnlock()
+	if p.spool != nil {
+		if _, ok := seen[p.spool]; !ok {
+			res = append(res, p.spool)
 		}
 	}
-	return false
+	return res
 }
 
 func (p *Pipeline) recordBridgeDropped(bridgeID string, n uint64) {
@@ -380,14 +533,23 @@ func (p *Pipeline) recordBridgeDropped(bridgeID string, n uint64) {
 	p.bridgesMu.RLock()
 	mb := p.bridges[bridgeID]
 	p.bridgesMu.RUnlock()
-	if mb != nil {
-		mb.dropped.Add(n)
+	if mb != nil && mb.metrics != nil {
+		mb.metrics.dropped.Add(n)
 	}
 }
 
 // IngestDirect is called from MQTT Broker on the zero-copy fast path.
 // It copies transient payload/key buffers into pooled Record storage and never touches disk or network.
 func (p *Pipeline) IngestDirect(clientID string, topic string, payload []byte, qos byte) {
+	if p.closed.Load() {
+		return
+	}
+	p.ingestMu.RLock()
+	defer p.ingestMu.RUnlock()
+	if p.closed.Load() {
+		return
+	}
+
 	if p.ruleEngine != nil {
 		records := p.ruleEngine.Evaluate(clientID, topic, payload, qos)
 		if len(records) == 0 {
@@ -420,6 +582,10 @@ func (p *Pipeline) IngestDirect(clientID string, topic string, payload []byte, q
 }
 
 func (p *Pipeline) enqueueRecord(rec *Record, clientID string) {
+	if p.closed.Load() {
+		ReleaseRecord(rec)
+		return
+	}
 	p.stats.IngestedTotal.Add(1)
 	hash := HashString(clientID)
 	accepted, overflow := p.shardedRing.Push(hash, rec)
@@ -438,10 +604,13 @@ func (p *Pipeline) enqueueRecord(rec *Record, clientID string) {
 		p.stats.OverflowWarnings.Add(1)
 	}
 
-	// Wake up egress worker non-blockingly (0 allocations, ~10ns)
-	select {
-	case p.notifyCh <- struct{}{}:
-	default:
+	pending := p.ringPending.Add(1)
+	// Wake up egress worker when a full batch is ready (or if BatchSize <= 0); partial batches flush on FlushTimeout.
+	if p.cfg.BatchSize <= 0 || pending >= int64(p.cfg.BatchSize) {
+		select {
+		case p.notifyCh <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -479,8 +648,13 @@ func (p *Pipeline) workerLoop(workerID int) {
 		case <-ticker.C:
 		}
 
-		// Keep processing batches until neither disk spool nor ring buffers have pending data
+		// Keep processing batches until neither eligible disk spools nor ring buffers have pending data
 		for {
+			select {
+			case <-p.stopCh:
+				return
+			default:
+			}
 			more := p.processOneBatch(workerID, &batchBuf)
 			if !more {
 				break
@@ -490,11 +664,22 @@ func (p *Pipeline) workerLoop(workerID int) {
 }
 
 func (p *Pipeline) processOneBatch(workerID int, batchBuf *[]*Record) bool {
-	// 1. Priority Drain from Disk Spooler
-	if p.spool.HasPending() && p.anyBreakerAllows() {
-		spoolBatch, err := p.spool.ReadBatch(p.cfg.BatchSize)
-		if err == nil && len(spoolBatch) > 0 {
-			return p.dispatchBatch(spoolBatch, true)
+	// 1. Priority Drain from per-bridge Disk Spoolers whose circuit breaker allows
+	candidates := p.collectSpoolCandidates()
+	if len(candidates) > 0 {
+		startIdx := int(p.drainCursor.Add(1) % uint64(len(candidates)))
+		for i := 0; i < len(candidates); i++ {
+			cand := candidates[(startIdx+i)%len(candidates)]
+			if cand.breaker != nil && !cand.breaker.CanAttempt() {
+				continue
+			}
+			if !cand.spool.HasPending() {
+				continue
+			}
+			spoolBatch, err := cand.spool.ReadBatch(p.cfg.BatchSize)
+			if err == nil && len(spoolBatch) > 0 {
+				return p.dispatchBatch(spoolBatch, true)
+			}
 		}
 	}
 
@@ -511,6 +696,9 @@ func (p *Pipeline) processOneBatch(workerID int, batchBuf *[]*Record) bool {
 
 	if len(*batchBuf) == 0 {
 		return false
+	}
+	if p.ringPending.Add(-int64(len(*batchBuf))) < 0 {
+		p.ringPending.Store(0)
 	}
 
 	// 3. Dispatch batch grouped by BridgeID
@@ -553,31 +741,57 @@ func (p *Pipeline) dispatchBatch(records []*Record, fromSpool bool) bool {
 	return allOK
 }
 
-func (p *Pipeline) dispatchBridgeSubBatch(bridgeID string, subBatch []*Record, fromSpool bool) bool {
-	mb, sink, breaker := p.resolveBridgeTarget(bridgeID)
-	if sink == nil {
-		p.stats.DroppedTotal.Add(uint64(len(subBatch)))
-		if mb != nil {
-			mb.dropped.Add(uint64(len(subBatch)))
-		}
-		if p.ruleEngine != nil {
-			for _, r := range subBatch {
-				if r.RuleID != "" {
-					p.ruleEngine.RecordDropped(r.RuleID, 1)
-				}
+func (p *Pipeline) recordDroppedRecords(mb *managedBridge, records []*Record) {
+	n := uint64(len(records))
+	if n == 0 {
+		return
+	}
+	p.stats.DroppedTotal.Add(n)
+	if mb != nil && mb.metrics != nil {
+		mb.metrics.dropped.Add(n)
+	}
+	if p.ruleEngine != nil {
+		for _, r := range records {
+			if r.RuleID != "" {
+				p.ruleEngine.RecordDropped(r.RuleID, 1)
 			}
 		}
+	}
+}
+
+func (p *Pipeline) spoolOrDropRecords(spool *DiskSpooler, mb *managedBridge, records []*Record, fromSpool bool) {
+	if len(records) == 0 {
+		return
+	}
+	if spool == nil {
+		p.recordDroppedRecords(mb, records)
+		return
+	}
+	if err := spool.AppendBatch(records); err != nil {
+		log.Printf("[Pipeline] Spool AppendBatch failed: %v (dropping %d records)", err, len(records))
+		p.recordDroppedRecords(mb, records)
+		return
+	}
+	if !fromSpool {
+		p.stats.SpooledTotal.Add(uint64(len(records)))
+	}
+}
+
+func (p *Pipeline) dispatchBridgeSubBatch(bridgeID string, subBatch []*Record, fromSpool bool) bool {
+	mb, sink, breaker, spool := p.resolveBridgeTarget(bridgeID)
+	if sink == nil {
+		p.recordDroppedRecords(mb, subBatch)
 		for _, r := range subBatch {
 			ReleaseRecord(r)
 		}
 		return false
 	}
+	if spool == nil {
+		spool = p.spool
+	}
 
 	if breaker != nil && !breaker.Allow() {
-		_ = p.spool.AppendBatch(subBatch)
-		if !fromSpool {
-			p.stats.SpooledTotal.Add(uint64(len(subBatch)))
-		}
+		p.spoolOrDropRecords(spool, mb, subBatch, fromSpool)
 		for _, r := range subBatch {
 			ReleaseRecord(r)
 		}
@@ -586,7 +800,16 @@ func (p *Pipeline) dispatchBridgeSubBatch(bridgeID string, subBatch []*Record, f
 
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	failed, sendErr := sink.SendBatch(ctx, subBatch)
+	var failed []*Record
+	var sendErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				sendErr = fmt.Errorf("sink panic for bridge %q: %v", bridgeID, r)
+			}
+		}()
+		failed, sendErr = sink.SendBatch(ctx, subBatch)
+	}()
 	cancel()
 	elapsedMs := time.Since(start).Milliseconds()
 
@@ -597,10 +820,7 @@ func (p *Pipeline) dispatchBridgeSubBatch(bridgeID string, subBatch []*Record, f
 		if len(failed) == 0 {
 			failed = subBatch
 		}
-		_ = p.spool.AppendBatch(failed)
-		if !fromSpool {
-			p.stats.SpooledTotal.Add(uint64(len(failed)))
-		}
+		p.spoolOrDropRecords(spool, mb, failed, fromSpool)
 
 		// Account for any partially succeeded records in subBatch
 		if len(failed) < len(subBatch) {
@@ -618,9 +838,9 @@ func (p *Pipeline) dispatchBridgeSubBatch(bridgeID string, subBatch []*Record, f
 				}
 			}
 			if succeeded > 0 {
-				if mb != nil {
-					mb.delivered.Add(succeeded)
-					mb.latencyMs.Store(elapsedMs)
+				if mb != nil && mb.metrics != nil {
+					mb.metrics.delivered.Add(succeeded)
+					mb.metrics.latencyMs.Store(elapsedMs)
 				}
 				if fromSpool {
 					p.stats.DrainedTotal.Add(succeeded)
@@ -640,9 +860,9 @@ func (p *Pipeline) dispatchBridgeSubBatch(bridgeID string, subBatch []*Record, f
 		breaker.RecordSuccess()
 	}
 	n := uint64(len(subBatch))
-	if mb != nil {
-		mb.delivered.Add(n)
-		mb.latencyMs.Store(elapsedMs)
+	if mb != nil && mb.metrics != nil {
+		mb.metrics.delivered.Add(n)
+		mb.metrics.latencyMs.Store(elapsedMs)
 	}
 	if fromSpool {
 		p.stats.DrainedTotal.Add(n)
@@ -674,7 +894,9 @@ func (p *Pipeline) syncLoop() {
 		case <-p.stopCh:
 			return
 		case <-ticker.C:
-			_ = p.spool.Sync()
+			for _, sp := range p.uniqueSpoolers() {
+				_ = sp.Sync()
+			}
 		}
 	}
 }
@@ -691,11 +913,15 @@ func (p *Pipeline) Stats() (ingested, direct, spooled, drained, dropped uint64) 
 // Close gracefully flushes remaining memory buffers to disk spooler and closes files and bridge sinks.
 func (p *Pipeline) Close() error {
 	p.closeOnce.Do(func() {
+		p.closed.Store(true)
+		p.ingestMu.Lock()
+		p.ingestMu.Unlock()
+
 		close(p.stopCh)
 		p.workerWg.Wait()
 
 		log.Println("[Pipeline] Closing: draining remaining in-flight records to disk spool...")
-		// Drain remaining records from all shards to disk in batches
+		// Drain remaining records from all shards to per-bridge disk spoolers in batches
 		numShards := p.shardedRing.NumShards()
 		drainBuf := make([]*Record, 0, p.cfg.BatchSize)
 		for s := 0; s < numShards; s++ {
@@ -704,16 +930,29 @@ func (p *Pipeline) Close() error {
 				if len(drainBuf) == 0 {
 					break
 				}
-				_ = p.spool.AppendBatch(drainBuf)
-				p.stats.SpooledTotal.Add(uint64(len(drainBuf)))
+				grouped := make(map[string][]*Record, 4)
+				for _, r := range drainBuf {
+					grouped[r.BridgeID] = append(grouped[r.BridgeID], r)
+				}
+				for bridgeID, sub := range grouped {
+					var sp *DiskSpooler
+					var mb *managedBridge
+					if bridgeID == "" {
+						sp = p.spool
+					} else {
+						mb, _, _, sp = p.resolveBridgeTarget(bridgeID)
+					}
+					p.spoolOrDropRecords(sp, mb, sub, false)
+				}
 				for _, r := range drainBuf {
 					ReleaseRecord(r)
 				}
 			}
 		}
+		p.ringPending.Store(0)
 
-		if p.spool != nil {
-			_ = p.spool.Close()
+		for _, sp := range p.uniqueSpoolers() {
+			_ = sp.Close()
 		}
 
 		p.bridgesMu.Lock()
@@ -751,10 +990,11 @@ func (p *Pipeline) Snapshot() PipelineSnapshot {
 	if p.breaker != nil {
 		cbState = p.breaker.State().String()
 	}
-	var diskUsageMB int64
-	if p.spool != nil {
-		diskUsageMB = p.spool.DiskUsage() / (1024 * 1024)
+	var diskUsageBytes int64
+	for _, sp := range p.uniqueSpoolers() {
+		diskUsageBytes += sp.DiskUsage()
 	}
+	diskUsageMB := diskUsageBytes / (1024 * 1024)
 	maxGB := p.cfg.MaxDiskQuota / (1024 * 1024 * 1024)
 
 	return PipelineSnapshot{
@@ -904,21 +1144,33 @@ func (p *Pipeline) TestMatchTopic(topic string) []string {
 	return p.ruleEngine.TestMatch(topic)
 }
 
-func (p *Pipeline) buildBridgeStatus(b Bridge, pending int) BridgeStatus {
+func (p *Pipeline) buildBridgeStatus(b Bridge, ringPending int) BridgeStatus {
 	p.bridgesMu.RLock()
 	mb := p.bridges[b.ID]
+	var cb *CircuitBreaker
+	var sp *DiskSpooler
+	var metrics *bridgeMetrics
+	if mb != nil {
+		cb = mb.breaker
+		sp = mb.spool
+		metrics = mb.metrics
+	}
 	p.bridgesMu.RUnlock()
 
-	cb := p.breaker
+	if cb == nil {
+		cb = p.breaker
+	}
 	var delivered, dropped uint64
 	var latencyMs int64
-	if mb != nil {
-		if mb.breaker != nil {
-			cb = mb.breaker
-		}
-		delivered = mb.delivered.Load()
-		dropped = mb.dropped.Load()
-		latencyMs = mb.latencyMs.Load()
+	if metrics != nil {
+		delivered = metrics.delivered.Load()
+		dropped = metrics.dropped.Load()
+		latencyMs = metrics.latencyMs.Load()
+	}
+
+	pending := ringPending
+	if sp != nil {
+		pending += int(sp.PendingCount())
 	}
 
 	cbState := "closed"
@@ -948,10 +1200,10 @@ func (p *Pipeline) GetBridges() []BridgeStatus {
 		return nil
 	}
 	rawBridges := p.ruleEngine.GetBridges()
-	pending := p.shardedRing.TotalLen()
+	ringCounts := p.shardedRing.CountByBridge()
 	res := make([]BridgeStatus, 0, len(rawBridges))
 	for _, b := range rawBridges {
-		res = append(res, p.buildBridgeStatus(b, pending))
+		res = append(res, p.buildBridgeStatus(b, ringCounts[b.ID]))
 	}
 	return res
 }
@@ -965,7 +1217,8 @@ func (p *Pipeline) GetBridge(id string) (*BridgeStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	st := p.buildBridgeStatus(*b, p.shardedRing.TotalLen())
+	ringCounts := p.shardedRing.CountByBridge()
+	st := p.buildBridgeStatus(*b, ringCounts[b.ID])
 	return &st, nil
 }
 
@@ -1016,13 +1269,16 @@ func (p *Pipeline) PingBridge(ctx context.Context, id string) (*RulePingResult, 
 
 	p.bridgesMu.RLock()
 	mb := p.bridges[id]
+	var sink Sink
+	var metrics *bridgeMetrics
+	if mb != nil {
+		sink = mb.sink
+		metrics = mb.metrics
+	}
 	p.bridgesMu.RUnlock()
 
-	var sink Sink
 	var tempSink Sink
-	if mb != nil && mb.sink != nil {
-		sink = mb.sink
-	} else {
+	if sink == nil {
 		s, sErr := CreateSink(b.Type)
 		if sErr != nil {
 			return &RulePingResult{
@@ -1044,8 +1300,8 @@ func (p *Pipeline) PingBridge(ctx context.Context, id string) (*RulePingResult, 
 	pingErr := sink.Ping(ctx)
 	elapsed := time.Since(start).Milliseconds()
 
-	if mb != nil {
-		mb.latencyMs.Store(elapsed)
+	if metrics != nil {
+		metrics.latencyMs.Store(elapsed)
 	}
 
 	if pingErr != nil {

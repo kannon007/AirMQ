@@ -17,11 +17,12 @@ const (
 )
 
 type SpoolMeta struct {
-	WriteSeq     uint64 `json:"write_seq"`
-	WriteOffset  int64  `json:"write_offset"`
-	ReadSeq      uint64 `json:"read_seq"`
-	ReadOffset   int64  `json:"read_offset"`
-	PendingCount int64  `json:"pending_count"`
+	WriteSeq     uint64           `json:"write_seq"`
+	WriteOffset  int64            `json:"write_offset"`
+	ReadSeq      uint64           `json:"read_seq"`
+	ReadOffset   int64            `json:"read_offset"`
+	PendingCount int64            `json:"pending_count"`
+	SegCounts    map[uint64]int64 `json:"seg_counts,omitempty"`
 }
 
 // DiskSpooler provides pre-allocated, strictly-batched, append-only segmented disk spooling.
@@ -39,6 +40,7 @@ type DiskSpooler struct {
 	readFile  *os.File
 	readBytes int64
 
+	segCounts    map[uint64]int64
 	pendingCount atomic.Int64
 }
 
@@ -59,6 +61,7 @@ func NewDiskSpooler(dir string, maxSegmentSize, maxDiskQuota int64) (*DiskSpoole
 		dir:            dir,
 		maxSegmentSize: maxSegmentSize,
 		maxDiskQuota:   maxDiskQuota,
+		segCounts:      make(map[uint64]int64),
 	}
 
 	if err := sp.recover(); err != nil {
@@ -110,8 +113,18 @@ func (s *DiskSpooler) recover() error {
 	if meta.PendingCount > 0 {
 		s.pendingCount.Store(meta.PendingCount)
 	}
+	s.segCounts = make(map[uint64]int64, len(meta.SegCounts))
+	for k, v := range meta.SegCounts {
+		if k >= s.readSegID && k <= s.writeSegID && v > 0 {
+			s.segCounts[k] = v
+		}
+	}
+	if len(s.segCounts) == 0 && s.pendingCount.Load() > 0 && s.readSegID == s.writeSegID {
+		s.segCounts[s.writeSegID] = s.pendingCount.Load()
+	}
 	if s.readSegID == s.writeSegID && s.readBytes >= s.writeBytes {
 		s.pendingCount.Store(0)
+		clear(s.segCounts)
 	}
 
 	// Open or create active write segment
@@ -141,12 +154,19 @@ func (s *DiskSpooler) saveMeta() {
 	if pending < 0 {
 		pending = 0
 	}
+	segCountsCopy := make(map[uint64]int64, len(s.segCounts))
+	for k, v := range s.segCounts {
+		if v > 0 {
+			segCountsCopy[k] = v
+		}
+	}
 	meta := SpoolMeta{
 		WriteSeq:     s.writeSegID,
 		WriteOffset:  s.writeBytes,
 		ReadSeq:      s.readSegID,
 		ReadOffset:   s.readBytes,
 		PendingCount: pending,
+		SegCounts:    segCountsCopy,
 	}
 	data, err := json.Marshal(meta)
 	if err != nil {
@@ -171,20 +191,44 @@ func (s *DiskSpooler) saveMeta() {
 	}
 }
 
-// DiskUsage returns the estimated bytes occupied by current segments.
+func (s *DiskSpooler) hasPendingLocked() bool {
+	if s.readSegID < s.writeSegID {
+		return true
+	}
+	if s.readSegID == s.writeSegID {
+		return s.readBytes < s.writeBytes
+	}
+	return false
+}
+
+func (s *DiskSpooler) segmentFileSizeLocked(segID uint64) int64 {
+	if info, err := os.Stat(s.segPath(segID)); err == nil {
+		return info.Size()
+	}
+	return 0
+}
+
+// DiskUsage returns the actual bytes occupied by pending segments (0 when empty).
 func (s *DiskSpooler) DiskUsage() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.writeSegID < s.readSegID {
+	if !s.hasPendingLocked() {
 		return 0
 	}
-	return int64(s.writeSegID-s.readSegID+1) * s.maxSegmentSize
+	var total int64
+	for id := s.readSegID; id <= s.writeSegID; id++ {
+		total += s.segmentFileSizeLocked(id)
+	}
+	return total
 }
 
-// enforceQuota checks if disk usage exceeds maxDiskQuota and prunes oldest unread segments.
+// enforceQuota checks if actual segment disk usage exceeds maxDiskQuota and prunes oldest unread segments.
 func (s *DiskSpooler) enforceQuota() {
 	for s.readSegID < s.writeSegID {
-		currentUsage := int64(s.writeSegID-s.readSegID+1) * s.maxSegmentSize
+		var currentUsage int64
+		for id := s.readSegID; id <= s.writeSegID; id++ {
+			currentUsage += s.segmentFileSizeLocked(id)
+		}
 		if currentUsage <= s.maxDiskQuota {
 			break
 		}
@@ -195,6 +239,12 @@ func (s *DiskSpooler) enforceQuota() {
 			s.readFile = nil
 		}
 		_ = os.Remove(oldPath)
+		if cnt, ok := s.segCounts[s.readSegID]; ok {
+			if cnt > 0 && s.pendingCount.Add(-cnt) < 0 {
+				s.pendingCount.Store(0)
+			}
+			delete(s.segCounts, s.readSegID)
+		}
 		s.readSegID++
 		s.readBytes = 0
 		s.saveMeta()
@@ -251,6 +301,7 @@ func (s *DiskSpooler) AppendBatch(records []*Record) error {
 		if err := s.rotateSegmentLocked(); err != nil {
 			return err
 		}
+		s.enforceQuota()
 	}
 
 	if s.writeFile == nil {
@@ -268,6 +319,7 @@ func (s *DiskSpooler) AppendBatch(records []*Record) error {
 		return err
 	}
 	s.writeBytes += int64(n)
+	s.segCounts[s.writeSegID] += int64(len(records))
 	s.pendingCount.Add(int64(len(records)))
 	s.saveMeta()
 
@@ -280,6 +332,12 @@ func (s *DiskSpooler) advanceReadSegmentLocked() bool {
 		s.readFile = nil
 	}
 	_ = os.Remove(s.segPath(s.readSegID))
+	if cnt, ok := s.segCounts[s.readSegID]; ok {
+		if cnt > 0 && s.pendingCount.Add(-cnt) < 0 {
+			s.pendingCount.Store(0)
+		}
+		delete(s.segCounts, s.readSegID)
+	}
 
 	s.readSegID++
 	s.readBytes = 0
@@ -300,6 +358,10 @@ func (s *DiskSpooler) advanceReadSegmentLocked() bool {
 
 // ReadBatch reads up to maxCount records from the active read segment.
 func (s *DiskSpooler) ReadBatch(maxCount int) ([]*Record, error) {
+	if maxCount <= 0 {
+		return nil, nil
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -323,47 +385,67 @@ func (s *DiskSpooler) ReadBatch(maxCount int) ([]*Record, error) {
 		// Stop if caught up with active write bytes in the same segment
 		if s.readSegID == s.writeSegID && s.readBytes >= s.writeBytes {
 			s.pendingCount.Store(0)
+			clear(s.segCounts)
 			break
 		}
 
 		rec, bytesRead, err := DecodeRecord(s.readFile)
 		if err != nil {
-			if errors.Is(err, ErrCorruptRecord) {
-				if bytesRead > 0 {
-					s.readBytes += int64(bytesRead)
-					_, _ = s.readFile.Seek(s.readBytes, io.SeekStart)
-					s.pendingCount.Add(-1)
-					continue
+			if errors.Is(err, ErrCorruptRecord) && bytesRead > 0 {
+				s.readBytes += int64(bytesRead)
+				if s.readSegID == s.writeSegID && s.readBytes > s.writeBytes {
+					s.readBytes = s.writeBytes
 				}
-				if s.readSegID < s.writeSegID && s.advanceReadSegmentLocked() {
+				_, _ = s.readFile.Seek(s.readBytes, io.SeekStart)
+				if cnt := s.segCounts[s.readSegID]; cnt > 0 {
+					s.segCounts[s.readSegID] = cnt - 1
+				}
+				if s.pendingCount.Add(-1) < 0 {
+					s.pendingCount.Store(0)
+				}
+				continue
+			}
+
+			// Always rewind file cursor to s.readBytes on DecodeRecord error
+			_, _ = s.readFile.Seek(s.readBytes, io.SeekStart)
+
+			if s.readSegID < s.writeSegID {
+				if s.advanceReadSegmentLocked() {
 					continue
 				}
 				break
 			}
 
-			if err == io.EOF || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrInvalidRecordSize) {
-				if s.readSegID < s.writeSegID {
-					if s.advanceReadSegmentLocked() {
-						continue
+			// Active segment tail corruption / zero-tail / unexpected EOF:
+			// safely truncate corrupt tail to s.readBytes so HasPending() never stalls forever.
+			if s.readSegID == s.writeSegID && s.readBytes < s.writeBytes {
+				s.writeBytes = s.readBytes
+				if s.writeFile != nil {
+					_ = s.writeFile.Truncate(s.writeBytes)
+					if s.writeBytes < s.maxSegmentSize {
+						_ = s.writeFile.Truncate(s.maxSegmentSize)
 					}
 				}
-				break
-			}
-
-			if bytesRead > 0 {
-				s.readBytes += int64(bytesRead)
+				s.pendingCount.Store(0)
+				clear(s.segCounts)
 			}
 			break
 		}
 
 		s.readBytes += int64(bytesRead)
 		records = append(records, rec)
-		s.pendingCount.Add(-1)
+		if cnt := s.segCounts[s.readSegID]; cnt > 0 {
+			s.segCounts[s.readSegID] = cnt - 1
+		}
+		if s.pendingCount.Add(-1) < 0 {
+			s.pendingCount.Store(0)
+		}
 	}
 
 	// If we finished reading an older segment right on boundary, advance cleanly
 	if s.readSegID == s.writeSegID && s.readBytes >= s.writeBytes {
 		s.pendingCount.Store(0)
+		clear(s.segCounts)
 	}
 
 	s.saveMeta()
@@ -374,14 +456,7 @@ func (s *DiskSpooler) ReadBatch(maxCount int) ([]*Record, error) {
 func (s *DiskSpooler) HasPending() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if s.readSegID < s.writeSegID {
-		return true
-	}
-	if s.readSegID == s.writeSegID {
-		return s.readBytes < s.writeBytes
-	}
-	return false
+	return s.hasPendingLocked()
 }
 
 // PendingCount returns estimated unconsumed records on disk.

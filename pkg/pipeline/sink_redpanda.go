@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -16,6 +17,7 @@ type RedpandaSink struct {
 	mu           sync.RWMutex
 	brokers      []string
 	defaultTopic string
+	opts         kafkaWireOptions
 	writer       KafkaBatchWriter
 	customWriter bool
 }
@@ -25,6 +27,7 @@ func NewRedpandaSink() *RedpandaSink {
 	return &RedpandaSink{
 		brokers:      []string{"127.0.0.1:9092"},
 		defaultTopic: "mqtt_telemetry",
+		opts:         defaultKafkaOptions(),
 	}
 }
 
@@ -45,16 +48,18 @@ func (r *RedpandaSink) Init(ctx context.Context, config map[string]any) error {
 		if topic, ok := config["topic"].(string); ok && topic != "" {
 			r.defaultTopic = topic
 		}
+		r.opts = parseKafkaOptions(config)
 	}
 
 	if !r.customWriter {
 		if r.writer != nil {
 			_ = r.writer.Close()
 		}
-		r.writer = newKafkaWireClient(r.brokers, r.defaultTopic, "airmq-redpanda")
+		r.writer = newKafkaWireClientWithOptions(r.brokers, r.defaultTopic, "airmq-redpanda", r.opts)
 	}
 
-	log.Printf("[RedpandaSink] Initialized for brokers=%v, defaultTopic=%s", r.brokers, r.defaultTopic)
+	log.Printf("[RedpandaSink] Initialized for brokers=%v, defaultTopic=%s, tls=%v, acks=%d",
+		r.brokers, r.defaultTopic, r.opts.tlsEnabled, r.opts.acks)
 	return nil
 }
 
@@ -79,6 +84,10 @@ func (r *RedpandaSink) SendBatch(ctx context.Context, records []*Record) ([]*Rec
 	}
 
 	if err := w.WriteMessages(ctx, records); err != nil {
+		var batchErr *kafkaBatchError
+		if errors.As(err, &batchErr) && len(batchErr.failed) > 0 {
+			return batchErr.failed, err
+		}
 		return records, err
 	}
 
@@ -94,13 +103,14 @@ func (r *RedpandaSink) Ping(ctx context.Context) error {
 	brokers := make([]string, len(r.brokers))
 	copy(brokers, r.brokers)
 	defaultTopic := r.defaultTopic
+	opts := r.opts
 	w := r.writer
 	r.mu.RUnlock()
 
 	if kw, ok := w.(*kafkaWireClient); ok && kw != nil {
 		return kw.Ping(ctx)
 	}
-	return newKafkaWireClient(brokers, defaultTopic, "airmq-redpanda-probe").Ping(ctx)
+	return newKafkaWireClientWithOptions(brokers, defaultTopic, "airmq-redpanda-probe", opts).Ping(ctx)
 }
 
 // GetBrokers returns configured broker endpoints.
@@ -122,7 +132,7 @@ func (r *RedpandaSink) UpdateBrokers(brokers []string) {
 			if r.writer != nil {
 				_ = r.writer.Close()
 			}
-			r.writer = newKafkaWireClient(r.brokers, r.defaultTopic, "airmq-redpanda")
+			r.writer = newKafkaWireClientWithOptions(r.brokers, r.defaultTopic, "airmq-redpanda", r.opts)
 		}
 	}
 }

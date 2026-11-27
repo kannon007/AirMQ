@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"mqtt/pkg/protocol"
 )
@@ -150,27 +152,34 @@ func TestPipeline_DiskSpooling_And_CircuitBreaker_Recovery(t *testing.T) {
 		pipe.Ingest("sensor_99", pkt)
 	}
 
-	// Give worker time to trip the circuit breaker and spool to disk
-	time.Sleep(250 * time.Millisecond)
+	// Wait deterministically for worker to trip the circuit breaker and spool all records to disk
+	spoolDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(spoolDeadline) {
+		if pipe.breaker.State() == CircuitOpen && pipe.spool.PendingCount() >= int64(msgCount) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 
 	// Verify: mock sink received 0 records, but disk spooler has all of them!
 	if len(mock.DeliveredRecords()) != 0 {
 		t.Fatalf("mock should have 0 records while down, got %d", len(mock.DeliveredRecords()))
 	}
-	if !pipe.spool.HasPending() {
-		t.Fatalf("expected spooler to hold pending records on disk")
+	if !pipe.spool.HasPending() || pipe.spool.PendingCount() != int64(msgCount) {
+		t.Fatalf("expected spooler to hold %d pending records on disk, got HasPending=%v count=%d state=%v",
+			msgCount, pipe.spool.HasPending(), pipe.spool.PendingCount(), pipe.breaker.State())
 	}
 
 	// 2. Kafka recovers!
 	mock.SetHealthy(true)
 
 	// Wait for circuit breaker to transition to Half-Open, probe, and auto-drain disk spooler
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(mock.DeliveredRecords()) >= msgCount {
+		if len(mock.DeliveredRecords()) >= msgCount && !pipe.spool.HasPending() {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
 	}
 
 	delivered := mock.DeliveredRecords()
@@ -178,8 +187,6 @@ func TestPipeline_DiskSpooling_And_CircuitBreaker_Recovery(t *testing.T) {
 		t.Fatalf("expected all %d records to be recovered from disk spool, got %d", msgCount, len(delivered))
 	}
 
-	// Verify spooler is completely drained
-	time.Sleep(50 * time.Millisecond)
 	if pipe.spool.HasPending() {
 		t.Errorf("expected disk spooler to be completely empty after recovery")
 	}
@@ -583,6 +590,387 @@ func TestStdoutSink_FormattedAndQuiet(t *testing.T) {
 	}
 	if buf.Len() != 0 || s.DeliveredCount() != 2 {
 		t.Fatalf("expected empty output in quiet mode, got %q", buf.String())
+	}
+}
+
+func TestPipeline_DefaultStdoutSinkRouting(t *testing.T) {
+	var out bytes.Buffer
+	stdout := &StdoutSink{Out: &out}
+
+	pipe, err := NewPipeline(Config{
+		BatchSize:      10,
+		FlushTimeout:   10 * time.Millisecond,
+		RingBufferSize: 256,
+		NumShards:      2,
+		SpoolDir:       t.TempDir(),
+	}, stdout)
+	if err != nil {
+		t.Fatalf("NewPipeline(stdout) failed: %v", err)
+	}
+	defer pipe.Close()
+
+	if snap := pipe.Snapshot(); snap.DiskUsageMB != 0 {
+		t.Fatalf("expected DiskUsageMB=0 when spooler is empty, got %d", snap.DiskUsageMB)
+	}
+
+	pipe.IngestDirect("dev_stdout", "sensors/stdout", []byte("hello-stdout"), 0)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if stdout.DeliveredCount() >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if stdout.DeliveredCount() != 1 {
+		t.Fatalf("expected StdoutSink to deliver 1 message via default rule, got %d", stdout.DeliveredCount())
+	}
+	if !strings.Contains(out.String(), "[StdoutSink]") {
+		t.Fatalf("expected StdoutSink formatted output, got %q", out.String())
+	}
+}
+
+func TestPipeline_PerBridgeSpoolIsolation_NoThrashing(t *testing.T) {
+	spoolDir := t.TempDir()
+	natsAddr, natsMsgs, natsMu, stopNATS := startMockNATSServer(t)
+	defer stopNATS()
+
+	// Use an unreachable local port for the down Kafka bridge
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedKafkaAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	pipe, err := NewPipeline(Config{
+		SinkDriver:     "stdout",
+		BatchSize:      10,
+		FlushTimeout:   15 * time.Millisecond,
+		RingBufferSize: 512,
+		NumShards:      2,
+		SpoolDir:       spoolDir,
+		CircuitBreaker: CircuitBreakerConfig{
+			FailureThreshold: 1,
+			RecoveryTimeout:  5 * time.Second,
+			SuccessThreshold: 1,
+		},
+	}, NewStdoutSink())
+	if err != nil {
+		t.Fatalf("NewPipeline err: %v", err)
+	}
+	defer pipe.Close()
+
+	if err := pipe.UpdateBridge(Bridge{
+		ID:      "bridge_down",
+		Type:    "kafka",
+		Servers: []string{closedKafkaAddr},
+		Config:  map[string]any{"topic": "down.topic"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.UpdateBridge(Bridge{
+		ID:      "bridge_ok",
+		Type:    "nats",
+		Servers: []string{natsAddr},
+		Config:  map[string]any{"subject": "ok.subj"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.UpdateRule(Rule{
+		ID:           "rule_down",
+		Enabled:      true,
+		TopicFilters: []string{"down/#"},
+		Actions:      []RuleAction{{BridgeID: "bridge_down", TargetTopic: "down.topic", KeyStrategy: "client_id"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.UpdateRule(Rule{
+		ID:           "rule_ok",
+		Enabled:      true,
+		TopicFilters: []string{"ok/#"},
+		Actions:      []RuleAction{{BridgeID: "bridge_ok", TargetTopic: "ok.subj", KeyStrategy: "client_id"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = pipe.DeleteRule("rule_default")
+
+	// Send 5 records to bridge_down (trips breaker open and spools)
+	for i := 0; i < 5; i++ {
+		pipe.IngestDirect("c_down", "down/1", []byte(fmt.Sprintf("d%d", i)), 1)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		bs, _ := pipe.GetBridge("bridge_down")
+		if bs != nil && bs.CircuitBreaker == "open" && bs.PendingTotal == 5 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	bsDown, err := pipe.GetBridge("bridge_down")
+	if err != nil || bsDown.CircuitBreaker != "open" || bsDown.PendingTotal != 5 {
+		t.Fatalf("expected bridge_down open with PendingTotal=5, got %+v err=%v", bsDown, err)
+	}
+	_, _, spooledBefore, _, _ := pipe.Stats()
+
+	// Send 5 records to bridge_ok while bridge_down is open; bridge_ok must deliver without thrashing bridge_down's spool
+	for i := 0; i < 5; i++ {
+		pipe.IngestDirect("c_ok", "ok/1", []byte(fmt.Sprintf("o%d", i)), 1)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		natsMu.Lock()
+		cnt := len(*natsMsgs)
+		natsMu.Unlock()
+		if cnt >= 5 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	natsMu.Lock()
+	okCount := len(*natsMsgs)
+	natsMu.Unlock()
+	if okCount != 5 {
+		t.Fatalf("expected 5 delivered on healthy bridge_ok, got %d", okCount)
+	}
+
+	// Ensure bridge_down was NOT thrashed (spooled counter stayed constant, PendingTotal still 5)
+	time.Sleep(80 * time.Millisecond)
+	_, _, spooledAfter, _, _ := pipe.Stats()
+	bsDownAfter, _ := pipe.GetBridge("bridge_down")
+	if spooledAfter != spooledBefore || bsDownAfter.PendingTotal != 5 {
+		t.Fatalf("detected spool thrashing on open bridge_down: spooled %d->%d pending=%d",
+			spooledBefore, spooledAfter, bsDownAfter.PendingTotal)
+	}
+}
+
+func TestPipeline_DeletedBridgeDropsWithoutFallback_And_UpdateBridgeRace(t *testing.T) {
+	mock := NewMockSink()
+	pipe, err := NewPipeline(Config{
+		BatchSize:      10,
+		FlushTimeout:   10 * time.Millisecond,
+		RingBufferSize: 512,
+		NumShards:      2,
+		SpoolDir:       t.TempDir(),
+	}, mock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pipe.Close()
+
+	// Rule pointing to a deleted bridge must drop, NOT fall back to mock p.sink
+	_ = pipe.DeleteRule("rule_default")
+	_ = pipe.UpdateBridge(Bridge{ID: "bridge_temp", Type: "stdout", Config: map[string]any{"quiet": true}})
+	_ = pipe.UpdateRule(Rule{
+		ID:           "rule_deleted_bridge",
+		Enabled:      true,
+		TopicFilters: []string{"ghost/#"},
+		Actions:      []RuleAction{{BridgeID: "bridge_temp", TargetTopic: "ghost.t"}},
+	})
+	_ = pipe.DeleteBridge("bridge_temp")
+	pipe.IngestDirect("c1", "ghost/1", []byte("should-drop"), 0)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_, _, _, _, dropped := pipe.Stats()
+		if dropped >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, _, _, _, dropped := pipe.Stats(); dropped != 1 {
+		t.Fatalf("expected DroppedTotal=1 for deleted bridge, got %d", dropped)
+	}
+	if len(mock.DeliveredRecords()) != 0 {
+		t.Fatalf("deleted bridge illegally fell back to p.sink: %+v", mock.DeliveredRecords())
+	}
+
+	// Concurrent UpdateBridge + IngestDirect under -race
+	_ = pipe.UpdateBridge(Bridge{ID: "b_race", Type: "stdout", Config: map[string]any{"quiet": true}})
+	_ = pipe.UpdateRule(Rule{
+		ID:           "rule_race",
+		Enabled:      true,
+		TopicFilters: []string{"race/#"},
+		Actions:      []RuleAction{{BridgeID: "b_race", TargetTopic: "race.t"}},
+	})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			_ = pipe.UpdateBridge(Bridge{
+				ID:     "b_race",
+				Type:   "stdout",
+				Config: map[string]any{"quiet": true, "topic": fmt.Sprintf("t_%d", i)},
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			pipe.IngestDirect("c_race", "race/topic", []byte("data"), 0)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	wg.Wait()
+}
+
+type panicOnceSink struct {
+	MockSink
+	panicked atomic.Bool
+}
+
+func (s *panicOnceSink) SendBatch(ctx context.Context, records []*Record) ([]*Record, error) {
+	if s.panicked.CompareAndSwap(false, true) {
+		panic("simulated sink panic in half-open probe")
+	}
+	return s.MockSink.SendBatch(ctx, records)
+}
+
+func TestCircuitBreaker_PanicSafeHalfOpen(t *testing.T) {
+	ps := &panicOnceSink{
+		MockSink: *NewMockSink(),
+	}
+	ps.SetHealthy(false)
+
+	pipe, err := NewPipeline(Config{
+		BatchSize:      5,
+		FlushTimeout:   10 * time.Millisecond,
+		RingBufferSize: 128,
+		NumShards:      2,
+		SpoolDir:       t.TempDir(),
+		CircuitBreaker: CircuitBreakerConfig{
+			FailureThreshold: 1,
+			RecoveryTimeout:  30 * time.Millisecond,
+			SuccessThreshold: 1,
+		},
+	}, ps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pipe.Close()
+
+	// Trigger panic on first probe, then recover health
+	ps.SetHealthy(true)
+	pipe.IngestDirect("c1", "panic/1", []byte("p1"), 1)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(ps.DeliveredRecords()) >= 1 && pipe.breaker.State() == CircuitClosed {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(ps.DeliveredRecords()) != 1 || pipe.breaker.State() != CircuitClosed {
+		t.Fatalf("expected breaker to recover cleanly after SendBatch panic, delivered=%d state=%v",
+			len(ps.DeliveredRecords()), pipe.breaker.State())
+	}
+}
+
+func TestDiskSpooler_ActiveSegmentCursorRecovery_And_QuotaCount(t *testing.T) {
+	// 1. Active-segment zero-tail / ErrInvalidRecordSize recovery
+	dir := t.TempDir()
+	sp, err := NewDiskSpooler(dir, 64*1024, 1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1 := AcquireRecord()
+	r1.ID = 11
+	r1.Value = []byte("valid-rec")
+	var raw []byte
+	raw = r1.Encode(raw)
+	ReleaseRecord(r1)
+	// Append 4 zero bytes (ErrInvalidRecordSize) as corrupt active-segment tail
+	raw = append(raw, 0, 0, 0, 0)
+
+	sp.mu.Lock()
+	_, _ = sp.writeFile.WriteAt(raw, 0)
+	sp.writeBytes = int64(len(raw))
+	sp.segCounts[sp.writeSegID] = 2
+	sp.pendingCount.Store(2)
+	sp.mu.Unlock()
+
+	recs, err := sp.ReadBatch(1)
+	if err != nil || len(recs) != 1 || recs[0].ID != 11 {
+		t.Fatalf("expected valid record 11 first, got %+v err=%v", recs, err)
+	}
+	// Second ReadBatch hits zero-tail on active segment: must recover cursor & clear HasPending!
+	recs2, err := sp.ReadBatch(10)
+	if err != nil || len(recs2) != 0 {
+		t.Fatalf("expected 0 records on corrupt tail, got %+v err=%v", recs2, err)
+	}
+	if sp.HasPending() || sp.PendingCount() != 0 {
+		t.Fatalf("expected HasPending=false and PendingCount=0 after active tail cleanup, got HasPending=%v count=%d",
+			sp.HasPending(), sp.PendingCount())
+	}
+	if sp.DiskUsage() != 0 {
+		t.Fatalf("expected DiskUsage=0 when empty, got %d", sp.DiskUsage())
+	}
+	_ = sp.Close()
+
+	// 2. Quota pruning after segment rotation subtracts exact per-segment record count
+	qDir := t.TempDir()
+	spQ, err := NewDiskSpooler(qDir, 1024, 2500) // ~2 segments max
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spQ.Close()
+
+	for b := 0; b < 5; b++ {
+		rec := AcquireRecord()
+		rec.ID = uint64(b + 1)
+		rec.Value = bytes.Repeat([]byte("A"), 700)
+		if err := spQ.AppendBatch([]*Record{rec}); err != nil {
+			t.Fatalf("AppendBatch %d failed: %v", b, err)
+		}
+		ReleaseRecord(rec)
+	}
+
+	var drained []*Record
+	for spQ.HasPending() {
+		batch, err := spQ.ReadBatch(10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		drained = append(drained, batch...)
+	}
+	if spQ.PendingCount() != 0 {
+		t.Fatalf("expected PendingCount=0 after draining pruned spool, got %d (drained=%d)", spQ.PendingCount(), len(drained))
+	}
+}
+
+func TestRingBuffer_ShardAlignmentAndPopGuard(t *testing.T) {
+	if unsafe.Sizeof(shard{}) != 128 {
+		t.Fatalf("expected shard size=128 bytes for cache-line alignment, got %d", unsafe.Sizeof(shard{}))
+	}
+	srb := NewShardedRingBuffer(128, 2)
+	r := AcquireRecord()
+	defer ReleaseRecord(r)
+	srb.Push(0, r)
+	if got := srb.PopBatch(0, 0, nil); len(got) != 0 {
+		t.Fatalf("expected 0 records for maxCount=0, got %d", len(got))
+	}
+	if got := srb.PopBatch(0, -5, nil); len(got) != 0 {
+		t.Fatalf("expected 0 records for maxCount<0, got %d", len(got))
+	}
+	if srb.TotalLen() != 1 {
+		t.Fatalf("expected TotalLen=1 unchanged, got %d", srb.TotalLen())
+	}
+	_ = srb.PopBatch(0, 1, nil)
+}
+
+func TestRecord_PoolCapLargeSlice(t *testing.T) {
+	r := AcquireRecord()
+	r.Value = make([]byte, 128*1024)
+	r.Key = make([]byte, 128*1024)
+	ReleaseRecord(r)
+
+	if cap(r.Value) > maxPooledSliceCap || cap(r.Key) > maxPooledSliceCap {
+		t.Fatalf("expected ReleaseRecord to cap slice capacity <= %d, got key=%d val=%d",
+			maxPooledSliceCap, cap(r.Key), cap(r.Value))
 	}
 }
 

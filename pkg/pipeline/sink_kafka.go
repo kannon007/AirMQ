@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -22,6 +23,7 @@ type KafkaSink struct {
 	mu           sync.RWMutex
 	brokers      []string
 	defaultTopic string
+	opts         kafkaWireOptions
 	writer       KafkaBatchWriter
 	customWriter bool
 }
@@ -30,6 +32,7 @@ func NewKafkaSink() *KafkaSink {
 	return &KafkaSink{
 		brokers:      []string{"127.0.0.1:9092"},
 		defaultTopic: "mqtt.telemetry",
+		opts:         defaultKafkaOptions(),
 	}
 }
 
@@ -50,16 +53,18 @@ func (k *KafkaSink) Init(ctx context.Context, config map[string]any) error {
 		if topic, ok := config["topic"].(string); ok && topic != "" {
 			k.defaultTopic = topic
 		}
+		k.opts = parseKafkaOptions(config)
 	}
 
 	if !k.customWriter {
 		if k.writer != nil {
 			_ = k.writer.Close()
 		}
-		k.writer = newKafkaWireClient(k.brokers, k.defaultTopic, "airmq-kafka")
+		k.writer = newKafkaWireClientWithOptions(k.brokers, k.defaultTopic, "airmq-kafka", k.opts)
 	}
 
-	log.Printf("[KafkaSink] Initialized for brokers=%v, defaultTopic=%s", k.brokers, k.defaultTopic)
+	log.Printf("[KafkaSink] Initialized for brokers=%v, defaultTopic=%s, tls=%v, acks=%d",
+		k.brokers, k.defaultTopic, k.opts.tlsEnabled, k.opts.acks)
 	return nil
 }
 
@@ -84,6 +89,10 @@ func (k *KafkaSink) SendBatch(ctx context.Context, records []*Record) ([]*Record
 	}
 
 	if err := w.WriteMessages(ctx, records); err != nil {
+		var batchErr *kafkaBatchError
+		if errors.As(err, &batchErr) && len(batchErr.failed) > 0 {
+			return batchErr.failed, err
+		}
 		return records, err
 	}
 
@@ -99,13 +108,14 @@ func (k *KafkaSink) Ping(ctx context.Context) error {
 	brokers := make([]string, len(k.brokers))
 	copy(brokers, k.brokers)
 	defaultTopic := k.defaultTopic
+	opts := k.opts
 	w := k.writer
 	k.mu.RUnlock()
 
 	if kw, ok := w.(*kafkaWireClient); ok && kw != nil {
 		return kw.Ping(ctx)
 	}
-	return newKafkaWireClient(brokers, defaultTopic, "airmq-kafka-probe").Ping(ctx)
+	return newKafkaWireClientWithOptions(brokers, defaultTopic, "airmq-kafka-probe", opts).Ping(ctx)
 }
 
 // GetBrokers returns configured broker endpoints.
@@ -127,7 +137,7 @@ func (k *KafkaSink) UpdateBrokers(brokers []string) {
 			if k.writer != nil {
 				_ = k.writer.Close()
 			}
-			k.writer = newKafkaWireClient(k.brokers, k.defaultTopic, "airmq-kafka")
+			k.writer = newKafkaWireClientWithOptions(k.brokers, k.defaultTopic, "airmq-kafka", k.opts)
 		}
 	}
 }

@@ -118,7 +118,7 @@ func (r *Router) recompile() {
 			pattern: pat,
 			pipe:    p,
 		}
-		if pat == "#" {
+		if pat == "#" || pat == "/#" {
 			entry.isWild = true
 		} else if strings.HasSuffix(pat, "/#") && !strings.Contains(pat, "+") {
 			entry.prefix = strings.TrimSuffix(pat, "/#")

@@ -72,11 +72,29 @@ func AcquireRecord() *Record {
 	return r
 }
 
-// ReleaseRecord returns the Record to the object pool.
+const maxPooledSliceCap = 64 * 1024 // 64KB cap for pooled Key/Value slices
+
+// ReleaseRecord returns the Record to the object pool, capping oversized backing arrays.
 func ReleaseRecord(r *Record) {
-	if r != nil {
-		recordPool.Put(r)
+	if r == nil {
+		return
 	}
+	if cap(r.Key) > maxPooledSliceCap {
+		r.Key = make([]byte, 0, 64)
+	} else {
+		r.Key = r.Key[:0]
+	}
+	if cap(r.Value) > maxPooledSliceCap {
+		r.Value = make([]byte, 0, 256)
+	} else {
+		r.Value = r.Value[:0]
+	}
+	if len(r.Headers) > 64 {
+		r.Headers = make(map[string]string, 4)
+	} else if r.Headers != nil {
+		clear(r.Headers)
+	}
+	recordPool.Put(r)
 }
 
 // Byte buffer pool for single-syscall batch encoding

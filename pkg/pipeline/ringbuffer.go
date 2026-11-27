@@ -4,7 +4,7 @@ import (
 	"sync"
 )
 
-// shard is an isolated circular buffer segment padded to 64 bytes to eliminate CPU Cache-Line False Sharing.
+// shard is an isolated circular buffer segment padded to 128 bytes to eliminate CPU Cache-Line False Sharing.
 type shard struct {
 	mu            sync.Mutex
 	head          int
@@ -12,8 +12,8 @@ type shard struct {
 	count         int
 	capacity      int
 	highWatermark int
-	_             [40]byte // Cache-line padding ensuring this struct occupies its own 64-byte boundary
 	buf           []*Record
+	_             [56]byte // End padding so total struct size is 128 bytes on 64-bit architectures
 }
 
 func newShard(capacity int, highWatermarkRatio float64) *shard {
@@ -41,6 +41,10 @@ func (s *shard) push(rec *Record) (accepted bool, overflow bool) {
 }
 
 func (s *shard) popBatch(maxCount int, out []*Record) []*Record {
+	if maxCount <= 0 {
+		return out
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -136,6 +140,22 @@ func (srb *ShardedRingBuffer) TotalLen() int {
 		sum += s.len()
 	}
 	return sum
+}
+
+// CountByBridge returns the number of buffered records per BridgeID across all shards.
+func (srb *ShardedRingBuffer) CountByBridge() map[string]int {
+	counts := make(map[string]int)
+	for _, s := range srb.shards {
+		s.mu.Lock()
+		for i := 0; i < s.count; i++ {
+			idx := (s.tail + i) % s.capacity
+			if rec := s.buf[idx]; rec != nil {
+				counts[rec.BridgeID]++
+			}
+		}
+		s.mu.Unlock()
+	}
+	return counts
 }
 
 // Fast hash helper (FNV-1a 32-bit) for ShardedRingBuffer routing

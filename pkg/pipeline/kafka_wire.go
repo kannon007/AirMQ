@@ -2,12 +2,14 @@ package pipeline
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,9 +17,91 @@ import (
 )
 
 const (
-	kafkaAPIProduce  int16 = 0
-	kafkaAPIMetadata int16 = 3
+	kafkaAPIProduce       int16 = 0
+	kafkaAPIMetadata      int16 = 3
+	kafkaAPISaslHandshake int16 = 17
+	kafkaAPISaslAuth      int16 = 36
 )
+
+type brokerConn struct {
+	mu   sync.Mutex
+	conn net.Conn
+}
+
+type kafkaWireOptions struct {
+	tlsEnabled    bool
+	tlsSkipVerify bool
+	tlsServerName string
+	saslUser      string
+	saslPass      string
+	acks          int16
+}
+
+func defaultKafkaOptions() kafkaWireOptions {
+	return kafkaWireOptions{
+		acks: 1,
+	}
+}
+
+func parseKafkaOptions(cfg map[string]any) kafkaWireOptions {
+	opts := defaultKafkaOptions()
+	if cfg == nil {
+		return opts
+	}
+	opts.tlsEnabled = extractBool(cfg, "tls")
+	opts.tlsSkipVerify = extractBool(cfg, "tls_insecure_skip_verify") || extractBool(cfg, "insecure_skip_verify")
+	if sn, ok := cfg["tls_server_name"].(string); ok {
+		opts.tlsServerName = sn
+	}
+	if u, ok := cfg["sasl_username"].(string); ok && u != "" {
+		opts.saslUser = u
+	} else if u, ok := cfg["username"].(string); ok && u != "" {
+		opts.saslUser = u
+	}
+	if p, ok := cfg["sasl_password"].(string); ok && p != "" {
+		opts.saslPass = p
+	} else if p, ok := cfg["password"].(string); ok && p != "" {
+		opts.saslPass = p
+	}
+	if rawAcks, exists := cfg["acks"]; exists && rawAcks != nil {
+		switch v := rawAcks.(type) {
+		case int:
+			opts.acks = int16(v)
+		case int16:
+			opts.acks = v
+		case int32:
+			opts.acks = int16(v)
+		case int64:
+			opts.acks = int16(v)
+		case float64:
+			opts.acks = int16(v)
+		case string:
+			s := strings.ToLower(strings.TrimSpace(v))
+			if s == "all" {
+				opts.acks = -1
+			} else if n, err := strconv.Atoi(s); err == nil {
+				opts.acks = int16(n)
+			}
+		}
+	}
+	return opts
+}
+
+type kafkaBatchError struct {
+	failed []*Record
+	err    error
+}
+
+func (e *kafkaBatchError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return "kafka produce batch error"
+}
+
+func (e *kafkaBatchError) Unwrap() error {
+	return e.err
+}
 
 type kafkaBrokerMeta struct {
 	nodeID int32
@@ -38,21 +122,26 @@ type kafkaTopicMeta struct {
 }
 
 // kafkaWireClient is a pure-Go (CGO_ENABLED=0) Kafka binary wire-protocol client
-// implementing Metadata (ApiKey 3, v0) and Produce (ApiKey 0, v2).
+// implementing Metadata (ApiKey 3, v0), Produce (ApiKey 0, v2), and SASL/PLAIN (ApiKey 17/36).
 type kafkaWireClient struct {
 	brokers      []string
 	defaultTopic string
 	clientID     string
+	opts         kafkaWireOptions
 	corrSeq      atomic.Int32
 
 	mu            sync.Mutex
-	conns         map[string]net.Conn
+	conns         map[string]*brokerConn
 	brokerAddrs   map[int32]string
 	topicMeta     map[string][]kafkaPartitionMeta
 	metaFetchedAt map[string]time.Time
 }
 
 func newKafkaWireClient(brokers []string, defaultTopic, clientID string) *kafkaWireClient {
+	return newKafkaWireClientWithOptions(brokers, defaultTopic, clientID, defaultKafkaOptions())
+}
+
+func newKafkaWireClientWithOptions(brokers []string, defaultTopic, clientID string, opts kafkaWireOptions) *kafkaWireClient {
 	cleaned := make([]string, 0, len(brokers))
 	for _, b := range brokers {
 		addr := cleanKafkaAddr(b)
@@ -70,7 +159,8 @@ func newKafkaWireClient(brokers []string, defaultTopic, clientID string) *kafkaW
 		brokers:       cleaned,
 		defaultTopic:  defaultTopic,
 		clientID:      clientID,
-		conns:         make(map[string]net.Conn),
+		opts:          opts,
+		conns:         make(map[string]*brokerConn),
 		brokerAddrs:   make(map[int32]string),
 		topicMeta:     make(map[string][]kafkaPartitionMeta),
 		metaFetchedAt: make(map[string]time.Time),
@@ -95,9 +185,13 @@ func (c *kafkaWireClient) Ping(ctx context.Context) error {
 	if len(c.brokers) == 0 {
 		return errors.New("kafka: no brokers configured")
 	}
+	var probeTopics []string
+	if c.defaultTopic != "" {
+		probeTopics = []string{c.defaultTopic}
+	}
 	var lastErr error
 	for _, addr := range c.brokers {
-		brokers, _, err := c.fetchMetadataFromAddr(ctx, addr, nil)
+		brokers, _, err := c.fetchMetadataFromAddr(ctx, addr, probeTopics)
 		if err == nil && len(brokers) > 0 {
 			return nil
 		}
@@ -173,16 +267,52 @@ func (c *kafkaWireClient) WriteMessages(ctx context.Context, records []*Record) 
 	}
 	c.mu.Unlock()
 
+	var failedRecords []*Record
+	var errs []error
+
 	for brokerAddr, tm := range byBroker {
-		if err := c.sendProduceToBroker(ctx, brokerAddr, tm); err != nil {
-			// Invalidate metadata cache for affected topics on failure
+		partErrs, err := c.sendProduceToBroker(ctx, brokerAddr, tm)
+		if err != nil {
+			// Invalidate metadata cache for affected topics on transport/protocol failure
 			c.mu.Lock()
 			for t := range tm {
 				delete(c.topicMeta, t)
 				delete(c.metaFetchedAt, t)
 			}
 			c.mu.Unlock()
-			return err
+			for _, parts := range tm {
+				for _, recs := range parts {
+					failedRecords = append(failedRecords, recs...)
+				}
+			}
+			errs = append(errs, err)
+			continue
+		}
+
+		if len(partErrs) > 0 {
+			c.mu.Lock()
+			for t := range partErrs {
+				delete(c.topicMeta, t)
+				delete(c.metaFetchedAt, t)
+			}
+			c.mu.Unlock()
+
+			for topic, parts := range tm {
+				pMap := partErrs[topic]
+				for partID, recs := range parts {
+					if errCode, failed := pMap[partID]; failed && errCode != 0 {
+						failedRecords = append(failedRecords, recs...)
+						errs = append(errs, fmt.Errorf("kafka produce broker error topic=%s partition=%d error_code=%d", topic, partID, errCode))
+					}
+				}
+			}
+		}
+	}
+
+	if len(failedRecords) > 0 || len(errs) > 0 {
+		return &kafkaBatchError{
+			failed: failedRecords,
+			err:    errors.Join(errs...),
 		}
 	}
 
@@ -222,8 +352,8 @@ func (c *kafkaWireClient) ensureMetadata(ctx context.Context, topics []string) e
 		for _, tm := range tMeta {
 			if tm.errorCode == 0 && len(tm.partitions) > 0 {
 				c.topicMeta[tm.name] = tm.partitions
+				c.metaFetchedAt[tm.name] = now
 			}
-			c.metaFetchedAt[tm.name] = now
 		}
 		c.mu.Unlock()
 		return nil
@@ -232,16 +362,137 @@ func (c *kafkaWireClient) ensureMetadata(ctx context.Context, topics []string) e
 	return fmt.Errorf("kafka metadata fetch failed: %w", lastErr)
 }
 
-func (c *kafkaWireClient) fetchMetadataFromAddr(ctx context.Context, addr string, topics []string) ([]kafkaBrokerMeta, []kafkaTopicMeta, error) {
-	corrID := c.corrSeq.Add(1)
-	req := encodeKafkaMetadataRequest(corrID, c.clientID, topics)
-
+func (c *kafkaWireClient) dialConn(ctx context.Context, addr string) (net.Conn, error) {
 	d := net.Dialer{Timeout: 3 * time.Second}
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	var conn net.Conn
+	var err error
+	if c.opts.tlsEnabled {
+		serverName := c.opts.tlsServerName
+		if serverName == "" {
+			if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+				serverName = host
+			}
+		}
+		tlsCfg := &tls.Config{
+			InsecureSkipVerify: c.opts.tlsSkipVerify,
+			ServerName:         serverName,
+			MinVersion:         tls.VersionTLS12,
+		}
+		tlsDialer := tls.Dialer{NetDialer: &d, Config: tlsCfg}
+		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
+	} else {
+		conn, err = d.DialContext(ctx, "tcp", addr)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if c.opts.saslUser != "" {
+		if err := c.authenticateSASLPlain(ctx, conn); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	}
+	return conn, nil
+}
+
+func (c *kafkaWireClient) authenticateSASLPlain(ctx context.Context, conn net.Conn) error {
+	setConnDeadline(conn, ctx, 3*time.Second)
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
+
+	// Try SaslHandshake v1 + SaslAuthenticate v0 (standard KIP-152)
+	corrID := c.corrSeq.Add(1)
+	hsReq := encodeKafkaSaslHandshake(corrID, c.clientID, 1, "PLAIN")
+	if _, err := conn.Write(hsReq); err != nil {
+		return fmt.Errorf("kafka sasl handshake write: %w", err)
+	}
+	respCorr, body, err := readKafkaResponse(conn)
+	if err != nil {
+		return fmt.Errorf("kafka sasl handshake read: %w", err)
+	}
+	if respCorr != corrID {
+		return fmt.Errorf("kafka sasl handshake correlation mismatch: got %d, want %d", respCorr, corrID)
+	}
+	if len(body) < 2 {
+		return errors.New("kafka sasl handshake: truncated response")
+	}
+	hsErr := int16(binary.BigEndian.Uint16(body[0:2]))
+	if hsErr == 35 { // UNSUPPORTED_VERSION -> fall back to SaslHandshake v0
+		corrID = c.corrSeq.Add(1)
+		hsReq0 := encodeKafkaSaslHandshake(corrID, c.clientID, 0, "PLAIN")
+		if _, err := conn.Write(hsReq0); err != nil {
+			return fmt.Errorf("kafka sasl handshake v0 write: %w", err)
+		}
+		respCorr0, body0, err := readKafkaResponse(conn)
+		if err != nil {
+			return fmt.Errorf("kafka sasl handshake v0 read: %w", err)
+		}
+		if respCorr0 != corrID || len(body0) < 2 {
+			return errors.New("kafka sasl handshake v0: invalid response")
+		}
+		if e0 := int16(binary.BigEndian.Uint16(body0[0:2])); e0 != 0 {
+			return fmt.Errorf("kafka sasl handshake v0 failed: error_code=%d", e0)
+		}
+		authToken := append(append(append([]byte{0}, c.opts.saslUser...), 0), c.opts.saslPass...)
+		frame := make([]byte, 4+len(authToken))
+		binary.BigEndian.PutUint32(frame[:4], uint32(len(authToken)))
+		copy(frame[4:], authToken)
+		if _, err := conn.Write(frame); err != nil {
+			return fmt.Errorf("kafka sasl v0 auth write: %w", err)
+		}
+		var respLen [4]byte
+		if _, err := io.ReadFull(conn, respLen[:]); err != nil {
+			return fmt.Errorf("kafka sasl v0 auth failed: %w", err)
+		}
+		n := int(binary.BigEndian.Uint32(respLen[:]))
+		if n > 0 && n <= 1024*1024 {
+			discard := make([]byte, n)
+			if _, err := io.ReadFull(conn, discard); err != nil {
+				return fmt.Errorf("kafka sasl v0 auth read: %w", err)
+			}
+		}
+		return nil
+	}
+	if hsErr != 0 {
+		return fmt.Errorf("kafka sasl handshake failed: error_code=%d", hsErr)
+	}
+
+	authCorr := c.corrSeq.Add(1)
+	authReq := encodeKafkaSaslAuthenticateV0(authCorr, c.clientID, c.opts.saslUser, c.opts.saslPass)
+	if _, err := conn.Write(authReq); err != nil {
+		return fmt.Errorf("kafka sasl authenticate write: %w", err)
+	}
+	respCorr, authBody, err := readKafkaResponse(conn)
+	if err != nil {
+		return fmt.Errorf("kafka sasl authenticate read: %w", err)
+	}
+	if respCorr != authCorr {
+		return fmt.Errorf("kafka sasl authenticate correlation mismatch: got %d, want %d", respCorr, authCorr)
+	}
+	if len(authBody) < 4 {
+		return errors.New("kafka sasl authenticate: truncated response")
+	}
+	authErr := int16(binary.BigEndian.Uint16(authBody[0:2]))
+	if authErr != 0 {
+		msgLen := int(int16(binary.BigEndian.Uint16(authBody[2:4])))
+		errMsg := ""
+		if msgLen > 0 && 4+msgLen <= len(authBody) {
+			errMsg = string(authBody[4 : 4+msgLen])
+		}
+		return fmt.Errorf("kafka sasl authentication failed (error_code=%d): %s", authErr, errMsg)
+	}
+	return nil
+}
+
+func (c *kafkaWireClient) fetchMetadataFromAddr(ctx context.Context, addr string, topics []string) ([]kafkaBrokerMeta, []kafkaTopicMeta, error) {
+	conn, err := c.dialConn(ctx, addr)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer conn.Close()
+
+	corrID := c.corrSeq.Add(1)
+	req := encodeKafkaMetadataRequest(corrID, c.clientID, topics)
 
 	setConnDeadline(conn, ctx, 3*time.Second)
 
@@ -260,95 +511,148 @@ func (c *kafkaWireClient) fetchMetadataFromAddr(ctx context.Context, addr string
 	return decodeKafkaMetadataResponse(body)
 }
 
-func (c *kafkaWireClient) sendProduceToBroker(ctx context.Context, addr string, topicParts map[string]map[int32][]*Record) error {
+func (c *kafkaWireClient) sendProduceToBroker(ctx context.Context, addr string, topicParts map[string]map[int32][]*Record) (map[string]map[int32]int16, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		if ctx != nil && ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 
-		conn, err := c.getOrDialConn(ctx, addr)
+		bc, err := c.getOrDialConn(ctx, addr)
 		if err != nil {
-			return err
+			return nil, err
+		}
+
+		bc.mu.Lock()
+		if bc.conn == nil {
+			bc.mu.Unlock()
+			c.dropConn(addr, bc)
+			if attempt == 0 {
+				continue
+			}
+			return nil, errors.New("kafka produce connection closed")
 		}
 
 		corrID := c.corrSeq.Add(1)
-		req := encodeKafkaProduceRequestV2(corrID, c.clientID, 1, 5000, topicParts)
+		req := encodeKafkaProduceRequestV2(corrID, c.clientID, c.opts.acks, 5000, topicParts)
 
-		setConnDeadline(conn, ctx, 5*time.Second)
-		if _, err := conn.Write(req); err != nil {
-			c.dropConn(addr, conn)
+		setConnDeadline(bc.conn, ctx, 5*time.Second)
+		if _, err := bc.conn.Write(req); err != nil {
+			_ = bc.conn.Close()
+			bc.conn = nil
+			bc.mu.Unlock()
+			c.dropConn(addr, bc)
 			if attempt == 0 {
 				continue
 			}
-			return err
+			return nil, err
 		}
 
-		respCorrID, body, err := readKafkaResponse(conn)
+		if c.opts.acks == 0 {
+			_ = bc.conn.SetDeadline(time.Time{})
+			bc.mu.Unlock()
+			return nil, nil
+		}
+
+		respCorrID, body, err := readKafkaResponse(bc.conn)
 		if err != nil {
-			c.dropConn(addr, conn)
+			_ = bc.conn.Close()
+			bc.conn = nil
+			bc.mu.Unlock()
+			c.dropConn(addr, bc)
 			if attempt == 0 {
 				continue
 			}
-			return err
+			return nil, err
 		}
-		_ = conn.SetDeadline(time.Time{})
+		_ = bc.conn.SetDeadline(time.Time{})
 
 		if respCorrID != corrID {
-			c.dropConn(addr, conn)
-			return fmt.Errorf("kafka produce correlation mismatch: got %d, want %d", respCorrID, corrID)
+			_ = bc.conn.Close()
+			bc.conn = nil
+			bc.mu.Unlock()
+			c.dropConn(addr, bc)
+			return nil, fmt.Errorf("kafka produce correlation mismatch: got %d, want %d", respCorrID, corrID)
 		}
+		bc.mu.Unlock()
 
 		return decodeKafkaProduceResponseV2(body)
 	}
-	return errors.New("kafka produce failed after reconnect")
+	return nil, errors.New("kafka produce failed after reconnect")
 }
 
-func (c *kafkaWireClient) getOrDialConn(ctx context.Context, addr string) (net.Conn, error) {
+func (c *kafkaWireClient) getOrDialConn(ctx context.Context, addr string) (*brokerConn, error) {
 	c.mu.Lock()
-	conn, ok := c.conns[addr]
+	bc, ok := c.conns[addr]
 	c.mu.Unlock()
-	if ok && conn != nil {
-		return conn, nil
+	if ok && bc != nil {
+		return bc, nil
 	}
 
-	d := net.Dialer{Timeout: 3 * time.Second}
-	newConn, err := d.DialContext(ctx, "tcp", addr)
+	newConn, err := c.dialConn(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 
+	newBC := &brokerConn{conn: newConn}
 	c.mu.Lock()
 	if existing, exists := c.conns[addr]; exists && existing != nil {
 		c.mu.Unlock()
 		_ = newConn.Close()
 		return existing, nil
 	}
-	c.conns[addr] = newConn
+	c.conns[addr] = newBC
 	c.mu.Unlock()
-	return newConn, nil
+	return newBC, nil
 }
 
-func (c *kafkaWireClient) dropConn(addr string, target net.Conn) {
+func (c *kafkaWireClient) dropConn(addr string, target *brokerConn) {
 	c.mu.Lock()
 	if cur, ok := c.conns[addr]; ok && cur == target {
 		delete(c.conns, addr)
 	}
 	c.mu.Unlock()
-	if target != nil {
-		_ = target.Close()
-	}
 }
 
 func (c *kafkaWireClient) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	for addr, conn := range c.conns {
-		if conn != nil {
-			_ = conn.Close()
+	conns := make([]*brokerConn, 0, len(c.conns))
+	for addr, bc := range c.conns {
+		if bc != nil {
+			conns = append(conns, bc)
 		}
 		delete(c.conns, addr)
 	}
+	c.mu.Unlock()
+
+	for _, bc := range conns {
+		bc.mu.Lock()
+		if bc.conn != nil {
+			_ = bc.conn.Close()
+			bc.conn = nil
+		}
+		bc.mu.Unlock()
+	}
 	return nil
+}
+
+func encodeKafkaSaslHandshake(corrID int32, clientID string, apiVer int16, mechanism string) []byte {
+	buf := make([]byte, 0, 48)
+	buf = appendKafkaRequestHeader(buf, kafkaAPISaslHandshake, apiVer, corrID, clientID)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(mechanism)))
+	buf = append(buf, mechanism...)
+	return finalizeKafkaFrame(buf)
+}
+
+func encodeKafkaSaslAuthenticateV0(corrID int32, clientID, user, pass string) []byte {
+	authLen := 1 + len(user) + 1 + len(pass)
+	buf := make([]byte, 0, 48+authLen)
+	buf = appendKafkaRequestHeader(buf, kafkaAPISaslAuth, 0, corrID, clientID)
+	buf = binary.BigEndian.AppendUint32(buf, uint32(authLen))
+	buf = append(buf, 0)
+	buf = append(buf, user...)
+	buf = append(buf, 0)
+	buf = append(buf, pass...)
+	return finalizeKafkaFrame(buf)
 }
 
 func appendKafkaRequestHeader(buf []byte, apiKey, apiVer int16, corrID int32, clientID string) []byte {
@@ -571,25 +875,27 @@ func decodeKafkaMetadataResponse(body []byte) ([]kafkaBrokerMeta, []kafkaTopicMe
 	return brokers, topics, nil
 }
 
-func decodeKafkaProduceResponseV2(body []byte) error {
+func decodeKafkaProduceResponseV2(body []byte) (map[string]map[int32]int16, error) {
 	off := 0
 	if len(body) < 4 {
-		return errors.New("kafka produce: truncated response")
+		return nil, errors.New("kafka produce: truncated response")
 	}
 	topicCount := int(int32(binary.BigEndian.Uint32(body[off : off+4])))
 	off += 4
 	if topicCount < 0 || topicCount > 100000 {
-		return fmt.Errorf("kafka produce: invalid topic response count %d", topicCount)
+		return nil, fmt.Errorf("kafka produce: invalid topic response count %d", topicCount)
 	}
+
+	var partErrs map[string]map[int32]int16
 
 	for i := 0; i < topicCount; i++ {
 		if off+2 > len(body) {
-			return errors.New("kafka produce: truncated topic name len")
+			return nil, errors.New("kafka produce: truncated topic name len")
 		}
 		nameLen := int(int16(binary.BigEndian.Uint16(body[off : off+2])))
 		off += 2
 		if nameLen < 0 || off+nameLen+4 > len(body) {
-			return errors.New("kafka produce: truncated topic name")
+			return nil, errors.New("kafka produce: truncated topic name")
 		}
 		topic := string(body[off : off+nameLen])
 		off += nameLen
@@ -597,12 +903,12 @@ func decodeKafkaProduceResponseV2(body []byte) error {
 		partCount := int(int32(binary.BigEndian.Uint32(body[off : off+4])))
 		off += 4
 		if partCount < 0 || partCount > 100000 {
-			return fmt.Errorf("kafka produce: invalid partition response count %d", partCount)
+			return nil, fmt.Errorf("kafka produce: invalid partition response count %d", partCount)
 		}
 
 		for j := 0; j < partCount; j++ {
 			if off+22 > len(body) {
-				return errors.New("kafka produce: truncated partition response")
+				return nil, errors.New("kafka produce: truncated partition response")
 			}
 			partID := int32(binary.BigEndian.Uint32(body[off : off+4]))
 			off += 4
@@ -612,14 +918,20 @@ func decodeKafkaProduceResponseV2(body []byte) error {
 			off += 16
 
 			if errCode != 0 {
-				return fmt.Errorf("kafka produce broker error topic=%s partition=%d error_code=%d", topic, partID, errCode)
+				if partErrs == nil {
+					partErrs = make(map[string]map[int32]int16)
+				}
+				if partErrs[topic] == nil {
+					partErrs[topic] = make(map[int32]int16)
+				}
+				partErrs[topic][partID] = errCode
 			}
 		}
 	}
 
 	// throttle_time_ms (4 bytes)
 	if off+4 > len(body) {
-		return errors.New("kafka produce: truncated throttle_time_ms")
+		return nil, errors.New("kafka produce: truncated throttle_time_ms")
 	}
-	return nil
+	return partErrs, nil
 }

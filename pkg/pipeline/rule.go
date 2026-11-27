@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Bridge represents a unified external MQ connection resource (e.g. Kafka, Redpanda, NATS).
@@ -100,6 +102,8 @@ func compileRule(r Rule) *CompiledRule {
 		}
 		if f == "#" {
 			cr.allMatch = true
+		} else if f == "/#" {
+			cr.patterns = append(cr.patterns, f)
 		} else if strings.HasSuffix(f, "/#") && !strings.Contains(f, "+") {
 			prefix := strings.TrimSuffix(f, "/#")
 			cr.prefixes = append(cr.prefixes, prefix)
@@ -162,41 +166,46 @@ func resolveActionKey(keyStrategy, clientID, topic string) []byte {
 }
 
 func formatEnvelopeJSON(clientID, topic string, payload []byte, qos byte) []byte {
-	env := struct {
-		ClientID  string `json:"client_id"`
-		Topic     string `json:"topic"`
-		QoS       byte   `json:"qos"`
-		Payload   string `json:"payload"`
-		Timestamp int64  `json:"timestamp"`
-	}{
-		ClientID:  clientID,
-		Topic:     topic,
-		QoS:       qos,
-		Payload:   BytesToString(payload),
-		Timestamp: time.Now().UnixMilli(),
+	nowMs := time.Now().UnixMilli()
+	var (
+		buf []byte
+		err error
+	)
+	if utf8.Valid(payload) {
+		env := struct {
+			ClientID  string `json:"client_id"`
+			Topic     string `json:"topic"`
+			QoS       byte   `json:"qos"`
+			Payload   string `json:"payload"`
+			Timestamp int64  `json:"timestamp"`
+		}{
+			ClientID:  clientID,
+			Topic:     topic,
+			QoS:       qos,
+			Payload:   BytesToString(payload),
+			Timestamp: nowMs,
+		}
+		buf, err = json.Marshal(env)
+	} else {
+		env := struct {
+			ClientID   string `json:"client_id"`
+			Topic      string `json:"topic"`
+			QoS        byte   `json:"qos"`
+			PayloadB64 string `json:"payload_b64"`
+			Timestamp  int64  `json:"timestamp"`
+		}{
+			ClientID:   clientID,
+			Topic:      topic,
+			QoS:        qos,
+			PayloadB64: base64.StdEncoding.EncodeToString(payload),
+			Timestamp:  nowMs,
+		}
+		buf, err = json.Marshal(env)
 	}
-	buf, err := json.Marshal(env)
 	if err != nil {
 		return payload
 	}
 	return buf
-}
-
-// Format transforms MQTT metadata into target destination values using the rule's primary action.
-func (cr *CompiledRule) Format(clientID, topic string, payload []byte, qos byte) (targetTopic string, key []byte, value []byte) {
-	var targetTopicTpl, keyStrategy string
-	if len(cr.Rule.Actions) > 0 {
-		targetTopicTpl = cr.Rule.Actions[0].TargetTopic
-		keyStrategy = cr.Rule.Actions[0].KeyStrategy
-	}
-	targetTopic = formatActionTarget(targetTopicTpl, topic)
-	key = resolveActionKey(keyStrategy, clientID, topic)
-	if cr.Rule.PayloadFormat == "json" || cr.Rule.PayloadFormat == "json_envelope" {
-		value = formatEnvelopeJSON(clientID, topic, payload, qos)
-	} else {
-		value = payload
-	}
-	return targetTopic, key, value
 }
 
 // CompiledRuleSet is an immutable snapshot of precompiled rules for lock-free read access.
@@ -256,6 +265,7 @@ func (lr legacyRulePersist) toRule() Rule {
 // RuleEngine coordinates topic matching, message formatting, and bridge associations.
 type RuleEngine struct {
 	mu          sync.RWMutex
+	compileMu   sync.Mutex
 	saveMu      sync.Mutex
 	bridges     []Bridge
 	rules       []Rule
@@ -397,6 +407,9 @@ func DefaultRule() Rule {
 }
 
 func (re *RuleEngine) recompile() {
+	re.compileMu.Lock()
+	defer re.compileMu.Unlock()
+
 	re.mu.RLock()
 	rulesCopy := make([]Rule, len(re.rules))
 	copy(rulesCopy, re.rules)

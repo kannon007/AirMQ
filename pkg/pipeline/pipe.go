@@ -39,30 +39,54 @@ func (p *Pipe) SetSampleRate(rate int) *Pipe {
 	if rate <= 1 {
 		p.sampleMask = 0
 	} else {
-		// round to nearest power of 2 minus 1
-		p.sampleMask = int64(rate - 1)
+		pow := 1
+		for pow < rate && pow < (1<<30) {
+			pow <<= 1
+		}
+		p.sampleMask = int64(pow - 1)
 	}
 	return p
 }
 
-// Add appends a named Processor to the pipeline.
+// Add appends a named Processor to the pipeline using clone-on-write.
 func (p *Pipe) Add(name string, proc Processor) *Pipe {
 	if proc == nil {
 		return p
-	}
-	if name == "" {
-		name = fmt.Sprintf("proc_%d", p.Len()+1)
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	p.processors = append(p.processors, registeredProcessor{
+	if name == "" {
+		name = fmt.Sprintf("proc_%d", len(p.processors)+1)
+	}
+
+	next := make([]registeredProcessor, len(p.processors)+1)
+	copy(next, p.processors)
+	next[len(p.processors)] = registeredProcessor{
 		name:      name,
 		processor: proc,
 		collector: newProcessorMetricCollector(name),
-	})
+	}
+	p.processors = next
 	return p
+}
+
+// Remove removes the first processor with the given name using clone-on-write.
+func (p *Pipe) Remove(name string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	for i, rp := range p.processors {
+		if rp.name == name {
+			next := make([]registeredProcessor, 0, len(p.processors)-1)
+			next = append(next, p.processors[:i]...)
+			next = append(next, p.processors[i+1:]...)
+			p.processors = next
+			return true
+		}
+	}
+	return false
 }
 
 // AddFunc appends a processor defined by match and process functions.
@@ -112,7 +136,7 @@ func (p *Pipe) Clear() *Pipe {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	p.processors = p.processors[:0]
+	p.processors = make([]registeredProcessor, 0, 8)
 	return p
 }
 
@@ -170,15 +194,22 @@ func (p *Pipe) Process(c *Context) error {
 			err = rp.processor.Process(c)
 		}()
 
-		// 3. Record performance metrics
+		// 3. Record performance metrics (treat c.Abort(err) as error even if Process returned nil)
+		metricErr := err
+		if metricErr == nil && c.IsAborted() {
+			metricErr = c.Error()
+			if metricErr == nil {
+				metricErr = ErrAborted
+			}
+		}
 		if sampled {
 			elapsed := time.Since(start)
 			if mask > 0 {
 				elapsed = elapsed * time.Duration(mask+1)
 			}
-			rp.collector.recordExecution(elapsed, c.IsDropped(), err)
+			rp.collector.recordExecution(elapsed, c.IsDropped(), metricErr)
 		} else {
-			rp.collector.recordQuickExecution(c.IsDropped(), err)
+			rp.collector.recordQuickExecution(c.IsDropped(), metricErr)
 		}
 
 		// 4. Check pipeline flow control

@@ -1,6 +1,8 @@
 package pipeline
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -295,4 +297,61 @@ func BenchmarkRuleEngine_Match(b *testing.B) {
 			ReleaseRecord(r)
 		}
 	}
+}
+
+func TestRuleEngine_JSONEnvelopeNonUTF8Base64(t *testing.T) {
+	re := NewRuleEngine("", &Rule{
+		ID:            "bin_env",
+		Enabled:       true,
+		TopicFilters:  []string{"bin/#"},
+		PayloadFormat: "json_envelope",
+		Actions:       []RuleAction{{BridgeID: "bridge_kafka_default", TargetTopic: "bin.t"}},
+	})
+
+	binPayload := []byte{0xff, 0xfe, 0x00, 0x80, 0xde, 0xad}
+	recs := re.Evaluate("c1", "bin/raw", binPayload, 1)
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 record, got %d", len(recs))
+	}
+	defer ReleaseRecord(recs[0])
+
+	var env map[string]any
+	if err := json.Unmarshal(recs[0].Value, &env); err != nil {
+		t.Fatalf("invalid json envelope: %v", err)
+	}
+	b64, ok := env["payload_b64"].(string)
+	if !ok {
+		t.Fatalf("expected payload_b64 for non-UTF-8 payload, got %v", env)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || !bytes.Equal(decoded, binPayload) {
+		t.Fatalf("base64 roundtrip mismatch: got %x want %x err=%v", decoded, binPayload, err)
+	}
+}
+
+func TestRuleEngine_ConcurrentRecompile(t *testing.T) {
+	re := NewRuleEngine("", nil)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_ = re.UpdateRule(Rule{
+				ID:           "rule_default",
+				Enabled:      i%2 == 0,
+				TopicFilters: []string{"t/#"},
+				Actions:      []RuleAction{{BridgeID: "bridge_kafka_default", TargetTopic: "t"}},
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			recs := re.Evaluate("c", "t/1", []byte("x"), 0)
+			for _, r := range recs {
+				ReleaseRecord(r)
+			}
+		}
+	}()
+	wg.Wait()
 }
