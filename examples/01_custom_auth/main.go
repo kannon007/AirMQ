@@ -104,7 +104,12 @@ func main() {
 		log.Printf("MQTT Broker (CustomAuthHook) listening on %s ...", addr)
 		_ = broker.Start()
 	}()
-	waitForTCP(addr)
+	readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := broker.WaitReady(readyCtx); err != nil {
+		readyCancel()
+		log.Fatalf("Broker failed to become ready: %v", err)
+	}
+	readyCancel()
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -188,19 +193,6 @@ func main() {
 		time.Sleep(15 * time.Millisecond)
 	}
 	log.Printf(">>> Delivered authorized telemetry count = %d (expected 1; unauthorized publish was blocked)", deliveredCount.Load())
-}
-
-func waitForTCP(addr string) {
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if err == nil {
-			_ = c.Close()
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	log.Fatalf("Timed out waiting for broker at %s", addr)
 }
 
 func appendRemainingLength(dst []byte, length int) []byte {

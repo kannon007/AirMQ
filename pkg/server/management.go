@@ -11,12 +11,25 @@ import (
 	"github.com/kannon007/AirMQ/pkg/hook"
 	"github.com/kannon007/AirMQ/pkg/pipeline"
 	"github.com/kannon007/AirMQ/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/store"
 )
+
+func (s *Server) cachedMemStats() (allocMB, sysMB float64) {
+	s.memStatsMu.Lock()
+	defer s.memStatsMu.Unlock()
+	if time.Since(s.memStatsAt) >= time.Second || s.memStatsAt.IsZero() {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		s.memAllocMB = float64(m.Alloc) / (1024 * 1024)
+		s.memSysMB = float64(m.Sys) / (1024 * 1024)
+		s.memStatsAt = time.Now()
+	}
+	return s.memAllocMB, s.memSysMB
+}
 
 // GetOverview returns real-time statistics and system telemetry.
 func (s *Server) GetOverview() OverviewStats {
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
+	allocMB, sysMB := s.cachedMemStats()
 
 	nodeName := "standalone-node"
 	if s.clusterMesh != nil {
@@ -30,8 +43,14 @@ func (s *Server) GetOverview() OverviewStats {
 	quicConns := s.metrics.ConnsActiveQUIC.Load()
 	activeTotal := tcpConns + tlsConns + wsConns + quicConns
 
-	subs := s.sessionMgr.GetAllSubscriptions()
-	retained, _ := s.store.GetAllRetained()
+	subCount := int(s.activeSubsCount.Load())
+	if subCount < 0 {
+		subCount = 0
+	}
+	retainedCount := int(s.metrics.RetainedMessagesCount.Load())
+	if retainedCount < 0 {
+		retainedCount = 0
+	}
 
 	totalRecv := s.metrics.MsgsReceivedQoS0.Load() + s.metrics.MsgsReceivedQoS1.Load() + s.metrics.MsgsReceivedQoS2.Load()
 	totalSent := s.metrics.MsgsSentQoS0.Load() + s.metrics.MsgsSentQoS1.Load() + s.metrics.MsgsSentQoS2.Load()
@@ -43,15 +62,15 @@ func (s *Server) GetOverview() OverviewStats {
 
 	return OverviewStats{
 		NodeName:          nodeName,
-		Version:           BuildVersion,
+		Version:           s.buildVersion(),
 		UptimeSeconds:     uptimeSec,
 		ActiveConnections: activeTotal,
 		TCPConnections:    tcpConns,
 		TLSConnections:    tlsConns,
 		WSConnections:     wsConns,
 		QUICConnections:   quicConns,
-		Subscriptions:     len(subs),
-		RetainedCount:     len(retained),
+		Subscriptions:     subCount,
+		RetainedCount:     retainedCount,
 		TotalMsgReceived:  totalRecv,
 		TotalMsgSent:      totalSent,
 		TotalBytesIn:      s.metrics.BytesReceivedTotal.Load(),
@@ -62,8 +81,8 @@ func (s *Server) GetOverview() OverviewStats {
 		Arch:              runtime.GOARCH,
 		GoVersion:         runtime.Version(),
 		Goroutines:        runtime.NumGoroutine(),
-		MemoryAllocMB:     float64(m.Alloc) / (1024 * 1024),
-		MemorySysMB:       float64(m.Sys) / (1024 * 1024),
+		MemoryAllocMB:     allocMB,
+		MemorySysMB:       sysMB,
 		NumCPU:            runtime.NumCPU(),
 	}
 }
@@ -112,8 +131,8 @@ func (s *Server) GetClients(page, limit int, query string) ([]ClientSummary, int
 			keepAlive = int(entry.ctx.GetKeepAlive().Seconds())
 			if entry.ctx.Session != nil {
 				connectedAt = entry.ctx.Session.ConnectedAt
-				cleanSession = entry.ctx.Session.CleanSession
-				subsCount = len(entry.ctx.Session.GetSubscriptions())
+				cleanSession = entry.ctx.Session.IsCleanSession()
+				subsCount = entry.ctx.Session.SubscriptionCount()
 			}
 		}
 
@@ -180,7 +199,7 @@ func (s *Server) GetClientDetail(clientID string) (*ClientDetail, bool) {
 					Transport:     "none",
 					ConnectedAt:   sess.ConnectedAt,
 					KeepAlive:     0,
-					CleanSession:  sess.CleanSession,
+					CleanSession:  sess.IsCleanSession(),
 					Subscriptions: len(subs),
 				},
 				Subscriptions: subs,
@@ -210,10 +229,10 @@ func (s *Server) GetClientDetail(clientID string) (*ClientDetail, bool) {
 			proto = "MQTT 5.0"
 		}
 		keepAlive = int(entry.ctx.GetKeepAlive().Seconds())
-		willTopic = entry.ctx.WillTopic
+		willTopic = entry.ctx.GetWillTopic()
 		if entry.ctx.Session != nil {
 			connectedAt = entry.ctx.Session.ConnectedAt
-			cleanSession = entry.ctx.Session.CleanSession
+			cleanSession = entry.ctx.Session.IsCleanSession()
 			for top := range entry.ctx.Session.GetSubscriptions() {
 				subs = append(subs, top)
 			}
@@ -254,10 +273,24 @@ func (s *Server) KickClient(clientID string) error {
 		return fmt.Errorf("client %q not found or not connected", clientID)
 	}
 
-	if entry.conn != nil {
-		_ = entry.conn.Close()
+	remoteAddr := ""
+	if entry.conn != nil && entry.conn.RemoteAddr() != nil {
+		remoteAddr = entry.conn.RemoteAddr().String()
 	}
-	s.closeClient(entry.ctx, "administrative kick", nil)
+
+	if entry.conn != nil {
+		if entry.ctx != nil && entry.ctx.GetProtocolLevel() == protocol.V50 {
+			disc := &protocol.DisconnectPacket{ReasonCode: protocol.ReasonAdministrativeAction}
+			if data, err := disc.Encode(); err == nil {
+				_ = entry.conn.WriteAndClose(data)
+			} else {
+				_ = entry.conn.Close()
+			}
+		} else {
+			_ = entry.conn.Close()
+		}
+	}
+	s.closeClient(entry.ctx, remoteAddr, fmt.Errorf("administrative kick"))
 	return nil
 }
 
@@ -307,8 +340,9 @@ func (s *Server) UnsubscribeClient(clientID, topic string) error {
 		return fmt.Errorf("client %q is not subscribed to %q", clientID, topic)
 	}
 	sess.RemoveSubscription(topic)
+	s.activeSubsCount.Add(-1)
 	s.unsubscribeLocalRouter(topic, clientID)
-	if !sess.CleanSession {
+	if !sess.IsCleanSession() {
 		mu := s.clientLock(clientID)
 		mu.Lock()
 		s.persistSession(sess)
@@ -322,6 +356,34 @@ func (s *Server) UnsubscribeClient(clientID, topic string) error {
 
 // GetRetainedMessages returns all currently stored retained messages.
 func (s *Server) GetRetainedMessages() ([]RetainedSummary, error) {
+	if metaStore, ok := s.store.(store.RetainedMetaStore); ok {
+		entries, err := metaStore.GetAllRetainedEntries()
+		if err != nil {
+			return nil, err
+		}
+		res := make([]RetainedSummary, 0, len(entries))
+		for _, e := range entries {
+			if e.Packet == nil {
+				continue
+			}
+			updatedAt := e.SavedAt
+			if updatedAt.IsZero() {
+				updatedAt = time.Now()
+			}
+			res = append(res, RetainedSummary{
+				Topic:     e.Packet.Topic,
+				QoS:       e.Packet.QoS,
+				Size:      len(e.Packet.Payload),
+				Payload:   string(e.Packet.Payload),
+				UpdatedAt: updatedAt,
+			})
+		}
+		sort.Slice(res, func(i, j int) bool {
+			return res[i].Topic < res[j].Topic
+		})
+		return res, nil
+	}
+
 	pkts, err := s.store.GetAllRetained()
 	if err != nil {
 		return nil, err

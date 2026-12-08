@@ -2,11 +2,9 @@ package core
 
 import (
 	"crypto/tls"
-	"fmt"
 	"time"
 
 	"github.com/kannon007/AirMQ/pkg/hook"
-	"github.com/kannon007/AirMQ/pkg/server"
 	"github.com/kannon007/AirMQ/pkg/store"
 )
 
@@ -17,6 +15,9 @@ type brokerConfig struct {
 	reusePort        bool
 	tcpKeepAlive     time.Duration
 	store            store.MessageStore
+	useFileStore     bool
+	fileStoreDir     string
+	fileStoreOpts    *store.FileStoreOptions
 	syncWritesSet    bool
 	syncWrites       bool
 	maxOfflineSet    bool
@@ -37,10 +38,10 @@ type brokerConfig struct {
 	maxTopicLevels   int
 	maxPacketSize    uint32
 	writeTimeout     time.Duration
-	tlsConfig        *server.TLSConfig
-	wsConfig         *server.WSConfig
-	quicConfig       *server.QUICConfig
-	extraTransports  []server.TransportListener
+	tlsConfig        *TLSConfig
+	wsConfig         *WSConfig
+	quicConfig       *QUICConfig
+	extraTransports  []TransportListener
 	pipelineConfig   *pipelineConfigWrapper
 	clusterConfig    *clusterConfigWrapper
 	pipelines        []pipelineBindingConfig
@@ -116,9 +117,9 @@ func WithReusePort(reusePort bool) Option {
 	}
 }
 
-// WithTransport registers a custom transport listener (implementing server.TransportListener)
+// WithTransport registers a custom transport listener (implementing TransportListener)
 // that will be started alongside TCP/TLS/WS/QUIC and stopped cleanly on Broker.Stop.
-func WithTransport(l server.TransportListener) Option {
+func WithTransport(l TransportListener) Option {
 	return func(c *brokerConfig) {
 		if l != nil {
 			c.extraTransports = append(c.extraTransports, l)
@@ -126,10 +127,13 @@ func WithTransport(l server.TransportListener) Option {
 	}
 }
 
-// WithStore injects a custom storage engine implementing store.MessageStore.
-func WithStore(s store.MessageStore) Option {
+// WithStore injects a custom storage engine implementing MessageStore.
+func WithStore(s MessageStore) Option {
 	return func(c *brokerConfig) {
 		if s != nil {
+			c.useFileStore = false
+			c.fileStoreDir = ""
+			c.fileStoreOpts = nil
 			replaceStore(c, s)
 		}
 	}
@@ -138,22 +142,32 @@ func WithStore(s store.MessageStore) Option {
 // WithMemoryStore uses ultra-fast in-memory storage (default).
 func WithMemoryStore() Option {
 	return func(c *brokerConfig) {
+		c.useFileStore = false
+		c.fileStoreDir = ""
+		c.fileStoreOpts = nil
 		replaceStore(c, store.NewMemoryStore())
 	}
 }
 
-// WithFileStore initializes the built-in zero-dependency pure-Go binary FileStore at dataDir.
+// WithFileStore configures the built-in zero-dependency pure-Go binary FileStore at dataDir.
+// FileStore initialization is deferred until NewBroker so WithSyncWrites and WithMaxOfflinePerClient
+// take effect before WAL/segment recovery runs.
 func WithFileStore(dataDir string) Option {
 	return func(c *brokerConfig) {
-		if c.initErr != nil {
-			return
-		}
-		fs, err := store.NewFileStore(dataDir)
-		if err != nil {
-			c.initErr = fmt.Errorf("failed to initialize file store at %q: %w", dataDir, err)
-			return
-		}
-		replaceStore(c, fs)
+		c.useFileStore = true
+		c.fileStoreDir = dataDir
+		c.fileStoreOpts = nil
+	}
+}
+
+// WithFileStoreOptions configures the built-in binary FileStore at dataDir with explicit FileStoreOptions
+// applied before WAL/segment recovery runs.
+func WithFileStoreOptions(dataDir string, opts FileStoreOptions) Option {
+	return func(c *brokerConfig) {
+		cp := opts
+		c.useFileStore = true
+		c.fileStoreDir = dataDir
+		c.fileStoreOpts = &cp
 	}
 }
 
@@ -200,7 +214,7 @@ func WithStaticAuth(cfg StaticAuthConfig) Option {
 	}
 }
 
-// WithBuildVersion sets the reported broker build version string (server.BuildVersion).
+// WithBuildVersion sets the reported broker build version string via server.Config.BuildVersion.
 func WithBuildVersion(version string) Option {
 	return func(c *brokerConfig) {
 		if version != "" {
@@ -214,7 +228,7 @@ func WithWebSocket(addr, path string) Option {
 	return func(c *brokerConfig) {
 		if addr != "" {
 			if c.wsConfig == nil {
-				c.wsConfig = &server.WSConfig{}
+				c.wsConfig = &WSConfig{}
 			}
 			c.wsConfig.Addr = addr
 			c.wsConfig.Path = path
@@ -229,7 +243,7 @@ func WithWebSocketTLS(addr, path, certFile, keyFile string) Option {
 			return
 		}
 		if c.wsConfig == nil {
-			c.wsConfig = &server.WSConfig{}
+			c.wsConfig = &WSConfig{}
 		}
 		if addr != "" {
 			c.wsConfig.Addr = addr
@@ -243,14 +257,14 @@ func WithWebSocketTLS(addr, path, certFile, keyFile string) Option {
 }
 
 // WithTLS enables MQTT over TLS listener with optional mutual TLS (mTLS).
-func WithTLS(cfg server.TLSConfig) Option {
+func WithTLS(cfg TLSConfig) Option {
 	return func(c *brokerConfig) {
 		c.tlsConfig = &cfg
 	}
 }
 
 // WithQUIC enables MQTT over QUIC (UDP) listener.
-func WithQUIC(cfg server.QUICConfig) Option {
+func WithQUIC(cfg QUICConfig) Option {
 	return func(c *brokerConfig) {
 		c.quicConfig = &cfg
 	}
@@ -422,14 +436,44 @@ func WithClusterTLS(serverTLS, clientTLS *tls.Config) Option {
 	}
 }
 
-// WithPipe binds a topic filter to a composable Pipe.
-func WithPipe(topicFilter string, p *Pipe) Option {
+// WithPipe binds a topic filter to a composable in-process Pipe (Pipeline) for synchronous message processing.
+func WithPipe(topicFilter string, p *Pipeline) Option {
 	return func(c *brokerConfig) {
 		if p != nil && topicFilter != "" {
 			c.pipelines = append(c.pipelines, pipelineBindingConfig{
 				topicFilter: topicFilter,
 				pipeline:    p,
 			})
+		}
+	}
+}
+
+// WithMiddleware binds one or more synchronous in-process Processors to a topic filter.
+// Multiple calls targeting the same topicFilter append sequentially to a shared Pipe.
+func WithMiddleware(topicFilter string, processors ...Processor) Option {
+	return func(c *brokerConfig) {
+		if topicFilter == "" || len(processors) == 0 {
+			return
+		}
+		var target *Pipe
+		for _, binding := range c.pipelines {
+			if binding.topicFilter == topicFilter && binding.pipeline != nil {
+				target = binding.pipeline
+				break
+			}
+		}
+		for _, proc := range processors {
+			if proc == nil {
+				continue
+			}
+			if target == nil {
+				target = NewPipe()
+				c.pipelines = append(c.pipelines, pipelineBindingConfig{
+					topicFilter: topicFilter,
+					pipeline:    target,
+				})
+			}
+			target.Add("", proc)
 		}
 	}
 }

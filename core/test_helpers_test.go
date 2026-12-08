@@ -29,24 +29,20 @@ func startBrokerAndWait(t *testing.T, b *core.Broker, dialAddr string) {
 		errCh <- b.Start()
 	}()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		select {
-		case err := <-errCh:
-			t.Fatalf("broker exited unexpectedly during startup: %v", err)
-		default:
-		}
-		conn, err := net.DialTimeout("tcp", dialAddr, 100*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("broker exited unexpectedly during startup: %v", err)
+	case <-b.Ready():
+		return
+	case <-timer.C:
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = b.Stop(ctx)
+		t.Fatalf("timed out waiting for broker on %s to become ready", dialAddr)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = b.Stop(ctx)
-	t.Fatalf("timed out waiting for broker on %s to listen", dialAddr)
 }
 
 func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {

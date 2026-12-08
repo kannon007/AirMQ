@@ -114,36 +114,46 @@ type TLSConfig struct {
 	RequireClientCert bool   // Whether to require and verify client cert
 }
 
-// tlsClientConn wraps a net.Conn (such as *tls.Conn) to implement ClientConn thread-safely.
+// tlsClientConn wraps a net.Conn (such as *tls.Conn) with a bounded non-blocking asyncWriter.
 type tlsClientConn struct {
-	conn         net.Conn
-	mu           sync.Mutex
-	writeTimeout time.Duration
+	conn   net.Conn
+	writer *asyncWriter
+}
+
+func newTLSClientConn(conn net.Conn, writeTimeout time.Duration, maxPending int, onOverflow func()) *tlsClientConn {
+	if writeTimeout <= 0 {
+		writeTimeout = defaultWriteTimeout
+	}
+	tc := &tlsClientConn{conn: conn}
+	tc.writer = newAsyncWriter(
+		maxPending,
+		func(b []byte, isFinal bool) error {
+			wt := writeTimeout
+			if isFinal {
+				wt = takeoverWriteTimeout
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(wt))
+			_, err := conn.Write(b)
+			return err
+		},
+		func() error {
+			return conn.Close()
+		},
+		onOverflow,
+	)
+	return tc
 }
 
 func (t *tlsClientConn) Write(b []byte) (int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	wt := t.writeTimeout
-	if wt <= 0 {
-		wt = defaultWriteTimeout
-	}
-	_ = t.conn.SetWriteDeadline(time.Now().Add(wt))
-	return t.conn.Write(b)
+	return t.writer.Write(b)
 }
 
 func (t *tlsClientConn) WriteAndClose(b []byte) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	_ = t.conn.SetWriteDeadline(time.Now().Add(takeoverWriteTimeout))
-	if len(b) > 0 {
-		_, _ = t.conn.Write(b)
-	}
-	return t.conn.Close()
+	return t.writer.WriteAndClose(b)
 }
 
 func (t *tlsClientConn) Close() error {
-	return t.conn.Close()
+	return t.writer.Close()
 }
 
 func (t *tlsClientConn) RemoteAddr() net.Addr {
@@ -239,6 +249,8 @@ func (s *Server) StartTLSWithConfig(addr string, tlsCfg *tls.Config) (*TLSServer
 	if s.listeners != nil {
 		s.listeners.Register(&tlsTransportListener{ts: ts})
 	}
+	s.ensureBackgroundLoops()
+	s.markReady()
 
 	ts.wg.Add(1)
 	go ts.serve()
@@ -289,6 +301,16 @@ func (ts *TLSServer) serve() {
 			}
 		}
 
+		// Enforce MaxConnections + rate limiter + active conn counter BEFORE TLS handshake
+		var remoteAddr string
+		if conn.RemoteAddr() != nil {
+			remoteAddr = conn.RemoteAddr().String()
+		}
+		if !ts.server.tryAcquireConn("tls", remoteAddr) {
+			_ = conn.Close()
+			continue
+		}
+
 		ts.wg.Add(1)
 		go func(rawConn net.Conn) {
 			defer ts.wg.Done()
@@ -298,35 +320,30 @@ func (ts *TLSServer) serve() {
 }
 
 func (ts *TLSServer) handleConn(rawConn net.Conn) {
-	if !ts.server.allowNewConn() {
-		ts.server.metrics.IncRateLimitDropped("conn")
-		ts.server.metrics.IncConnect("rejected")
-		_ = rawConn.Close()
-		return
-	}
+	ctx := NewConnContext()
+	ctx.IsTLS = true
+	ctx.Transport = "tls"
+	ctx.connCounted.Store(true)
 
 	tlsConn, ok := rawConn.(*tls.Conn)
 	if !ok {
+		ts.server.releaseConnMetric(ctx)
 		_ = rawConn.Close()
 		return
 	}
 
 	hsTimeout := ts.getHandshakeTimeout()
-	_ = rawConn.SetDeadline(time.Now().Add(hsTimeout))
+	preAuthDeadline := ctx.ConnectedAt.Add(hsTimeout)
+	_ = rawConn.SetDeadline(preAuthDeadline)
 
-	// Perform TLS handshake with bounded timeout
+	// Perform TLS handshake within the absolute pre-auth deadline
 	if err := tlsConn.Handshake(); err != nil {
 		log.Printf("TLS handshake failed from %s: %v", rawConn.RemoteAddr(), err)
+		ts.server.releaseConnMetric(ctx)
 		_ = rawConn.Close()
 		return
 	}
 	_ = rawConn.SetDeadline(time.Time{})
-
-	ctx := NewConnContext()
-	ctx.IsTLS = true
-	ctx.Transport = "tls"
-	ts.server.metrics.IncConnActive("tls")
-	ctx.connCounted.Store(true)
 
 	// Extract mTLS client certificate Subject Common Name and SANs if available
 	state := tlsConn.ConnectionState()
@@ -334,10 +351,14 @@ func (ts *TLSServer) handleConn(rawConn net.Conn) {
 		ctx.SetCertIdentity(cn, sans)
 	}
 
-	clientConn := &tlsClientConn{
-		conn:         rawConn,
-		writeTimeout: ts.server.getWriteTimeout(),
-	}
+	clientConn := newTLSClientConn(
+		rawConn,
+		ts.server.getWriteTimeout(),
+		ts.server.maxPendingWriteBytes(),
+		func() {
+			ts.server.metrics.IncRateLimitDropped("publish")
+		},
+	)
 	ts.activeConns.Store(clientConn, struct{}{})
 
 	var connErr error
@@ -365,7 +386,7 @@ func (ts *TLSServer) handleConn(rawConn net.Conn) {
 
 		keepAlive := ctx.GetKeepAlive()
 		if !ctx.IsAuthed() {
-			_ = rawConn.SetReadDeadline(time.Now().Add(hsTimeout))
+			_ = rawConn.SetReadDeadline(preAuthDeadline)
 		} else if keepAlive > 0 {
 			timeout := (keepAlive * 3) / 2
 			_ = rawConn.SetReadDeadline(time.Now().Add(timeout))
@@ -393,6 +414,7 @@ func (ts *TLSServer) handleConn(rawConn net.Conn) {
 			pkt, consumed, err := protocol.DecodePacketLimit(readBuf[offset:], maxIn, ctx.GetProtocolLevel())
 			if err != nil {
 				log.Printf("TLS client %s packet decode error: %v", ctx.ClientID, err)
+				_ = ts.server.handleDecodeError(clientConn, ctx, err, readBuf[offset:])
 				return
 			}
 			if consumed == 0 || pkt == nil {

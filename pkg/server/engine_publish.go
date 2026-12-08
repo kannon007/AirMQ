@@ -13,12 +13,35 @@ import (
 	"github.com/kannon007/AirMQ/pkg/trie"
 )
 
+func publishWireLen(p *protocol.PublishPacket, protoLevel byte) int {
+	if p == nil {
+		return 0
+	}
+	remLen := 2 + len(p.Topic) + len(p.Payload)
+	if p.QoS > protocol.QoS0 {
+		remLen += 2
+	}
+	if protoLevel == protocol.V50 {
+		remLen += len(protocol.EncodeProperties(p.Properties))
+	}
+	varLen := 1
+	switch {
+	case remLen >= 2097152:
+		varLen = 4
+	case remLen >= 16384:
+		varLen = 3
+	case remLen >= 128:
+		varLen = 2
+	}
+	return 1 + varLen + remLen
+}
+
 func (s *Server) fastDispatchQoS0(ctx *ConnContext, topic string, payload []byte, v3WireOwned []byte) {
 	if s.hasInternalSubs.Load() {
 		s.notifyInternalSubscribers(topic, payload)
 	}
 	var subScratch [32]trie.Subscriber
-	subscribers := s.router.MatchInto(topic, subScratch[:0], s.isClientOnline)
+	subscribers := s.router.MatchForSenderInto(topic, ctx.ClientID, subScratch[:0], s.isClientOnline)
 	if len(subscribers) == 0 {
 		return
 	}
@@ -26,9 +49,6 @@ func (s *Server) fastDispatchQoS0(ctx *ConnContext, topic string, payload []byte
 }
 
 // fastDispatchQoS0Matched delivers an already-matched QoS 0 publish to subscribers.
-// If v3WireOwned is non-nil it is used directly without copying. Otherwise, if rawV3Wire
-// is non-nil (borrowed from gnet's read buffer), it is copied ONCE lazily only when at
-// least one MQTT 3.1.1 subscriber actually needs it.
 func (s *Server) fastDispatchQoS0Matched(ctx *ConnContext, topic string, payload []byte, v3WireOwned []byte, rawV3Wire []byte, subscribers []trie.Subscriber) {
 	var cachedV3 []byte
 	var cachedV5 []byte
@@ -78,7 +98,6 @@ func (s *Server) fastDispatchQoS0Matched(ctx *ConnContext, topic string, payload
 			if v3WireOwned != nil {
 				wireBytes = v3WireOwned
 			} else if rawV3Wire != nil {
-				// All ClientConn.Write implementations copy/consume synchronously before returning.
 				wireBytes = rawV3Wire
 			} else {
 				if cachedV3 == nil {
@@ -156,23 +175,63 @@ func (s *Server) handlePublish(c ClientConn, ctx *ConnContext, p *protocol.Publi
 	}
 
 	s.metrics.IncMsgReceived(p.QoS)
-	s.metrics.AddBytesReceived(len(p.Payload))
+	s.metrics.AddBytesReceived(publishWireLen(p, protoLevel))
+
+	// For QoS 2, enforce session-scoped ReceiveMaximum & duplicate detection BEFORE hooks/pipeline
+	// so duplicate QoS 2 packets never re-trigger hooks or dispatch.
+	if p.QoS == protocol.QoS2 && ctx.Session != nil {
+		isDup, allowed := ctx.Session.TryAddQoS2Incoming(p.PacketID, p, brokerReceiveMax)
+		if !allowed {
+			return s.sendV5DisconnectAndClose(c, ctx, protocol.ReasonReceiveMaximumExceeded)
+		}
+		if isDup {
+			if !p.Dup {
+				if protoLevel == protocol.V50 {
+					pubrec := &protocol.PubrecPacket{
+						ProtocolLevel: protocol.V50,
+						PacketID:      p.PacketID,
+						ReasonCode:    protocol.ReasonPacketIdentifierInUse,
+					}
+					data, _ := pubrec.Encode()
+					_, _ = c.Write(data)
+				}
+				return ActionNone
+			}
+			pubrec := &protocol.PubrecPacket{
+				ProtocolLevel: protoLevel,
+				PacketID:      p.PacketID,
+				ReasonCode:    protocol.ReasonSuccess,
+			}
+			data, _ := pubrec.Encode()
+			_, _ = c.Write(data)
+			return ActionNone
+		}
+	}
+
+	releaseQoS2OnReject := func() {
+		if p.QoS == protocol.QoS2 && ctx.Session != nil {
+			ctx.Session.ReleaseQoS2Incoming(p.PacketID)
+		}
+	}
 
 	if s.hookMgr != nil && s.hookMgr.HasAuthorizeHooks() {
 		hookCtx := s.newHookClientContext(ctx.ClientID, ctx.Username, c.RemoteAddr().String(), ctx)
 		allow, err := s.hookMgr.FireAuthorize(hookCtx, hook.AuthActionPublish, p.Topic)
 		if err != nil || !allow {
+			releaseQoS2OnReject()
 			if p.QoS == protocol.QoS1 && protoLevel == protocol.V50 {
 				puback := &protocol.PubackPacket{
-					PacketID:   p.PacketID,
-					ReasonCode: protocol.ReasonNotAuthorized,
+					ProtocolLevel: protocol.V50,
+					PacketID:      p.PacketID,
+					ReasonCode:    protocol.ReasonNotAuthorized,
 				}
 				data, _ := puback.Encode()
 				_, _ = c.Write(data)
 			} else if p.QoS == protocol.QoS2 && protoLevel == protocol.V50 {
 				pubrec := &protocol.PubrecPacket{
-					PacketID:   p.PacketID,
-					ReasonCode: protocol.ReasonNotAuthorized,
+					ProtocolLevel: protocol.V50,
+					PacketID:      p.PacketID,
+					ReasonCode:    protocol.ReasonNotAuthorized,
 				}
 				data, _ := pubrec.Encode()
 				_, _ = c.Write(data)
@@ -185,6 +244,7 @@ func (s *Server) handlePublish(c ClientConn, ctx *ConnContext, p *protocol.Publi
 		hookCtx := s.newHookClientContext(ctx.ClientID, ctx.Username, c.RemoteAddr().String(), ctx)
 		drop, err := s.hookMgr.FirePublish(hookCtx, p)
 		if err != nil || drop {
+			releaseQoS2OnReject()
 			return ActionNone
 		}
 	}
@@ -204,18 +264,21 @@ func (s *Server) handlePublish(c ClientConn, ctx *ConnContext, p *protocol.Publi
 		pipeline.ReleaseMessage(pipeMsg)
 
 		if err != nil {
+			releaseQoS2OnReject()
 			if errors.Is(err, pipeline.ErrUnauthorized) {
 				if p.QoS == protocol.QoS1 {
 					puback := &protocol.PubackPacket{
-						PacketID:   p.PacketID,
-						ReasonCode: protocol.ReasonNotAuthorized,
+						ProtocolLevel: protoLevel,
+						PacketID:      p.PacketID,
+						ReasonCode:    protocol.ReasonNotAuthorized,
 					}
 					data, _ := puback.Encode()
 					_, _ = c.Write(data)
 				} else if p.QoS == protocol.QoS2 && protoLevel == protocol.V50 {
 					pubrec := &protocol.PubrecPacket{
-						PacketID:   p.PacketID,
-						ReasonCode: protocol.ReasonNotAuthorized,
+						ProtocolLevel: protocol.V50,
+						PacketID:      p.PacketID,
+						ReasonCode:    protocol.ReasonNotAuthorized,
 					}
 					data, _ := pubrec.Encode()
 					_, _ = c.Write(data)
@@ -228,24 +291,20 @@ func (s *Server) handlePublish(c ClientConn, ctx *ConnContext, p *protocol.Publi
 	// QoS 1 response: Send PUBACK immediately
 	if p.QoS == protocol.QoS1 {
 		puback := &protocol.PubackPacket{
-			PacketID:   p.PacketID,
-			ReasonCode: protocol.ReasonSuccess,
+			ProtocolLevel: protoLevel,
+			PacketID:      p.PacketID,
+			ReasonCode:    protocol.ReasonSuccess,
 		}
 		data, _ := puback.Encode()
 		_, _ = c.Write(data)
 	}
 
-	// QoS 2 response: Enforce ReceiveMaximum, store incoming and reply PUBREC, wait for PUBREL before dispatching
+	// QoS 2 response: Already recorded in Session via TryAddQoS2Incoming; reply PUBREC and wait for PUBREL
 	if p.QoS == protocol.QoS2 {
-		if !ctx.TrackInboundQoS2(p.PacketID, brokerReceiveMax) {
-			return s.sendV5DisconnectAndClose(c, ctx, protocol.ReasonReceiveMaximumExceeded)
-		}
-		if ctx.Session != nil {
-			ctx.Session.AddQoS2Incoming(p.PacketID, p)
-		}
 		pubrec := &protocol.PubrecPacket{
-			PacketID:   p.PacketID,
-			ReasonCode: protocol.ReasonSuccess,
+			ProtocolLevel: protoLevel,
+			PacketID:      p.PacketID,
+			ReasonCode:    protocol.ReasonSuccess,
 		}
 		data, _ := pubrec.Encode()
 		_, _ = c.Write(data)
@@ -291,7 +350,7 @@ func (s *Server) storeSubscriberOffline(subClientID string, p *protocol.PublishP
 		return
 	}
 	sess, ok := s.sessionMgr.Get(subClientID)
-	if !ok || sess == nil || sess.CleanSession {
+	if !ok || sess == nil || sess.IsCleanSession() {
 		return
 	}
 	offlineMsg := &protocol.PublishPacket{
@@ -344,35 +403,66 @@ func mergeMatchedSubscriber(dst, src trie.Subscriber) trie.Subscriber {
 	return dst
 }
 
-func (s *Server) matchScopedSubscribers(topic string, scopedShared bool, allowedSharedGroups map[string]bool) []trie.Subscriber {
+func (s *Server) matchScopedSubscribers(topic, senderClientID string, scopedShared bool, allowedSharedGroups map[string]bool) []trie.Subscriber {
 	if !scopedShared && !s.hasSharedSubs.Load() {
-		return s.router.MatchWithFilter(topic, s.isClientOnline)
+		var scratch [32]trie.Subscriber
+		m := s.router.MatchForSenderInto(topic, senderClientID, scratch[:0], s.isClientOnline)
+		if len(m) == 0 {
+			return nil
+		}
+		out := make([]trie.Subscriber, len(m))
+		copy(out, m)
+		return out
 	}
 	if !scopedShared && s.clusterMesh == nil {
-		return s.router.MatchWithFilter(topic, s.isClientOnline)
+		var scratch [32]trie.Subscriber
+		m := s.router.MatchForSenderInto(topic, senderClientID, scratch[:0], s.isClientOnline)
+		if len(m) == 0 {
+			return nil
+		}
+		out := make([]trie.Subscriber, len(m))
+		copy(out, m)
+		return out
 	}
 
-	regSubs := s.regularRouter.MatchWithFilter(topic, s.isClientOnline)
+	var regScratch [32]trie.Subscriber
+	regMatched := s.regularRouter.MatchForSenderInto(topic, senderClientID, regScratch[:0], s.isClientOnline)
 	if len(allowedSharedGroups) == 0 {
-		return regSubs
+		if len(regMatched) == 0 {
+			return nil
+		}
+		out := make([]trie.Subscriber, len(regMatched))
+		copy(out, regMatched)
+		return out
 	}
 
-	merged := make(map[string]trie.Subscriber, len(regSubs)+len(allowedSharedGroups))
-	for _, sub := range regSubs {
-		merged[sub.ClientID] = sub
+	type scopedSubKey struct {
+		clientID   string
+		shareGroup string
+	}
+	merged := make(map[scopedSubKey]trie.Subscriber, len(regMatched)+len(allowedSharedGroups))
+	for _, sub := range regMatched {
+		k := scopedSubKey{clientID: sub.ClientID, shareGroup: sub.ShareGroup}
+		if prev, ok := merged[k]; ok {
+			merged[k] = mergeMatchedSubscriber(prev, sub)
+		} else {
+			merged[k] = sub
+		}
 	}
 
 	s.sharedMu.RLock()
+	var shScratch [8]trie.Subscriber
 	for grp := range allowedSharedGroups {
 		gr := s.sharedRouters[grp]
 		if gr == nil {
 			continue
 		}
-		for _, sub := range gr.MatchWithFilter(topic, s.isClientOnline) {
-			if prev, ok := merged[sub.ClientID]; ok {
-				merged[sub.ClientID] = mergeMatchedSubscriber(prev, sub)
+		for _, sub := range gr.MatchForSenderInto(topic, senderClientID, shScratch[:0], s.isClientOnline) {
+			k := scopedSubKey{clientID: sub.ClientID, shareGroup: sub.ShareGroup}
+			if prev, ok := merged[k]; ok {
+				merged[k] = mergeMatchedSubscriber(prev, sub)
 			} else {
-				merged[sub.ClientID] = sub
+				merged[k] = sub
 			}
 		}
 	}
@@ -398,11 +488,11 @@ func (s *Server) dispatchPublishScoped(p *protocol.PublishPacket, senderClientID
 	var subScratch [32]trie.Subscriber
 	var subscribers []trie.Subscriber
 	if fromCluster {
-		subscribers = s.matchScopedSubscribers(p.Topic, true, allowedSharedGroups)
+		subscribers = s.matchScopedSubscribers(p.Topic, senderClientID, true, allowedSharedGroups)
 	} else if scopedShared {
-		subscribers = s.matchScopedSubscribers(p.Topic, true, allowedSharedGroups)
+		subscribers = s.matchScopedSubscribers(p.Topic, senderClientID, true, allowedSharedGroups)
 	} else {
-		subscribers = s.router.MatchInto(p.Topic, subScratch[:0], s.isClientOnline)
+		subscribers = s.router.MatchForSenderInto(p.Topic, senderClientID, subScratch[:0], s.isClientOnline)
 	}
 	if len(subscribers) == 0 {
 		return
@@ -496,7 +586,7 @@ func (s *Server) dispatchPublishScoped(p *protocol.PublishPacket, senderClientID
 			}
 			_, _ = entry.conn.Write(wireBytes)
 			s.metrics.IncMsgSent(0)
-			s.metrics.AddBytesSent(len(p.Payload))
+			s.metrics.AddBytesSent(len(wireBytes))
 			if hasHooks {
 				var remoteAddr string
 				if entry.conn != nil && entry.conn.RemoteAddr() != nil {
@@ -507,7 +597,7 @@ func (s *Server) dispatchPublishScoped(p *protocol.PublishPacket, senderClientID
 			}
 		} else {
 			// Single-pass QoS 1/2 encode: encode once with placeholder PacketID=1,
-			// validate MaxPacketSize, allocate PacketID, then patch PacketID in-place.
+			// validate MaxPacketSize, then acquire per-client lock for strict FIFO ordering.
 			outPub.PacketID = 1
 			encWire, err := outPub.Encode()
 			if err != nil {
@@ -517,28 +607,48 @@ func (s *Server) dispatchPublishScoped(p *protocol.PublishPacket, senderClientID
 				continue
 			}
 
-			overflow := func(sess *session.Session) {
-				if !sess.CleanSession {
+			sent := false
+			mu := s.clientLock(sub.ClientID)
+			mu.Lock()
+
+			curEntry, online := s.conns.Load(sub.ClientID)
+			if !online || curEntry == nil {
+				mu.Unlock()
+				s.storeSubscriberOffline(sub.ClientID, p, grantedQoS, fwdProps)
+				continue
+			}
+
+			overflowLocked := func(sess *session.Session) {
+				if !sess.IsCleanSession() && s.store != nil {
 					s.storeSubscriberOffline(sub.ClientID, p, grantedQoS, fwdProps)
 				} else {
 					outPub.PacketID = 0
+					recordPendingDeadline(outPub, now)
 					sess.EnqueuePending(outPub)
 				}
-				if entry.ctx != nil {
-					entry.ctx.hasOfflineOverflow.Store(true)
+				if curEntry.ctx != nil {
+					curEntry.ctx.hasOfflineOverflow.Store(true)
 				}
 			}
 
 			if sess, ok := s.sessionMgr.Get(sub.ClientID); ok && sess != nil {
-				if entry.ctx != nil {
-					if rm := entry.ctx.GetClientReceiveMax(); rm > 0 && sess.Inflight.Len() >= int(rm) {
-						overflow(sess)
+				// Strict FIFO: if pending/offline messages are already queued ahead, enqueue behind them.
+				if sess.HasPending() || (curEntry.ctx != nil && curEntry.ctx.hasOfflineOverflow.Load()) {
+					overflowLocked(sess)
+					mu.Unlock()
+					continue
+				}
+				if curEntry.ctx != nil {
+					if rm := curEntry.ctx.GetClientReceiveMax(); rm > 0 && sess.Inflight.Len() >= int(rm) {
+						overflowLocked(sess)
+						mu.Unlock()
 						continue
 					}
 				}
 				pid, err := allocatePacketID(sess)
 				if err != nil {
-					overflow(sess)
+					overflowLocked(sess)
+					mu.Unlock()
 					continue
 				}
 				outPub.PacketID = pid
@@ -549,42 +659,53 @@ func (s *Server) dispatchPublishScoped(p *protocol.PublishPacket, senderClientID
 					ExpiryTime: expTime,
 				}); err != nil {
 					sess.PacketIDs.Release(pid)
-					overflow(sess)
+					overflowLocked(sess)
+					mu.Unlock()
 					continue
 				}
 				protocol.PatchPublishPacketID(encWire, pid)
 			}
-			_, _ = entry.conn.Write(encWire)
-			s.metrics.IncMsgSent(grantedQoS)
-			s.metrics.AddBytesSent(len(p.Payload))
-			if hasHooks {
-				var remoteAddr string
-				if entry.conn != nil && entry.conn.RemoteAddr() != nil {
-					remoteAddr = entry.conn.RemoteAddr().String()
+			_, _ = curEntry.conn.Write(encWire)
+			sent = true
+			mu.Unlock()
+
+			if sent {
+				s.metrics.IncMsgSent(grantedQoS)
+				s.metrics.AddBytesSent(len(encWire))
+				if hasHooks {
+					var remoteAddr string
+					if curEntry.conn != nil && curEntry.conn.RemoteAddr() != nil {
+						remoteAddr = curEntry.conn.RemoteAddr().String()
+					}
+					hookCtx := s.newHookClientContext(sub.ClientID, "", remoteAddr, curEntry.ctx)
+					s.hookMgr.FireDelivered(hookCtx, outPub)
 				}
-				hookCtx := s.newHookClientContext(sub.ClientID, "", remoteAddr, entry.ctx)
-				s.hookMgr.FireDelivered(hookCtx, outPub)
 			}
 		}
 	}
 }
 
 func (s *Server) handlePubrec(c ClientConn, ctx *ConnContext, p *protocol.PubrecPacket) TransportAction {
-	if ctx.GetProtocolLevel() == protocol.V50 && p.ReasonCode >= 0x80 {
+	protoLevel := ctx.GetProtocolLevel()
+	if protoLevel == protocol.V50 && p.ReasonCode >= 0x80 {
 		if ctx.Session != nil {
+			mu := s.clientLock(ctx.ClientID)
+			mu.Lock()
 			if _, ok := s.ackMatchingInflight(ctx.Session, p.PacketID, session.InflightPublish); ok {
 				ctx.Session.PacketIDs.Release(p.PacketID)
 			}
+			s.flushPendingOfflineLocked(ctx)
+			mu.Unlock()
 		}
-		s.flushPendingOffline(ctx)
 		return ActionNone
 	}
 	if ctx.Session != nil && ctx.Session.Inflight != nil {
 		ctx.Session.Inflight.MarkPubrel(p.PacketID)
 	}
 	pubrel := &protocol.PubrelPacket{
-		PacketID:   p.PacketID,
-		ReasonCode: protocol.ReasonSuccess,
+		ProtocolLevel: protoLevel,
+		PacketID:      p.PacketID,
+		ReasonCode:    protocol.ReasonSuccess,
 	}
 	data, _ := pubrel.Encode()
 	_, _ = c.Write(data)
@@ -592,6 +713,7 @@ func (s *Server) handlePubrec(c ClientConn, ctx *ConnContext, p *protocol.Pubrec
 }
 
 func (s *Server) handlePubrel(c ClientConn, ctx *ConnContext, p *protocol.PubrelPacket) TransportAction {
+	protoLevel := ctx.GetProtocolLevel()
 	var storedPub *protocol.PublishPacket
 	var found bool
 	if ctx.Session != nil {
@@ -600,28 +722,28 @@ func (s *Server) handlePubrel(c ClientConn, ctx *ConnContext, p *protocol.Pubrel
 
 	if !found {
 		reason := protocol.ReasonSuccess
-		if ctx.GetProtocolLevel() == protocol.V50 {
+		if protoLevel == protocol.V50 {
 			reason = protocol.ReasonPacketIdentifierNotFound
 		}
 		pubcomp := &protocol.PubcompPacket{
-			PacketID:   p.PacketID,
-			ReasonCode: reason,
+			ProtocolLevel: protoLevel,
+			PacketID:      p.PacketID,
+			ReasonCode:    reason,
 		}
 		data, _ := pubcomp.Encode()
 		_, _ = c.Write(data)
 		return ActionNone
 	}
 
-	ctx.UntrackInboundQoS2(p.PacketID)
-
 	pubcomp := &protocol.PubcompPacket{
-		PacketID:   p.PacketID,
-		ReasonCode: protocol.ReasonSuccess,
+		ProtocolLevel: protoLevel,
+		PacketID:      p.PacketID,
+		ReasonCode:    protocol.ReasonSuccess,
 	}
 	data, _ := pubcomp.Encode()
 	_, _ = c.Write(data)
 
-	// Recovered QoS 2 packet ID (storedPub == nil): complete handshake without re-dispatching
+	// Recovered QoS 2 packet ID without stored payload: complete handshake without re-dispatching
 	if storedPub == nil {
 		return ActionNone
 	}
@@ -655,22 +777,26 @@ func (s *Server) handlePubrel(c ClientConn, ctx *ConnContext, p *protocol.Pubrel
 
 func (s *Server) handlePubcomp(c ClientConn, ctx *ConnContext, p *protocol.PubcompPacket) TransportAction {
 	if ctx.Session != nil {
+		mu := s.clientLock(ctx.ClientID)
+		mu.Lock()
 		if _, ok := s.ackMatchingInflight(ctx.Session, p.PacketID, session.InflightPubrel); ok {
 			ctx.Session.PacketIDs.Release(p.PacketID)
 		}
+		s.flushPendingOfflineLocked(ctx)
+		mu.Unlock()
 	}
-	s.flushPendingOffline(ctx)
 	return ActionNone
 }
-
 
 func (s *Server) handlePuback(c ClientConn, ctx *ConnContext, p *protocol.PubackPacket) TransportAction {
 	if ctx.Session != nil {
+		mu := s.clientLock(ctx.ClientID)
+		mu.Lock()
 		if _, ok := s.ackMatchingInflight(ctx.Session, p.PacketID, session.InflightPublish); ok {
 			ctx.Session.PacketIDs.Release(p.PacketID)
 		}
+		s.flushPendingOfflineLocked(ctx)
+		mu.Unlock()
 	}
-	s.flushPendingOffline(ctx)
 	return ActionNone
 }
-

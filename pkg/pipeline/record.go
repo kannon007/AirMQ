@@ -5,10 +5,13 @@ import (
 	"errors"
 	"hash/crc32"
 	"io"
+	"math"
 	"sync"
 	"time"
 	"unsafe"
 )
+
+const maxRecordBodyBytes = 64 * 1024 * 1024 // 64 MiB max single record body
 
 var (
 	ErrCorruptRecord     = errors.New("pipeline: corrupt record CRC mismatch")
@@ -121,19 +124,34 @@ func releaseBuffer(b *[]byte) {
 	}
 }
 
-// Encode appends serialized binary frame with CRC32 checksum into the provided buffer.
-func (r *Record) Encode(dest []byte) []byte {
+// Encode appends a serialized binary frame with CRC32 checksum into the provided buffer.
+// Returns ErrInvalidRecordSize if any uint16-prefixed field, header count, or total body exceeds bounds.
+func (r *Record) Encode(dest []byte) ([]byte, error) {
 	topicBytes := StringToBytes(r.Topic)
 	targetBytes := StringToBytes(r.Target)
 	bridgeBytes := StringToBytes(r.BridgeID)
 	ruleBytes := StringToBytes(r.RuleID)
 
+	if len(topicBytes) > math.MaxUint16 ||
+		len(targetBytes) > math.MaxUint16 ||
+		len(bridgeBytes) > math.MaxUint16 ||
+		len(ruleBytes) > math.MaxUint16 ||
+		len(r.Headers) > math.MaxUint16 {
+		return dest, ErrInvalidRecordSize
+	}
+
 	headersLen := 2
 	for k, v := range r.Headers {
+		if len(k) > math.MaxUint16 || len(v) > math.MaxUint16 {
+			return dest, ErrInvalidRecordSize
+		}
 		headersLen += 2 + len(k) + 2 + len(v)
 	}
 
 	bodyLen := 8 + 8 + 1 + 2 + len(topicBytes) + 2 + len(targetBytes) + 2 + len(bridgeBytes) + 2 + len(ruleBytes) + 4 + len(r.Key) + 4 + len(r.Value) + headersLen
+	if bodyLen <= 0 || bodyLen > maxRecordBodyBytes {
+		return dest, ErrInvalidRecordSize
+	}
 	totalLen := 4 + bodyLen + 4 // 4-byte len prefix + body + 4-byte CRC32
 
 	startIdx := len(dest)
@@ -208,7 +226,7 @@ func (r *Record) Encode(dest []byte) []byte {
 	checksum := crc32.ChecksumIEEE(buf[4:offset])
 	binary.BigEndian.PutUint32(buf[offset:offset+4], checksum)
 
-	return dest
+	return dest, nil
 }
 
 // DecodeRecord decodes a binary frame from a stream or byte slice.
@@ -218,7 +236,7 @@ func DecodeRecord(r io.Reader) (*Record, int, error) {
 		return nil, 0, err
 	}
 	bodyLen := int(binary.BigEndian.Uint32(lenBuf[:]))
-	if bodyLen <= 0 || bodyLen > 64*1024*1024 { // max 64MB single record sanity check
+	if bodyLen <= 0 || bodyLen > maxRecordBodyBytes { // max 64MB single record sanity check
 		return nil, 4, ErrInvalidRecordSize
 	}
 
@@ -335,6 +353,10 @@ func DecodeRecord(r io.Reader) (*Record, int, error) {
 
 			rec.Headers[k] = v
 		}
+	}
+
+	if offset != bodyLen {
+		return nil, totalBytes, ErrCorruptRecord
 	}
 
 	return rec, totalBytes, nil

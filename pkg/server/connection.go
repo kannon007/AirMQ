@@ -12,7 +12,7 @@ import (
 	"github.com/kannon007/AirMQ/pkg/session"
 )
 
-// ClientConn defines the common connection interface across TCP (gnet), TLS (crypto/tls), and WebSocket.
+// ClientConn defines the common connection interface across TCP (gnet), TLS (crypto/tls), WebSocket, and QUIC.
 type ClientConn interface {
 	Write(b []byte) (int, error)
 	WriteAndClose(b []byte) error
@@ -26,9 +26,12 @@ type clientEntry struct {
 	ctx  *ConnContext
 }
 
-const maxCoalesceRetainCap = 64 * 1024
+const (
+	maxCoalesceRetainCap    = 64 * 1024
+	defaultMaxPendingWrites = 8 * 1024 * 1024
+)
 
-// gnetClientConn wraps a gnet.Conn with a double-buffered, self-flushing coalescing writer.
+// gnetClientConn wraps a gnet.Conn with a bounded double-buffered, self-flushing coalescing writer.
 // At most one AsyncWrite is ever in flight per connection, preserving strict FIFO packet order,
 // conforming to io.Writer (never retaining caller slices), and collapsing burst writes into
 // single syscalls with zero timer latency.
@@ -39,11 +42,24 @@ type gnetClientConn struct {
 	writeIdx     int
 	flushing     bool
 	closePending bool
+	maxPending   int
+	onOverflow   func()
 }
 
 // NewGnetClientConn creates a thread-safe coalescing ClientConn from a gnet.Conn.
 func NewGnetClientConn(c gnet.Conn) ClientConn {
-	return &gnetClientConn{c: c}
+	return newGnetClientConn(c, defaultMaxPendingWrites, nil)
+}
+
+func newGnetClientConn(c gnet.Conn, maxPending int, onOverflow func()) ClientConn {
+	if maxPending <= 0 {
+		maxPending = defaultMaxPendingWrites
+	}
+	return &gnetClientConn{
+		c:          c,
+		maxPending: maxPending,
+		onOverflow: onOverflow,
+	}
 }
 
 func (g *gnetClientConn) Write(b []byte) (int, error) {
@@ -53,6 +69,17 @@ func (g *gnetClientConn) Write(b []byte) (int, error) {
 	g.mu.Lock()
 	if g.closePending {
 		g.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	if g.maxPending > 0 && len(g.bufs[0])+len(g.bufs[1])+g.c.OutboundBuffered()+len(b) > g.maxPending {
+		g.closePending = true
+		g.bufs[0] = nil
+		g.bufs[1] = nil
+		g.mu.Unlock()
+		if g.onOverflow != nil {
+			g.onOverflow()
+		}
+		_ = g.c.Close()
 		return 0, net.ErrClosed
 	}
 	g.bufs[g.writeIdx] = append(g.bufs[g.writeIdx], b...)
@@ -166,6 +193,11 @@ func (g *gnetClientConn) onFlushDone(c gnet.Conn, err error) error {
 }
 
 func (g *gnetClientConn) Close() error {
+	g.mu.Lock()
+	g.closePending = true
+	g.bufs[0] = nil
+	g.bufs[1] = nil
+	g.mu.Unlock()
 	return g.c.Close()
 }
 
@@ -177,35 +209,185 @@ func (g *gnetClientConn) RawConn() gnet.Conn {
 	return g.c
 }
 
+// asyncWriter is a shared bounded double-buffered non-blocking outbound writer
+// for blocking transports (TLS, WebSocket, QUIC). Publishing from gnet eventloops
+// or background loops never blocks on slow subscribers; overflow or write timeout
+// closes the underlying connection immediately.
+type asyncWriter struct {
+	mu           sync.Mutex
+	bufs         [2][]byte
+	writeIdx     int
+	closed       bool
+	closePending bool
+	maxPending   int
+	wakeCh       chan struct{}
+	writeFn      func(b []byte, isFinal bool) error
+	closeFn      func() error
+	closeOnce    sync.Once
+	onOverflow   func()
+}
+
+func (w *asyncWriter) closeUnderlying() error {
+	var err error
+	w.closeOnce.Do(func() {
+		if w.closeFn != nil {
+			err = w.closeFn()
+		}
+	})
+	return err
+}
+
+func newAsyncWriter(maxPending int, writeFn func(b []byte, isFinal bool) error, closeFn func() error, onOverflow func()) *asyncWriter {
+	if maxPending <= 0 {
+		maxPending = defaultMaxPendingWrites
+	}
+	w := &asyncWriter{
+		maxPending: maxPending,
+		wakeCh:     make(chan struct{}, 1),
+		writeFn:    writeFn,
+		closeFn:    closeFn,
+		onOverflow: onOverflow,
+	}
+	go w.loop()
+	return w
+}
+
+func (w *asyncWriter) signal() {
+	select {
+	case w.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *asyncWriter) Write(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	w.mu.Lock()
+	if w.closed || w.closePending {
+		w.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	if w.maxPending > 0 && len(w.bufs[0])+len(w.bufs[1])+len(b) > w.maxPending {
+		w.closed = true
+		w.closePending = true
+		w.bufs[0] = nil
+		w.bufs[1] = nil
+		w.mu.Unlock()
+		if w.onOverflow != nil {
+			w.onOverflow()
+		}
+		_ = w.closeUnderlying()
+		w.signal()
+		return 0, net.ErrClosed
+	}
+	w.bufs[w.writeIdx] = append(w.bufs[w.writeIdx], b...)
+	w.mu.Unlock()
+	w.signal()
+	return len(b), nil
+}
+
+func (w *asyncWriter) WriteAndClose(b []byte) error {
+	w.mu.Lock()
+	if w.closed || w.closePending {
+		w.mu.Unlock()
+		return nil
+	}
+	w.closePending = true
+	if len(b) > 0 {
+		w.bufs[w.writeIdx] = append(w.bufs[w.writeIdx], b...)
+	}
+	w.mu.Unlock()
+	w.signal()
+	return nil
+}
+
+func (w *asyncWriter) Close() error {
+	w.mu.Lock()
+	already := w.closed
+	w.closed = true
+	w.closePending = true
+	w.bufs[0] = nil
+	w.bufs[1] = nil
+	w.mu.Unlock()
+	w.signal()
+	if !already {
+		return w.closeUnderlying()
+	}
+	return nil
+}
+
+func (w *asyncWriter) loop() {
+	for range w.wakeCh {
+		for {
+			w.mu.Lock()
+			if w.closed {
+				w.mu.Unlock()
+				return
+			}
+			if len(w.bufs[w.writeIdx]) == 0 {
+				if w.closePending {
+					w.closed = true
+					w.mu.Unlock()
+					_ = w.closeUnderlying()
+					return
+				}
+				w.mu.Unlock()
+				break
+			}
+			idx := w.writeIdx
+			w.writeIdx ^= 1
+			batch := w.bufs[idx]
+			isFinal := w.closePending
+			w.mu.Unlock()
+
+			err := w.writeFn(batch, isFinal)
+
+			w.mu.Lock()
+			if cap(w.bufs[idx]) <= maxCoalesceRetainCap {
+				w.bufs[idx] = w.bufs[idx][:0]
+			} else {
+				w.bufs[idx] = nil
+			}
+			if err != nil {
+				w.closed = true
+				w.closePending = true
+				w.bufs[0] = nil
+				w.bufs[1] = nil
+				w.mu.Unlock()
+				_ = w.closeUnderlying()
+				return
+			}
+			w.mu.Unlock()
+		}
+	}
+}
+
 // ConnContext stores per-connection metadata on active client connections.
 type ConnContext struct {
-	ClientID             string
-	Username             string
-	authed               atomic.Bool
-	KeepAlive            time.Duration
-	lastActiveNano       atomic.Int64
-	Session              *session.Session
-	ProtocolLevel        byte // V311 (4) or V50 (5)
-	WillTopic            string
-	WillMessage          []byte
-	WillQoS              byte
-	WillRetain           bool
-	WillProperties       *protocol.Properties
-	CleanDisconnect      bool
-	AssignedClientID     bool
-	SessionExpirySeconds uint32
-	IsTLS                bool
-	ClientCertCN         string   // Extracted from client certificate in mTLS
-	ClientCertSANs       []string // Extracted DNS/URI SANs from client certificate in mTLS
-	Transport            string   // "tcp", "tls", "ws", or "quic"
-	ConnectedAt          time.Time
-	MaxPacketSize        uint32 // MQTT 5.0 Maximum Packet Size (0 = unlimited)
-	SessionGen           uint64 // Connection generation token matching Session.Generation
+	ClientID         string
+	Username         string
+	authed           atomic.Bool
+	lastActiveNano   atomic.Int64
+	Session          *session.Session
+	WillTopic        string
+	WillMessage      []byte
+	WillQoS          byte
+	WillRetain       bool
+	WillProperties   *protocol.Properties
+	AssignedClientID bool
+	IsTLS            bool
+	ClientCertCN     string   // Extracted from client certificate in mTLS
+	ClientCertSANs   []string // Extracted DNS/URI SANs from client certificate in mTLS
+	Transport        string   // "tcp", "tls", "ws", or "quic"
+	ConnectedAt      time.Time
+	SessionGen       uint64 // Connection generation token matching Session.Generation
 
-	protocolLevel atomic.Uint32
-	keepAliveNano atomic.Int64
-	maxPacketSize atomic.Uint32
-	cleanDisc     atomic.Bool
+	protocolLevel        atomic.Uint32
+	keepAliveNano        atomic.Int64
+	maxPacketSize        atomic.Uint32
+	cleanDisc            atomic.Bool
+	sessionExpirySeconds atomic.Uint32
 
 	evicted            atomic.Bool
 	connCounted        atomic.Bool
@@ -221,17 +403,14 @@ type ConnContext struct {
 	ClientReceiveMax     uint16
 	InitialSessionExpiry uint32
 	pendingConnect       *protocol.ConnectPacket
-	InboundQoS2Count     atomic.Int32
-	inboundQoS2          map[uint16]struct{}
 }
 
 // NewConnContext initializes a ConnContext with safe defaults and current activity timestamp.
 func NewConnContext() *ConnContext {
 	now := time.Now()
 	ctx := &ConnContext{
-		ConnectedAt:   now,
-		ProtocolLevel: protocol.V311,
-		Transport:     "tcp",
+		ConnectedAt: now,
+		Transport:   "tcp",
 	}
 	ctx.protocolLevel.Store(uint32(protocol.V311))
 	ctx.lastActiveNano.Store(now.UnixNano())
@@ -246,9 +425,6 @@ func (c *ConnContext) GetProtocolLevel() byte {
 // SetProtocolLevel updates the MQTT protocol version thread-safely.
 func (c *ConnContext) SetProtocolLevel(level byte) {
 	c.protocolLevel.Store(uint32(level))
-	c.mu.Lock()
-	c.ProtocolLevel = level
-	c.mu.Unlock()
 }
 
 // GetKeepAlive returns the negotiated keepalive duration thread-safely.
@@ -259,9 +435,6 @@ func (c *ConnContext) GetKeepAlive() time.Duration {
 // SetKeepAlive updates the negotiated keepalive duration thread-safely.
 func (c *ConnContext) SetKeepAlive(d time.Duration) {
 	c.keepAliveNano.Store(int64(d))
-	c.mu.Lock()
-	c.KeepAlive = d
-	c.mu.Unlock()
 }
 
 // GetMaxPacketSize returns the client's Maximum Packet Size thread-safely.
@@ -272,9 +445,6 @@ func (c *ConnContext) GetMaxPacketSize() uint32 {
 // SetMaxPacketSize updates the client's Maximum Packet Size thread-safely.
 func (c *ConnContext) SetMaxPacketSize(sz uint32) {
 	c.maxPacketSize.Store(sz)
-	c.mu.Lock()
-	c.MaxPacketSize = sz
-	c.mu.Unlock()
 }
 
 // IsCleanDisconnect reports whether the client sent a normal DISCONNECT.
@@ -285,9 +455,24 @@ func (c *ConnContext) IsCleanDisconnect() bool {
 // SetCleanDisconnect marks whether the client disconnected cleanly.
 func (c *ConnContext) SetCleanDisconnect(v bool) {
 	c.cleanDisc.Store(v)
+}
+
+// GetSessionExpiry returns the MQTT 5.0 Session Expiry Interval in seconds thread-safely.
+func (c *ConnContext) GetSessionExpiry() uint32 {
+	return c.sessionExpirySeconds.Load()
+}
+
+// SetSessionExpiry updates the MQTT 5.0 Session Expiry Interval in seconds thread-safely.
+func (c *ConnContext) SetSessionExpiry(sec uint32) {
+	c.sessionExpirySeconds.Store(sec)
+}
+
+// GetWillTopic returns the configured LWT topic thread-safely.
+func (c *ConnContext) GetWillTopic() string {
 	c.mu.Lock()
-	c.CleanDisconnect = v
+	t := c.WillTopic
 	c.mu.Unlock()
+	return t
 }
 
 // SetCertIdentity records the peer certificate CN and SANs under the connection mutex.
@@ -394,34 +579,5 @@ func (c *ConnContext) GetClientReceiveMax() uint16 {
 func (c *ConnContext) SetClientReceiveMax(rm uint16) {
 	c.mu.Lock()
 	c.ClientReceiveMax = rm
-	c.mu.Unlock()
-}
-
-// TrackInboundQoS2 records an inbound QoS 2 packet ID if within limit.
-// Returns false if adding a new packet ID would exceed limit.
-func (c *ConnContext) TrackInboundQoS2(pid uint16, limit int) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.inboundQoS2 == nil {
-		c.inboundQoS2 = make(map[uint16]struct{})
-	}
-	if _, exists := c.inboundQoS2[pid]; exists {
-		return true
-	}
-	if limit > 0 && len(c.inboundQoS2) >= limit {
-		return false
-	}
-	c.inboundQoS2[pid] = struct{}{}
-	c.InboundQoS2Count.Store(int32(len(c.inboundQoS2)))
-	return true
-}
-
-// UntrackInboundQoS2 removes a completed inbound QoS 2 packet ID.
-func (c *ConnContext) UntrackInboundQoS2(pid uint16) {
-	c.mu.Lock()
-	if c.inboundQoS2 != nil {
-		delete(c.inboundQoS2, pid)
-		c.InboundQoS2Count.Store(int32(len(c.inboundQoS2)))
-	}
 	c.mu.Unlock()
 }

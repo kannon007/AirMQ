@@ -18,6 +18,7 @@ func main() {
 	procs := flag.Int("procs", 0, "GOMAXPROCS limit (0 = default)")
 	storeType := flag.String("store", "memory", "storage engine: memory or file")
 	dataDir := flag.String("data-dir", "", "data directory when -store=file")
+	syncWrites := flag.Bool("sync-writes", false, "enable synchronous fsync writes for file store")
 	flag.Parse()
 
 	if *procs > 0 {
@@ -28,9 +29,13 @@ func main() {
 		core.WithTCP("tcp://" + *addr),
 		core.WithMulticore(true),
 		core.WithReusePort(true),
+		core.WithStaticAuth(core.StaticAuthConfig{
+			AllowAnonymous: true,
+			DefaultAllow:   true,
+		}),
 	}
 	if *storeType == "file" && *dataDir != "" {
-		opts = append(opts, core.WithFileStore(*dataDir))
+		opts = append(opts, core.WithFileStore(*dataDir), core.WithSyncWrites(*syncWrites))
 	} else {
 		opts = append(opts, core.WithMemoryStore())
 	}

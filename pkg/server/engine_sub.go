@@ -25,6 +25,7 @@ func (s *Server) handleSubscribe(c ClientConn, ctx *ConnContext, p *protocol.Sub
 	}
 
 	subbedPersistent := false
+	var sharedGroupsTouched map[string]struct{}
 
 	for i, sub := range p.Topics {
 		if s.exceedsMaxTopicLevels(sub.Topic) {
@@ -68,12 +69,23 @@ func (s *Server) handleSubscribe(c ClientConn, ctx *ConnContext, p *protocol.Sub
 				continue
 			}
 			ctx.Session.AddSubscriptionOpt(sub.Topic, sub.QoS, opt)
-			if !ctx.Session.CleanSession {
+			if !ctx.Session.IsCleanSession() {
 				subbedPersistent = true
 			}
 		}
 
 		s.subscribeLocalRouter(sub.Topic, ctx.ClientID, sub.QoS, opt)
+		if isNewSub {
+			s.activeSubsCount.Add(1)
+		}
+
+		grp, _, isShared := trie.ParseSharedTopic(sub.Topic)
+		if isShared {
+			if sharedGroupsTouched == nil {
+				sharedGroupsTouched = make(map[string]struct{})
+			}
+			sharedGroupsTouched[grp] = struct{}{}
+		}
 
 		if s.clusterMesh != nil && isNewSub {
 			_ = s.clusterMesh.BroadcastRoute("", sub.Topic, 1)
@@ -95,7 +107,6 @@ func (s *Server) handleSubscribe(c ClientConn, ctx *ConnContext, p *protocol.Sub
 		}
 
 		// Retain Handling (MQTT-4.8.2-6: Shared subscriptions MUST NOT receive retained messages on subscribe)
-		_, _, isShared := trie.ParseSharedTopic(sub.Topic)
 		shouldSendRetained := false
 		if !isShared {
 			if protoLevel == protocol.V50 {
@@ -124,21 +135,6 @@ func (s *Server) handleSubscribe(c ClientConn, ctx *ConnContext, p *protocol.Sub
 						}
 						rProps.SubscriptionIdentifiers = []int{subID}
 					}
-					if s.hookMgr != nil && s.hookMgr.HasPublishHooks() {
-						hookCtx := s.newHookClientContext(ctx.ClientID, ctx.Username, c.RemoteAddr().String(), ctx)
-						rPub := &protocol.PublishPacket{
-							ProtocolLevel: protoLevel,
-							Topic:         rMsg.Topic,
-							Payload:       rMsg.Payload,
-							QoS:           rMsg.QoS,
-							Retain:        true,
-							Properties:    rProps,
-						}
-						drop, err := s.hookMgr.FirePublish(hookCtx, rPub)
-						if err != nil || drop {
-							continue
-						}
-					}
 					grantedQoS := rMsg.QoS
 					if sub.QoS < grantedQoS {
 						grantedQoS = sub.QoS
@@ -154,6 +150,12 @@ func (s *Server) handleSubscribe(c ClientConn, ctx *ConnContext, p *protocol.Sub
 					retainedToSend = append(retainedToSend, outPub)
 				}
 			}
+		}
+	}
+
+	if s.clusterMesh != nil && len(sharedGroupsTouched) > 0 {
+		for grp := range sharedGroupsTouched {
+			s.clusterMesh.SetLocalSharedGroupOnline(grp, true)
 		}
 	}
 
@@ -187,38 +189,57 @@ func (s *Server) handleSubscribe(c ClientConn, ctx *ConnContext, p *protocol.Sub
 			if maxOutSize > 0 && uint32(len(encWire)) > maxOutSize {
 				continue
 			}
-			overflowRetained := func() {
+
+			mu := s.clientLock(ctx.ClientID)
+			mu.Lock()
+			sess := ctx.Session
+			if sess == nil {
+				mu.Unlock()
+				continue
+			}
+			overflowRetainedLocked := func() {
 				outPub.PacketID = 0
-				if !ctx.Session.CleanSession && s.store != nil {
+				if !sess.IsCleanSession() && s.store != nil {
 					_ = s.store.StoreOffline(ctx.ClientID, outPub)
 					s.recordOfflineAdd(ctx.ClientID, 1)
 				} else {
-					ctx.Session.EnqueuePending(outPub)
+					recordPendingDeadline(outPub, now)
+					sess.EnqueuePending(outPub)
 				}
 				ctx.hasOfflineOverflow.Store(true)
 			}
-			if rm > 0 && ctx.Session.Inflight.Len() >= int(rm) {
-				overflowRetained()
+			if sess.HasPending() || ctx.hasOfflineOverflow.Load() || (rm > 0 && sess.Inflight.Len() >= int(rm)) {
+				overflowRetainedLocked()
+				mu.Unlock()
 				continue
 			}
-			pid, err := allocatePacketID(ctx.Session)
+			pid, err := allocatePacketID(sess)
 			if err != nil {
-				overflowRetained()
+				overflowRetainedLocked()
+				mu.Unlock()
 				continue
 			}
 			outPub.PacketID = pid
-			if err := s.pushInflight(ctx.Session, &session.InflightMessage{
+			if err := s.pushInflight(sess, &session.InflightMessage{
 				PacketID:   pid,
 				Packet:     outPub,
 				Timestamp:  now,
 				ExpiryTime: expiryTimeFromProps(outPub.Properties, now),
 			}); err != nil {
-				ctx.Session.PacketIDs.Release(pid)
-				overflowRetained()
+				sess.PacketIDs.Release(pid)
+				overflowRetainedLocked()
+				mu.Unlock()
 				continue
 			}
 			protocol.PatchPublishPacketID(encWire, pid)
+			_, _ = c.Write(encWire)
+			mu.Unlock()
 		} else {
+			if outPub.QoS > protocol.QoS0 {
+				// No session available to track QoS 1/2 inflight: downgrade safely to QoS 0
+				outPub.QoS = protocol.QoS0
+				outPub.PacketID = 0
+			}
 			var err error
 			encWire, err = outPub.Encode()
 			if err != nil {
@@ -227,9 +248,11 @@ func (s *Server) handleSubscribe(c ClientConn, ctx *ConnContext, p *protocol.Sub
 			if maxOutSize > 0 && uint32(len(encWire)) > maxOutSize {
 				continue
 			}
+			_, _ = c.Write(encWire)
 		}
-		_, _ = c.Write(encWire)
-		if s.hookMgr != nil {
+		s.metrics.IncMsgSent(outPub.QoS)
+		s.metrics.AddBytesSent(len(encWire))
+		if s.hookMgr != nil && s.hookMgr.HasDeliveredHooks() {
 			hookCtx := s.newHookClientContext(ctx.ClientID, ctx.Username, c.RemoteAddr().String(), ctx)
 			s.hookMgr.FireDelivered(hookCtx, outPub)
 		}
@@ -246,6 +269,7 @@ func (s *Server) handleUnsubscribe(c ClientConn, ctx *ConnContext, p *protocol.U
 		existingSubs = ctx.Session.GetSubscriptions()
 	}
 	changed := false
+	var sharedRemoved map[string]byte
 
 	for i, topic := range p.Topics {
 		existed := true
@@ -255,6 +279,7 @@ func (s *Server) handleUnsubscribe(c ClientConn, ctx *ConnContext, p *protocol.U
 		if existed {
 			reasonCodes[i] = protocol.ReasonSuccess
 			changed = true
+			s.activeSubsCount.Add(-1)
 		} else if protoLevel == protocol.V50 {
 			reasonCodes[i] = protocol.ReasonNoSubscriptionExisted
 		} else {
@@ -265,12 +290,22 @@ func (s *Server) handleUnsubscribe(c ClientConn, ctx *ConnContext, p *protocol.U
 		if ctx.Session != nil {
 			ctx.Session.RemoveSubscription(topic)
 		}
+		if _, _, isShared := trie.ParseSharedTopic(topic); isShared && existed {
+			if sharedRemoved == nil {
+				sharedRemoved = make(map[string]byte)
+			}
+			sharedRemoved[topic] = 1
+		}
 		if s.clusterMesh != nil && existed {
 			_ = s.clusterMesh.BroadcastRoute("", topic, 2)
 		}
 	}
 
-	if changed && ctx.Session != nil && !ctx.Session.CleanSession {
+	if len(sharedRemoved) > 0 {
+		s.notifyClusterSharedPresence(sharedRemoved)
+	}
+
+	if changed && ctx.Session != nil && !ctx.Session.IsCleanSession() {
 		mu := s.clientLock(ctx.Session.ClientID)
 		mu.Lock()
 		s.persistSession(ctx.Session)
@@ -280,7 +315,9 @@ func (s *Server) handleUnsubscribe(c ClientConn, ctx *ConnContext, p *protocol.U
 	unsuback := &protocol.UnsubackPacket{
 		ProtocolLevel: protoLevel,
 		PacketID:      p.PacketID,
-		ReasonCodes:   reasonCodes,
+	}
+	if protoLevel == protocol.V50 {
+		unsuback.ReasonCodes = reasonCodes
 	}
 	data, _ := unsuback.Encode()
 	_, _ = c.Write(data)

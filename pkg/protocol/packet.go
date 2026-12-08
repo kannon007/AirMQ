@@ -41,6 +41,7 @@ const (
 
 // Protocol Versions supported by this package.
 const (
+	V31  byte = 3 // MQTT 3.1 (MQIsdp)
 	V311 byte = 4 // MQTT 3.1.1
 	V50  byte = 5 // MQTT 5.0
 )
@@ -103,6 +104,9 @@ func DecodeRemainingLength(buf []byte) (int, int, error) {
 			return 0, 0, ErrIncompletePacket
 		}
 		digit := buf[offset]
+		if offset > 0 && digit == 0 {
+			return 0, 0, ErrProtocolViolation
+		}
 		offset++
 		value += int(digit&127) * multiplier
 		if multiplier > 128*128*128 {

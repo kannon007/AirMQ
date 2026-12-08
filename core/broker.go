@@ -33,7 +33,6 @@ type Broker struct {
 	srv            *server.Server
 	store          store.MessageStore
 	hookMgr        *hook.Manager
-	pipeline       *pipeline.Pipeline
 	pipelineRouter *pipeline.Router
 	clusterMesh    *cluster.ClusterMesh
 	stopOnce       sync.Once
@@ -63,11 +62,26 @@ func NewBroker(opts ...Option) (*Broker, error) {
 		return nil, cfg.initErr
 	}
 
-	if cfg.buildVersion != "" {
-		server.BuildVersion = cfg.buildVersion
-	}
-
-	if cfg.store != nil {
+	if cfg.useFileStore {
+		fsOpts := store.FileStoreOptions{
+			MaxOfflinePerClient: store.DefaultMaxOfflinePerClient,
+		}
+		if cfg.fileStoreOpts != nil {
+			fsOpts = *cfg.fileStoreOpts
+		}
+		if cfg.syncWritesSet {
+			fsOpts.SyncWrites = cfg.syncWrites
+		}
+		if cfg.maxOfflineSet {
+			fsOpts.MaxOfflinePerClient = cfg.maxOffline
+		}
+		fs, err := store.NewFileStoreWithOptions(cfg.fileStoreDir, fsOpts)
+		if err != nil {
+			cleanupOnInitErr()
+			return nil, fmt.Errorf("failed to initialize file store at %q: %w", cfg.fileStoreDir, err)
+		}
+		replaceStore(cfg, fs)
+	} else if cfg.store != nil {
 		if cfg.syncWritesSet {
 			if sw, ok := cfg.store.(syncWritesSetter); ok {
 				sw.SetSyncWrites(cfg.syncWrites)
@@ -116,6 +130,7 @@ func NewBroker(opts ...Option) (*Broker, error) {
 		}
 
 		p, err := pipeline.NewPipeline(pipeline.Config{
+			SinkDriver:     cfg.pipelineConfig.driver,
 			BatchSize:      batchSize,
 			FlushTimeout:   flushTimeout,
 			RingBufferSize: 65536,
@@ -140,6 +155,7 @@ func NewBroker(opts ...Option) (*Broker, error) {
 
 	srvCfg := server.Config{
 		Addr:             tcpAddr,
+		BuildVersion:     cfg.buildVersion,
 		Multicore:        cfg.multicore,
 		ReusePort:        cfg.reusePort,
 		TCPKeepAlive:     cfg.tcpKeepAlive,
@@ -188,7 +204,6 @@ func NewBroker(opts ...Option) (*Broker, error) {
 		srv:            srv,
 		store:          cfg.store,
 		hookMgr:        cfg.hookMgr,
-		pipeline:       pipe,
 		pipelineRouter: pr,
 		clusterMesh:    mesh,
 	}, nil
@@ -258,6 +273,24 @@ func (b *Broker) Start() error {
 		return err
 	}
 	return nil
+}
+
+// Ready returns a channel that is closed once the broker's transport listeners are accepting connections.
+func (b *Broker) Ready() <-chan struct{} {
+	return b.srv.Ready()
+}
+
+// WaitReady blocks until the broker is ready to accept connections or ctx is canceled.
+func (b *Broker) WaitReady(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-b.srv.Ready():
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Stop gracefully shuts down the broker and all active transport listeners, cluster mesh, and storage.

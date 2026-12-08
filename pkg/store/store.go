@@ -1,6 +1,8 @@
 package store
 
 import (
+	"time"
+
 	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
@@ -25,13 +27,14 @@ type PersistedInflight struct {
 
 // PersistedSession represents a durable client session persisted across broker restarts.
 type PersistedSession struct {
-	ClientID       string                  `json:"client_id"`
-	CleanSession   bool                    `json:"clean_session"`
-	ExpiryInterval uint32                  `json:"expiry_interval"`
-	DisconnectedAt int64                   `json:"disconnected_at"`
-	Subscriptions  map[string]PersistedSub `json:"subscriptions,omitempty"`
-	Inflight       []PersistedInflight     `json:"inflight,omitempty"`
-	QoS2Inflight   []uint16                `json:"qos2_inflight,omitempty"`
+	ClientID       string                    `json:"client_id"`
+	CleanSession   bool                      `json:"clean_session"`
+	ExpiryInterval uint32                    `json:"expiry_interval"`
+	DisconnectedAt int64                     `json:"disconnected_at"`
+	Subscriptions  map[string]PersistedSub   `json:"subscriptions,omitempty"`
+	Inflight       []PersistedInflight       `json:"inflight,omitempty"`
+	QoS2Inflight   []uint16                  `json:"qos2_inflight,omitempty"`
+	QoS2Packets    []*protocol.PublishPacket `json:"qos2_packets,omitempty"`
 }
 
 // MessageStore defines the storage interface for retained messages, offline queues, and persistent sessions.
@@ -61,18 +64,45 @@ type OfflineBatchStore interface {
 	// FetchOfflineBatch pops up to limit non-expired offline messages for clientID,
 	// deleting only those popped (and any encountered expired) keys, and reports whether
 	// additional offline messages remain.
+	// When limit <= 0, no messages are popped and hasMore reports whether any messages are queued.
 	FetchOfflineBatch(clientID string, limit int) (msgs []*protocol.PublishPacket, hasMore bool, err error)
+}
+
+// RetainedEntry pairs a retained PublishPacket with the timestamp it was persisted.
+type RetainedEntry struct {
+	Packet  *protocol.PublishPacket
+	SavedAt time.Time
+}
+
+// RetainedMetaStore is an optional extension of MessageStore that exposes retained
+// messages alongside their storage timestamps.
+type RetainedMetaStore interface {
+	GetAllRetainedEntries() ([]RetainedEntry, error)
 }
 
 // StoredMessage is the persisted representation of a Publish packet.
 type StoredMessage struct {
-	Topic      string               `json:"topic"`
-	Payload    []byte               `json:"payload"`
-	QoS        byte                 `json:"qos"`
-	Retain     bool                 `json:"retain"`
-	PacketID   uint16               `json:"packet_id"`
-	Properties *protocol.Properties `json:"properties,omitempty"`
-	SavedAt    int64                `json:"saved_at,omitempty"`
+	Topic       string               `json:"topic"`
+	Payload     []byte               `json:"payload"`
+	QoS         byte                 `json:"qos"`
+	Retain      bool                 `json:"retain"`
+	PacketID    uint16               `json:"packet_id"`
+	Properties  *protocol.Properties `json:"properties,omitempty"`
+	SavedAt     int64                `json:"saved_at,omitempty"`
+	SavedAtNano int64                `json:"saved_at_nano,omitempty"`
+}
+
+func (sm *StoredMessage) savedAtTime() time.Time {
+	if sm == nil {
+		return time.Time{}
+	}
+	if sm.SavedAtNano > 0 {
+		return time.Unix(0, sm.SavedAtNano)
+	}
+	if sm.SavedAt > 0 {
+		return time.Unix(sm.SavedAt, 0)
+	}
+	return time.Time{}
 }
 
 func cloneBytePtr(p *byte) *byte {
@@ -224,19 +254,26 @@ func clonePersistedSession(sess *PersistedSession) *PersistedSession {
 				PacketID: inf.PacketID,
 				State:    inf.State,
 				Message: StoredMessage{
-					Topic:      inf.Message.Topic,
-					Payload:    cloneBytes(inf.Message.Payload),
-					QoS:        inf.Message.QoS,
-					Retain:     inf.Message.Retain,
-					PacketID:   inf.Message.PacketID,
-					Properties: cloneProperties(inf.Message.Properties),
-					SavedAt:    inf.Message.SavedAt,
+					Topic:       inf.Message.Topic,
+					Payload:     cloneBytes(inf.Message.Payload),
+					QoS:         inf.Message.QoS,
+					Retain:      inf.Message.Retain,
+					PacketID:    inf.Message.PacketID,
+					Properties:  cloneProperties(inf.Message.Properties),
+					SavedAt:     inf.Message.SavedAt,
+					SavedAtNano: inf.Message.SavedAtNano,
 				},
 			}
 		}
 	}
 	if sess.QoS2Inflight != nil {
 		cp.QoS2Inflight = append([]uint16(nil), sess.QoS2Inflight...)
+	}
+	if sess.QoS2Packets != nil {
+		cp.QoS2Packets = make([]*protocol.PublishPacket, len(sess.QoS2Packets))
+		for i, pkt := range sess.QoS2Packets {
+			cp.QoS2Packets[i] = ClonePublishForStorage(pkt)
+		}
 	}
 	return cp
 }

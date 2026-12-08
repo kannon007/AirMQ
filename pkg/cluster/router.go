@@ -14,8 +14,9 @@ type ClusterRouter struct {
 	localNodeID       string
 	remoteTree        *trie.TopicTree                // Tracks all remote node topic subscriptions (kept for compatibility)
 	remoteRegularTree *trie.TopicTree                // Tracks non-shared remote node subscriptions
-	sharedGroupTrees  map[string]*trie.TopicTree     // group -> TopicTree coordinating $share/{group}/{topic} across local + remote nodes
-	nodeTopics        map[string]map[string]struct{} // remoteNodeID -> set of topics subscribed by that node
+	sharedGroupTrees   map[string]*trie.TopicTree     // group -> TopicTree coordinating $share/{group}/{topic} across local + remote nodes
+	sharedGroupOffline map[string]map[string]bool     // group -> nodeID -> true if all members of group on that node are offline
+	nodeTopics         map[string]map[string]struct{} // remoteNodeID -> set of topics subscribed by that node
 	localTopics       map[string]int                 // topic -> count of local subscriptions
 	localEpoch        uint64                         // Monotonically increasing epoch of local route changes
 	remoteEpochs      map[string]uint64              // remoteNodeID -> last known epoch
@@ -27,8 +28,9 @@ func NewClusterRouter(localNodeID string, rpcClient ClusterRPC) *ClusterRouter {
 		localNodeID:       localNodeID,
 		remoteTree:        trie.NewTopicTree(),
 		remoteRegularTree: trie.NewTopicTree(),
-		sharedGroupTrees:  make(map[string]*trie.TopicTree),
-		nodeTopics:        make(map[string]map[string]struct{}),
+		sharedGroupTrees:   make(map[string]*trie.TopicTree),
+		sharedGroupOffline: make(map[string]map[string]bool),
+		nodeTopics:         make(map[string]map[string]struct{}),
 		localTopics:       make(map[string]int),
 		remoteEpochs:      make(map[string]uint64),
 		rpcClient:         rpcClient,
@@ -71,7 +73,43 @@ func (cr *ClusterRouter) subscribeSharedLocked(group, topic, nodeID string) {
 func (cr *ClusterRouter) unsubscribeSharedLocked(group, topic, nodeID string) {
 	if gt, ok := cr.sharedGroupTrees[group]; ok {
 		gt.Unsubscribe(topic, nodeID)
+		if !gt.HasSubscriptions() {
+			delete(cr.sharedGroupTrees, group)
+			delete(cr.sharedGroupOffline, group)
+		}
 	}
+	if off, ok := cr.sharedGroupOffline[group]; ok {
+		delete(off, nodeID)
+		if len(off) == 0 {
+			delete(cr.sharedGroupOffline, group)
+		}
+	}
+}
+
+// SetNodeSharedGroupOnline updates whether nodeID currently has at least one online subscriber
+// in the given $share/{group}. Nodes with no online members are skipped during shared routing
+// unless all candidate nodes are offline.
+func (cr *ClusterRouter) SetNodeSharedGroupOnline(nodeID, group string, online bool) {
+	if nodeID == "" || group == "" {
+		return
+	}
+	cr.mu.Lock()
+	if online {
+		if off, ok := cr.sharedGroupOffline[group]; ok {
+			delete(off, nodeID)
+			if len(off) == 0 {
+				delete(cr.sharedGroupOffline, group)
+			}
+		}
+	} else {
+		off, ok := cr.sharedGroupOffline[group]
+		if !ok {
+			off = make(map[string]bool)
+			cr.sharedGroupOffline[group] = off
+		}
+		off[nodeID] = true
+	}
+	cr.mu.Unlock()
 }
 
 // HasSharedRoutes reports whether any shared subscription groups are registered locally or remotely.
@@ -249,6 +287,12 @@ func (cr *ClusterRouter) EvictNode(remoteNodeID string) {
 		delete(cr.nodeTopics, remoteNodeID)
 	}
 	delete(cr.remoteEpochs, remoteNodeID)
+	for grp, off := range cr.sharedGroupOffline {
+		delete(off, remoteNodeID)
+		if len(off) == 0 {
+			delete(cr.sharedGroupOffline, grp)
+		}
+	}
 }
 
 // ScopedClusterRPC is an optional extension of ClusterRPC for forwarding PublishPackets with
@@ -302,7 +346,14 @@ func (cr *ClusterRouter) RoutePublishToClusterScoped(pkt *protocol.PublishPacket
 
 	if len(cr.sharedGroupTrees) > 0 {
 		for group, gt := range cr.sharedGroupTrees {
-			m := gt.Match(pkt.Topic)
+			offNodes := cr.sharedGroupOffline[group]
+			var isOnline func(string) bool
+			if len(offNodes) > 0 {
+				isOnline = func(nodeID string) bool {
+					return !offNodes[nodeID]
+				}
+			}
+			m := gt.MatchWithFilter(pkt.Topic, isOnline)
 			if len(m) == 0 {
 				continue
 			}

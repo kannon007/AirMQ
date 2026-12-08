@@ -30,8 +30,24 @@ func NewClientContext(clientID, username, remoteAddr string) *ClientContext {
 		ClientID:   clientID,
 		Username:   username,
 		RemoteAddr: remoteAddr,
-		Attrs:      make(map[string]any),
 	}
+}
+
+// SetMeta stores a metadata key-value pair on the client context, lazily allocating Attrs.
+func (c *ClientContext) SetMeta(key string, val any) {
+	if c.Attrs == nil {
+		c.Attrs = make(map[string]any, 4)
+	}
+	c.Attrs[key] = val
+}
+
+// GetMeta retrieves a metadata value from the client context.
+func (c *ClientContext) GetMeta(key string) (any, bool) {
+	if c.Attrs == nil {
+		return nil, false
+	}
+	v, ok := c.Attrs[key]
+	return v, ok
 }
 
 // Hook defines the pluggable lifecycle interface marker.

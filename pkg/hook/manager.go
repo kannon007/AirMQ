@@ -8,21 +8,26 @@ import (
 	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
+type activeACLHook interface {
+	HasActiveACL() bool
+}
+
 // Manager manages a list of registered hooks and executes them sequentially.
 type Manager struct {
-	mu                sync.RWMutex
-	hooks             []Hook
-	connectHooks      []ConnectHook
-	enhancedAuthHooks []AuthHook
-	authHooks         []AuthorizeHook
-	publishHooks      []PublishHook
-	delivHooks        []DeliveredHook
-	discHooks         []DisconnectHook
-	closerHooks       []CloserHook
-	hasPublish        atomic.Bool
-	hasAuthorize      atomic.Bool
-	hasDelivered      atomic.Bool
-	hasAuth           atomic.Bool
+	mu                 sync.RWMutex
+	hooks              []Hook
+	connectHooks       []ConnectHook
+	enhancedAuthHooks  []AuthHook
+	authHooks          []AuthorizeHook
+	publishHooks       []PublishHook
+	delivHooks         []DeliveredHook
+	discHooks          []DisconnectHook
+	closerHooks        []CloserHook
+	hasPublish         atomic.Bool
+	hasStaticAuthorize atomic.Bool
+	dynamicACLHooks    atomic.Pointer[[]activeACLHook]
+	hasDelivered       atomic.Bool
+	hasAuth            atomic.Bool
 }
 
 func NewManager() *Manager {
@@ -50,9 +55,21 @@ func (m *Manager) HasPublishHooks() bool {
 	return m.hasPublish.Load()
 }
 
-// HasAuthorizeHooks returns true if any authorize hook is registered.
+// HasAuthorizeHooks returns true if any active authorize hook is registered.
+// AuthorizeHooks implementing interface{ HasActiveACL() bool } are only counted
+// as active when HasActiveACL() returns true.
 func (m *Manager) HasAuthorizeHooks() bool {
-	return m.hasAuthorize.Load()
+	if m.hasStaticAuthorize.Load() {
+		return true
+	}
+	if dyn := m.dynamicACLHooks.Load(); dyn != nil {
+		for _, h := range *dyn {
+			if h.HasActiveACL() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // HasDeliveredHooks returns true if any delivered hook is registered.
@@ -90,7 +107,16 @@ func (m *Manager) Register(h Hook) {
 	}
 	if ah, ok := h.(AuthorizeHook); ok {
 		m.authHooks = copyAppend(m.authHooks, ah)
-		m.hasAuthorize.Store(true)
+		if dyn, ok := ah.(activeACLHook); ok {
+			var cur []activeACLHook
+			if prev := m.dynamicACLHooks.Load(); prev != nil {
+				cur = *prev
+			}
+			next := copyAppend(cur, dyn)
+			m.dynamicACLHooks.Store(&next)
+		} else {
+			m.hasStaticAuthorize.Store(true)
+		}
 	}
 	if ph, ok := h.(PublishHook); ok {
 		m.publishHooks = copyAppend(m.publishHooks, ph)
@@ -125,7 +151,7 @@ func (m *Manager) FireConnect(ctx *ClientContext, pkt *protocol.ConnectPacket) (
 
 // FireAuthorize runs all OnAuthorize hooks.
 func (m *Manager) FireAuthorize(ctx *ClientContext, action AuthAction, topic string) (bool, error) {
-	if !m.hasAuthorize.Load() {
+	if !m.HasAuthorizeHooks() {
 		return true, nil
 	}
 	m.mu.RLock()

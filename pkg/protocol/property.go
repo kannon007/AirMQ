@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // MQTT 5.0 Property Identifiers (OASIS Specification)
@@ -36,6 +37,136 @@ const (
 	PropSubscriptionIdentifierAvailable byte = 0x29 // Byte
 	PropSharedSubscriptionAvailable     byte = 0x2A // Byte
 )
+
+// WillProperties is the pseudo packet type passed to DecodePropertiesFor when
+// decoding MQTT 5.0 Will Properties inside a CONNECT packet.
+const WillProperties byte = 0xFF
+
+const (
+	propBitPayloadFormatIndicator          uint64 = 1 << PropPayloadFormatIndicator
+	propBitMessageExpiryInterval           uint64 = 1 << PropMessageExpiryInterval
+	propBitContentType                     uint64 = 1 << PropContentType
+	propBitResponseTopic                   uint64 = 1 << PropResponseTopic
+	propBitCorrelationData                 uint64 = 1 << PropCorrelationData
+	propBitSubscriptionIdentifier          uint64 = 1 << PropSubscriptionIdentifier
+	propBitSessionExpiryInterval           uint64 = 1 << PropSessionExpiryInterval
+	propBitAssignedClientIdentifier        uint64 = 1 << PropAssignedClientIdentifier
+	propBitServerKeepAlive                 uint64 = 1 << PropServerKeepAlive
+	propBitAuthenticationMethod            uint64 = 1 << PropAuthenticationMethod
+	propBitAuthenticationData              uint64 = 1 << PropAuthenticationData
+	propBitRequestProblemInformation       uint64 = 1 << PropRequestProblemInformation
+	propBitWillDelayInterval               uint64 = 1 << PropWillDelayInterval
+	propBitRequestResponseInformation      uint64 = 1 << PropRequestResponseInformation
+	propBitResponseInformation             uint64 = 1 << PropResponseInformation
+	propBitServerReference                 uint64 = 1 << PropServerReference
+	propBitReasonString                    uint64 = 1 << PropReasonString
+	propBitReceiveMaximum                  uint64 = 1 << PropReceiveMaximum
+	propBitTopicAliasMaximum               uint64 = 1 << PropTopicAliasMaximum
+	propBitTopicAlias                      uint64 = 1 << PropTopicAlias
+	propBitMaximumQoS                      uint64 = 1 << PropMaximumQoS
+	propBitRetainAvailable                 uint64 = 1 << PropRetainAvailable
+	propBitUserProperty                    uint64 = 1 << PropUserProperty
+	propBitMaximumPacketSize               uint64 = 1 << PropMaximumPacketSize
+	propBitWildcardSubscriptionAvailable   uint64 = 1 << PropWildcardSubscriptionAvailable
+	propBitSubscriptionIdentifierAvailable uint64 = 1 << PropSubscriptionIdentifierAvailable
+	propBitSharedSubscriptionAvailable     uint64 = 1 << PropSharedSubscriptionAvailable
+
+	allKnownPropsMask = propBitPayloadFormatIndicator |
+		propBitMessageExpiryInterval |
+		propBitContentType |
+		propBitResponseTopic |
+		propBitCorrelationData |
+		propBitSubscriptionIdentifier |
+		propBitSessionExpiryInterval |
+		propBitAssignedClientIdentifier |
+		propBitServerKeepAlive |
+		propBitAuthenticationMethod |
+		propBitAuthenticationData |
+		propBitRequestProblemInformation |
+		propBitWillDelayInterval |
+		propBitRequestResponseInformation |
+		propBitResponseInformation |
+		propBitServerReference |
+		propBitReasonString |
+		propBitReceiveMaximum |
+		propBitTopicAliasMaximum |
+		propBitTopicAlias |
+		propBitMaximumQoS |
+		propBitRetainAvailable |
+		propBitUserProperty |
+		propBitMaximumPacketSize |
+		propBitWildcardSubscriptionAvailable |
+		propBitSubscriptionIdentifierAvailable |
+		propBitSharedSubscriptionAvailable
+)
+
+func allowedPropertiesMask(pktType byte) uint64 {
+	switch pktType {
+	case CONNECT:
+		return propBitSessionExpiryInterval |
+			propBitReceiveMaximum |
+			propBitMaximumPacketSize |
+			propBitTopicAliasMaximum |
+			propBitRequestResponseInformation |
+			propBitRequestProblemInformation |
+			propBitUserProperty |
+			propBitAuthenticationMethod |
+			propBitAuthenticationData
+	case CONNACK:
+		return propBitSessionExpiryInterval |
+			propBitReceiveMaximum |
+			propBitMaximumQoS |
+			propBitRetainAvailable |
+			propBitMaximumPacketSize |
+			propBitAssignedClientIdentifier |
+			propBitTopicAliasMaximum |
+			propBitReasonString |
+			propBitUserProperty |
+			propBitWildcardSubscriptionAvailable |
+			propBitSubscriptionIdentifierAvailable |
+			propBitSharedSubscriptionAvailable |
+			propBitServerKeepAlive |
+			propBitResponseInformation |
+			propBitServerReference |
+			propBitAuthenticationMethod |
+			propBitAuthenticationData
+	case PUBLISH:
+		return propBitPayloadFormatIndicator |
+			propBitMessageExpiryInterval |
+			propBitTopicAlias |
+			propBitResponseTopic |
+			propBitCorrelationData |
+			propBitUserProperty |
+			propBitSubscriptionIdentifier |
+			propBitContentType
+	case WillProperties:
+		return propBitWillDelayInterval |
+			propBitPayloadFormatIndicator |
+			propBitMessageExpiryInterval |
+			propBitContentType |
+			propBitResponseTopic |
+			propBitCorrelationData |
+			propBitUserProperty
+	case PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK, UNSUBACK:
+		return propBitReasonString | propBitUserProperty
+	case SUBSCRIBE:
+		return propBitSubscriptionIdentifier | propBitUserProperty
+	case UNSUBSCRIBE:
+		return propBitUserProperty
+	case DISCONNECT:
+		return propBitSessionExpiryInterval |
+			propBitReasonString |
+			propBitUserProperty |
+			propBitServerReference
+	case AUTH:
+		return propBitAuthenticationMethod |
+			propBitAuthenticationData |
+			propBitReasonString |
+			propBitUserProperty
+	default:
+		return 0
+	}
+}
 
 var (
 	// ErrMalformedProperty indicates an unrecognized or truncated MQTT 5.0 property.
@@ -184,15 +315,26 @@ func (p *Properties) Clone() *Properties {
 	return c
 }
 
-// CloneForForward returns a deep copy of Properties suitable for forwarded or LWT PUBLISH
-// packets, clearing connection-local TopicAlias and WillDelayInterval.
+// CloneForForward returns a deep copy containing only forwardable PUBLISH
+// application properties (PayloadFormatIndicator, MessageExpiryInterval,
+// ContentType, ResponseTopic, CorrelationData, UserProperties), stripping all
+// non-forwardable control properties.
 func (p *Properties) CloneForForward() *Properties {
-	c := p.Clone()
-	if c == nil {
+	if p == nil {
 		return nil
 	}
-	c.TopicAlias = nil
-	c.WillDelayInterval = nil
+	c := &Properties{
+		PayloadFormatIndicator: clonePtr(p.PayloadFormatIndicator),
+		MessageExpiryInterval:  clonePtr(p.MessageExpiryInterval),
+		ContentType:            p.ContentType,
+		ResponseTopic:          p.ResponseTopic,
+	}
+	if len(p.CorrelationData) > 0 {
+		c.CorrelationData = append([]byte(nil), p.CorrelationData...)
+	}
+	if len(p.UserProperties) > 0 {
+		c.UserProperties = append([]UserPropertyEntry(nil), p.UserProperties...)
+	}
 	return c
 }
 
@@ -376,9 +518,16 @@ func EncodeProperties(p *Properties) []byte {
 	return res
 }
 
-// DecodeProperties parses MQTT 5.0 properties from data.
+// DecodeProperties parses MQTT 5.0 properties from data without packet-type scoping.
 // Returns the Properties structure, number of bytes consumed (length header + body), and error.
 func DecodeProperties(data []byte) (*Properties, int, error) {
+	return DecodePropertiesFor(data, 0)
+}
+
+// DecodePropertiesFor parses MQTT 5.0 properties from data enforcing per-packet-type
+// allowed property whitelists (when pktType != 0), single-occurrence uniqueness via a
+// seenMask bitmask, strict 0/1 boolean validation, and wildcard-free ResponseTopic.
+func DecodePropertiesFor(data []byte, pktType byte) (*Properties, int, error) {
 	if len(data) == 0 {
 		return nil, 0, nil
 	}
@@ -397,13 +546,33 @@ func DecodeProperties(data []byte) (*Properties, int, error) {
 		return nil, 0, ErrIncompletePacket
 	}
 
+	var allowedMask uint64
+	if pktType != 0 {
+		allowedMask = allowedPropertiesMask(pktType)
+	}
+
 	raw := data[lenBytes:totalConsumed]
 	props := &Properties{}
+	var seenMask uint64
 	offset := 0
 
 	for offset < len(raw) {
 		propID := raw[offset]
 		offset++
+
+		if propID >= 64 || (allKnownPropsMask&(uint64(1)<<propID)) == 0 {
+			return nil, 0, ErrMalformedProperty
+		}
+		bit := uint64(1) << propID
+		if pktType != 0 && (allowedMask&bit) == 0 {
+			return nil, 0, ErrProtocolViolation
+		}
+		if propID != PropUserProperty && !(propID == PropSubscriptionIdentifier && (pktType == PUBLISH || pktType == 0)) {
+			if (seenMask & bit) != 0 {
+				return nil, 0, ErrProtocolViolation
+			}
+		}
+		seenMask |= bit
 
 		switch propID {
 		case PropPayloadFormatIndicator:
@@ -411,6 +580,9 @@ func DecodeProperties(data []byte) (*Properties, int, error) {
 				return nil, 0, ErrMalformedProperty
 			}
 			b := raw[offset]
+			if b > 1 {
+				return nil, 0, ErrProtocolViolation
+			}
 			props.PayloadFormatIndicator = &b
 			offset++
 
@@ -434,6 +606,9 @@ func DecodeProperties(data []byte) (*Properties, int, error) {
 			s, consumed, err := readString(raw[offset:])
 			if err != nil {
 				return nil, 0, err
+			}
+			if strings.ContainsAny(s, "+#") {
+				return nil, 0, ErrProtocolViolation
 			}
 			props.ResponseTopic = s
 			offset += consumed
@@ -506,6 +681,9 @@ func DecodeProperties(data []byte) (*Properties, int, error) {
 				return nil, 0, ErrMalformedProperty
 			}
 			b := raw[offset]
+			if b > 1 {
+				return nil, 0, ErrProtocolViolation
+			}
 			props.RequestProblemInformation = &b
 			offset++
 
@@ -522,6 +700,9 @@ func DecodeProperties(data []byte) (*Properties, int, error) {
 				return nil, 0, ErrMalformedProperty
 			}
 			b := raw[offset]
+			if b > 1 {
+				return nil, 0, ErrProtocolViolation
+			}
 			props.RequestResponseInformation = &b
 			offset++
 
@@ -578,6 +759,9 @@ func DecodeProperties(data []byte) (*Properties, int, error) {
 				return nil, 0, ErrMalformedProperty
 			}
 			b := raw[offset]
+			if b > 1 {
+				return nil, 0, ErrProtocolViolation
+			}
 			props.MaximumQoS = &b
 			offset++
 
@@ -586,6 +770,9 @@ func DecodeProperties(data []byte) (*Properties, int, error) {
 				return nil, 0, ErrMalformedProperty
 			}
 			b := raw[offset]
+			if b > 1 {
+				return nil, 0, ErrProtocolViolation
+			}
 			props.RetainAvailable = &b
 			offset++
 
@@ -615,6 +802,9 @@ func DecodeProperties(data []byte) (*Properties, int, error) {
 				return nil, 0, ErrMalformedProperty
 			}
 			b := raw[offset]
+			if b > 1 {
+				return nil, 0, ErrProtocolViolation
+			}
 			props.WildcardSubscriptionAvailable = &b
 			offset++
 
@@ -623,6 +813,9 @@ func DecodeProperties(data []byte) (*Properties, int, error) {
 				return nil, 0, ErrMalformedProperty
 			}
 			b := raw[offset]
+			if b > 1 {
+				return nil, 0, ErrProtocolViolation
+			}
 			props.SubscriptionIdentifierAvailable = &b
 			offset++
 
@@ -631,6 +824,9 @@ func DecodeProperties(data []byte) (*Properties, int, error) {
 				return nil, 0, ErrMalformedProperty
 			}
 			b := raw[offset]
+			if b > 1 {
+				return nil, 0, ErrProtocolViolation
+			}
 			props.SharedSubscriptionAvailable = &b
 			offset++
 

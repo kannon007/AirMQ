@@ -339,13 +339,13 @@ func TestMQTT5MultipleSubIDsAndClone(t *testing.T) {
 		t.Fatalf("Expected ErrProtocolViolation for invalid UTF-8 property, got %v", err)
 	}
 
-	// CloneForForward clears TopicAlias and WillDelayInterval, deep-copies rest
+	// CloneForForward keeps only forwardable PUBLISH application properties, stripping control properties
 	fwd := dec.CloneForForward()
-	if fwd.TopicAlias != nil || fwd.WillDelayInterval != nil {
-		t.Fatalf("CloneForForward did not clear TopicAlias/WillDelayInterval: %+v", fwd)
+	if fwd.TopicAlias != nil || fwd.WillDelayInterval != nil || fwd.SubscriptionIdentifier != nil || len(fwd.SubscriptionIdentifiers) != 0 {
+		t.Fatalf("CloneForForward did not strip non-forwardable properties: %+v", fwd)
 	}
-	if fwd.ContentType != "application/json" || len(fwd.SubscriptionIdentifiers) != 3 {
-		t.Fatalf("CloneForForward lost fields: %+v", fwd)
+	if fwd.ContentType != "application/json" || len(fwd.UserProperties) != 1 {
+		t.Fatalf("CloneForForward lost application fields: %+v", fwd)
 	}
 	fwd.CorrelationData[0] = 'X'
 	if dec.CorrelationData[0] == 'X' {
@@ -431,5 +431,36 @@ func TestMQTT5ConnectPublishSubackCompliance(t *testing.T) {
 	}
 	if _, err := DecodeUnsuback(malformedSuback, V50); err != ErrMalformedProperty {
 		t.Fatalf("Expected ErrMalformedProperty on V5 UNSUBACK, got %v", err)
+	}
+}
+
+func TestUnsubackV311IgnoresReasonCodes(t *testing.T) {
+	pkt := &UnsubackPacket{
+		ProtocolLevel: V311,
+		PacketID:      0x1234,
+		ReasonCodes:   []byte{ReasonSuccess, 0x11},
+	}
+	raw, err := pkt.Encode()
+	if err != nil {
+		t.Fatalf("Encode V3.1.1 UNSUBACK failed: %v", err)
+	}
+	want := []byte{UNSUBACK << 4, 0x02, 0x12, 0x34}
+	if !bytes.Equal(raw, want) {
+		t.Fatalf("expected 4-byte V3.1.1 UNSUBACK %x, got %x", want, raw)
+	}
+
+	// V5.0 must still encode property length + reason codes.
+	pktV5 := &UnsubackPacket{
+		ProtocolLevel: V50,
+		PacketID:      0x1234,
+		ReasonCodes:   []byte{ReasonSuccess},
+	}
+	rawV5, err := pktV5.Encode()
+	if err != nil {
+		t.Fatalf("Encode V5.0 UNSUBACK failed: %v", err)
+	}
+	wantV5 := []byte{UNSUBACK << 4, 0x04, 0x12, 0x34, 0x00, ReasonSuccess}
+	if !bytes.Equal(rawV5, wantV5) {
+		t.Fatalf("expected V5.0 UNSUBACK %x, got %x", wantV5, rawV5)
 	}
 }

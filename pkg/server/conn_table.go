@@ -1,13 +1,20 @@
 package server
 
-import "sync"
+import (
+	"sync"
+	"unsafe"
+)
 
 const connShardCount = 64
 
-type connShard struct {
+type connShardBody struct {
 	mu sync.RWMutex
 	m  map[string]*clientEntry
-	_  [40]byte // cache-line padding to avoid cross-core false sharing
+}
+
+type connShard struct {
+	connShardBody
+	_ [(128 - unsafe.Sizeof(connShardBody{})%128) % 128]byte // exact 128B cache-line padding
 }
 
 // connTable is a 64-way sharded, cache-line-padded active client connection table.

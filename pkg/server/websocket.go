@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,47 +19,57 @@ import (
 
 // WSConfig defines the WebSocket listener parameters.
 type WSConfig struct {
-	Addr     string // e.g. ":8083"
-	Path     string // e.g. "/mqtt" (defaults to "/mqtt")
-	CertFile string // Optional, for WSS
-	KeyFile  string // Optional, for WSS
+	Addr           string   // e.g. ":8083"
+	Path           string   // e.g. "/mqtt" (defaults to "/mqtt")
+	CertFile       string   // Optional, for WSS
+	KeyFile        string   // Optional, for WSS
+	AllowedOrigins []string // Optional origin allowlist (empty allows all)
+	ExposeMetrics  bool     // Expose /metrics on the WebSocket HTTP listener (default false)
 }
 
-// wsClientConn wraps a *websocket.Conn to implement ClientConn thread-safely.
+// wsClientConn wraps a *websocket.Conn with a bounded non-blocking asyncWriter.
 type wsClientConn struct {
-	conn         *websocket.Conn
-	mu           sync.Mutex
-	addr         net.Addr
-	writeTimeout time.Duration
+	conn   *websocket.Conn
+	addr   net.Addr
+	writer *asyncWriter
+}
+
+func newWSClientConn(conn *websocket.Conn, writeTimeout time.Duration, maxPending int, onOverflow func()) *wsClientConn {
+	if writeTimeout <= 0 {
+		writeTimeout = defaultWriteTimeout
+	}
+	wc := &wsClientConn{
+		conn: conn,
+		addr: conn.UnderlyingConn().RemoteAddr(),
+	}
+	wc.writer = newAsyncWriter(
+		maxPending,
+		func(b []byte, isFinal bool) error {
+			wt := writeTimeout
+			if isFinal {
+				wt = takeoverWriteTimeout
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(wt))
+			return conn.WriteMessage(websocket.BinaryMessage, b)
+		},
+		func() error {
+			return conn.Close()
+		},
+		onOverflow,
+	)
+	return wc
 }
 
 func (w *wsClientConn) Write(b []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	wt := w.writeTimeout
-	if wt <= 0 {
-		wt = defaultWriteTimeout
-	}
-	_ = w.conn.SetWriteDeadline(time.Now().Add(wt))
-	err := w.conn.WriteMessage(websocket.BinaryMessage, b)
-	if err != nil {
-		return 0, err
-	}
-	return len(b), nil
+	return w.writer.Write(b)
 }
 
 func (w *wsClientConn) WriteAndClose(b []byte) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	_ = w.conn.SetWriteDeadline(time.Now().Add(takeoverWriteTimeout))
-	if len(b) > 0 {
-		_ = w.conn.WriteMessage(websocket.BinaryMessage, b)
-	}
-	return w.conn.Close()
+	return w.writer.WriteAndClose(b)
 }
 
 func (w *wsClientConn) Close() error {
-	return w.conn.Close()
+	return w.writer.Close()
 }
 
 func (w *wsClientConn) RemoteAddr() net.Addr {
@@ -109,6 +120,27 @@ func (l *wsTransportListener) Stop(ctx context.Context) error {
 	return l.ws.Stop(ctx)
 }
 
+func isOriginAllowed(origin string, allowed []string) bool {
+	if len(allowed) == 0 || origin == "" {
+		return true
+	}
+	for _, a := range allowed {
+		if a == "*" || strings.EqualFold(a, origin) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasMQTTSubprotocol(r *http.Request) bool {
+	for _, p := range websocket.Subprotocols(r) {
+		if p == "mqtt" || p == "mqttv3.1" {
+			return true
+		}
+	}
+	return false
+}
+
 // StartWS starts an HTTP server serving MQTT over WebSocket.
 func (s *Server) StartWS(cfg WSConfig) (*WSServer, error) {
 	if cfg.Path == "" {
@@ -120,10 +152,11 @@ func (s *Server) StartWS(cfg WSConfig) (*WSServer, error) {
 		return nil, fmt.Errorf("failed to listen on WS addr %s: %w", cfg.Addr, err)
 	}
 
+	allowedOrigins := append([]string(nil), cfg.AllowedOrigins...)
 	upgrader := websocket.Upgrader{
 		Subprotocols: []string{"mqtt", "mqttv3.1"},
 		CheckOrigin: func(r *http.Request) bool {
-			return true // Allow cross-origin Web / App clients
+			return isOriginAllowed(r.Header.Get("Origin"), allowedOrigins)
 		},
 		ReadBufferSize:  64 * 1024,
 		WriteBufferSize: 64 * 1024,
@@ -139,8 +172,20 @@ func (s *Server) StartWS(cfg WSConfig) (*WSServer, error) {
 	}
 
 	handler := func(w http.ResponseWriter, r *http.Request) {
+		// Enforce MaxConnections + rate limiter BEFORE WebSocket upgrade
+		if !wsServer.server.tryAcquireConn("ws", r.RemoteAddr) {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		// [MQTT-6.0.0-3]: Client MUST include "mqtt" or "mqttv3.1" in Sec-WebSocket-Protocol
+		if !hasMQTTSubprotocol(r) {
+			wsServer.server.metrics.DecConnActive("ws")
+			http.Error(w, "missing mqtt websocket subprotocol", http.StatusBadRequest)
+			return
+		}
 		wsConn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
+			wsServer.server.metrics.DecConnActive("ws")
 			log.Printf("WS upgrade failed from %s: %v", r.RemoteAddr, err)
 			return
 		}
@@ -148,21 +193,25 @@ func (s *Server) StartWS(cfg WSConfig) (*WSServer, error) {
 	}
 
 	mux.HandleFunc(cfg.Path, handler)
-	if cfg.Path != "/" {
-		mux.HandleFunc("/", handler)
+	if cfg.ExposeMetrics {
+		mux.Handle("/metrics", s.metrics.Handler())
 	}
-	mux.Handle("/metrics", s.metrics.Handler())
 	mux.Handle("/healthz", metrics.LivenessHandler())
 	mux.Handle("/readyz", metrics.ReadinessHandler(s.isReady))
 
 	httpSrv := &http.Server{
-		Handler: mux,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 * 1024,
 	}
 	wsServer.httpServer = httpSrv
 	s.wsServer = wsServer
 	if s.listeners != nil {
 		s.listeners.Register(&wsTransportListener{ws: wsServer})
 	}
+	s.ensureBackgroundLoops()
+	s.markReady()
 
 	go func() {
 		var serveErr error
@@ -204,25 +253,20 @@ func (ws *WSServer) Stop(ctx context.Context) error {
 }
 
 func (ws *WSServer) serveWSConn(c *websocket.Conn) {
-	if !ws.server.allowNewConn() {
-		ws.server.metrics.IncRateLimitDropped("conn")
-		ws.server.metrics.IncConnect("rejected")
-		_ = c.Close()
-		return
-	}
-
 	ws.wg.Add(1)
 	defer ws.wg.Done()
 
 	ctx := NewConnContext()
 	ctx.Transport = "ws"
-	ws.server.metrics.IncConnActive("ws")
 	ctx.connCounted.Store(true)
-	clientConn := &wsClientConn{
-		conn:         c,
-		addr:         c.UnderlyingConn().RemoteAddr(),
-		writeTimeout: ws.server.getWriteTimeout(),
-	}
+	clientConn := newWSClientConn(
+		c,
+		ws.server.getWriteTimeout(),
+		ws.server.maxPendingWriteBytes(),
+		func() {
+			ws.server.metrics.IncRateLimitDropped("publish")
+		},
+	)
 	ws.activeConns.Store(clientConn, struct{}{})
 
 	var connErr error
@@ -239,6 +283,7 @@ func (ws *WSServer) serveWSConn(c *websocket.Conn) {
 	}()
 
 	hsTimeout := ws.getHandshakeTimeout()
+	preAuthDeadline := ctx.ConnectedAt.Add(hsTimeout)
 	var readBuf []byte
 	for {
 		select {
@@ -252,7 +297,7 @@ func (ws *WSServer) serveWSConn(c *websocket.Conn) {
 
 		keepAlive := ctx.GetKeepAlive()
 		if !ctx.IsAuthed() {
-			_ = c.SetReadDeadline(time.Now().Add(hsTimeout))
+			_ = c.SetReadDeadline(preAuthDeadline)
 		} else if keepAlive > 0 {
 			timeout := (keepAlive * 3) / 2
 			_ = c.SetReadDeadline(time.Now().Add(timeout))
@@ -268,8 +313,10 @@ func (ws *WSServer) serveWSConn(c *websocket.Conn) {
 			return
 		}
 
-		if messageType != websocket.BinaryMessage && messageType != websocket.TextMessage {
-			continue
+		// [MQTT-6.0.0-1]: MQTT Control Packets MUST be sent in WebSocket binary data frames
+		if messageType != websocket.BinaryMessage {
+			log.Printf("WS client %s sent non-binary WebSocket frame (%d), closing", ctx.ClientID, messageType)
+			return
 		}
 
 		ctx.Touch()
@@ -285,6 +332,7 @@ func (ws *WSServer) serveWSConn(c *websocket.Conn) {
 			pkt, consumed, err := protocol.DecodePacketLimit(readBuf[offset:], curMaxIn, ctx.GetProtocolLevel())
 			if err != nil {
 				log.Printf("WS client %s packet decode error: %v", ctx.ClientID, err)
+				_ = ws.server.handleDecodeError(clientConn, ctx, err, readBuf[offset:])
 				return
 			}
 			if consumed == 0 || pkt == nil {

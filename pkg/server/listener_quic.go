@@ -35,6 +35,7 @@ type QUICConfig struct {
 	KeyFile         string        // Path to TLS 1.3 private key file (PEM)
 	MaxIdleTimeout  time.Duration // QUIC connection idle timeout (default: 60s)
 	KeepAlivePeriod time.Duration // QUIC ping keepalive period (default: 15s)
+	Allow0RTT       bool          // Enable QUIC 0-RTT early data (default: false for replay safety)
 	TLSConfig       *tls.Config   // Optional pre-configured TLS config (takes precedence over CertFile/KeyFile)
 }
 
@@ -92,7 +93,7 @@ func NewQUICListener(cfg QUICConfig) (*QUICListener, error) {
 	quicCfg := &quic.Config{
 		MaxIdleTimeout:  cfg.MaxIdleTimeout,
 		KeepAlivePeriod: cfg.KeepAlivePeriod,
-		Allow0RTT:       true,
+		Allow0RTT:       cfg.Allow0RTT,
 	}
 
 	return &QUICListener{
@@ -201,6 +202,17 @@ func (ql *QUICListener) acceptLoop() {
 			}
 		}
 
+		if srv, ok := ql.dispatcher.(*Server); ok {
+			var remoteAddr string
+			if sess.RemoteAddr() != nil {
+				remoteAddr = sess.RemoteAddr().String()
+			}
+			if !srv.tryAcquireConn("quic", remoteAddr) {
+				_ = sess.CloseWithError(0, "max connections exceeded")
+				continue
+			}
+		}
+
 		ql.wg.Add(1)
 		go func(s *quic.Conn) {
 			defer ql.wg.Done()
@@ -210,15 +222,6 @@ func (ql *QUICListener) acceptLoop() {
 }
 
 func (ql *QUICListener) handleConnection(sess *quic.Conn) {
-	if srv, ok := ql.dispatcher.(*Server); ok {
-		if !srv.allowNewConn() {
-			srv.metrics.IncRateLimitDropped("conn")
-			srv.metrics.IncConnect("rejected")
-			_ = sess.CloseWithError(0, "max connections exceeded")
-			return
-		}
-	}
-
 	ql.activeConns.Store(sess, struct{}{})
 	defer ql.activeConns.Delete(sess)
 
@@ -231,9 +234,16 @@ func (ql *QUICListener) handleConnection(sess *quic.Conn) {
 	if cn, sans := extractCertIdentity(sess.ConnectionState().TLS.PeerCertificates); cn != "" || len(sans) > 0 {
 		connCtx.SetCertIdentity(cn, sans)
 	}
+	var writeTimeout time.Duration = defaultWriteTimeout
+	var maxPending int = defaultMaxPendingWrites
+	var onOverflow func()
 	if srv, ok := ql.dispatcher.(*Server); ok {
-		srv.metrics.IncConnActive("quic")
 		connCtx.connCounted.Store(true)
+		writeTimeout = srv.getWriteTimeout()
+		maxPending = srv.maxPendingWriteBytes()
+		onOverflow = func() {
+			srv.metrics.IncRateLimitDropped("publish")
+		}
 	}
 
 	var mainConn *quicClientConn
@@ -251,13 +261,14 @@ func (ql *QUICListener) handleConnection(sess *quic.Conn) {
 	}()
 
 	hsTimeout := ql.handshakeTimeout()
+	preAuthDeadline := connCtx.ConnectedAt.Add(hsTimeout)
 	firstStream := true
 
 	for {
 		var acceptCtx context.Context
 		var cancel context.CancelFunc
 		if firstStream && !connCtx.IsAuthed() {
-			acceptCtx, cancel = context.WithTimeout(context.Background(), hsTimeout)
+			acceptCtx, cancel = context.WithDeadline(context.Background(), preAuthDeadline)
 		} else {
 			acceptCtx = context.Background()
 		}
@@ -274,11 +285,11 @@ func (ql *QUICListener) handleConnection(sess *quic.Conn) {
 		if firstStream {
 			firstStream = false
 			// Stream 0: Initial Control Stream
-			mainConn = NewQUICClientConn(sess, stream)
+			mainConn = newQUICClientConn(sess, stream, writeTimeout, maxPending, onOverflow)
 			streamWG.Add(1)
 			go func(c *quicClientConn, ctx *ConnContext) {
 				defer streamWG.Done()
-				ql.handleStream(c, ctx)
+				ql.handleStream(c, ctx, false)
 			}(mainConn, connCtx)
 		} else {
 			// Reject secondary streams until Control Stream completes MQTT CONNECT authentication
@@ -289,21 +300,23 @@ func (ql *QUICListener) handleConnection(sess *quic.Conn) {
 				continue
 			}
 			// Stream 1..N: Data Streams sharing existing session context
-			streamConn := NewQUICClientConn(sess, stream)
+			streamConn := newQUICClientConn(sess, stream, writeTimeout, maxPending, onOverflow)
 			streamWG.Add(1)
 			go func(c *quicClientConn, ctx *ConnContext) {
 				defer streamWG.Done()
-				ql.handleStream(c, ctx)
+				ql.handleStream(c, ctx, true)
 			}(streamConn, connCtx)
 		}
 	}
 }
 
-func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContext) {
+func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContext, isSecondary bool) {
 	defer func() {
-		clientConn.mu.Lock()
-		_ = clientConn.Stream().Close()
-		clientConn.mu.Unlock()
+		if isSecondary {
+			_ = clientConn.CloseStreamOnly()
+		} else {
+			_ = clientConn.Stream().Close()
+		}
 	}()
 	defer func() {
 		if r := recover(); r != nil {
@@ -318,6 +331,7 @@ func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContex
 	rawBuf := *bufPtr
 	var readBuf []byte
 	hsTimeout := ql.handshakeTimeout()
+	preAuthDeadline := ctx.ConnectedAt.Add(hsTimeout)
 
 	for {
 		select {
@@ -330,7 +344,7 @@ func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContex
 
 		keepAlive := ctx.GetKeepAlive()
 		if !ctx.IsAuthed() {
-			_ = clientConn.Stream().SetReadDeadline(time.Now().Add(hsTimeout))
+			_ = clientConn.Stream().SetReadDeadline(preAuthDeadline)
 		} else if keepAlive > 0 {
 			timeout := (keepAlive * 3) / 2
 			_ = clientConn.Stream().SetReadDeadline(time.Now().Add(timeout))
@@ -364,7 +378,11 @@ func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContex
 			pkt, consumed, err := protocol.DecodePacketLimit(readBuf[offset:], curMaxIn, ctx.GetProtocolLevel())
 			if err != nil {
 				log.Printf("[QUIC] Packet decode error from %s: %v", clientConn.RemoteAddr(), err)
-				_ = clientConn.Close()
+				if srv, ok := ql.dispatcher.(*Server); ok {
+					_ = srv.handleDecodeError(clientConn, ctx, err, readBuf[offset:])
+				} else {
+					_ = clientConn.Close()
+				}
 				return
 			}
 			if consumed == 0 || pkt == nil {

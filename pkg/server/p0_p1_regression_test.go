@@ -274,17 +274,17 @@ func TestRegression_QoS1_QoS2_Retransmit_And_RestartRecovery(t *testing.T) {
 	defer sub.Close()
 	sendPkt(t, sub, &protocol.ConnectPacket{
 		ProtocolName:  "MQTT",
-		ProtocolLevel: protocol.V50,
-		CleanStart:    true,
+		ProtocolLevel: protocol.V311,
+		CleanSession:  true,
 		ClientID:      "retransmit-sub",
 	})
-	_ = recvPkt(t, sub, protocol.V50)
+	_ = recvPkt(t, sub, protocol.V311)
 	sendPkt(t, sub, &protocol.SubscribePacket{
-		ProtocolLevel: protocol.V50,
+		ProtocolLevel: protocol.V311,
 		PacketID:      1,
 		Topics:        []protocol.TopicSub{{Topic: "retx/qos1", QoS: 1}},
 	})
-	_ = recvPkt(t, sub, protocol.V50)
+	_ = recvPkt(t, sub, protocol.V311)
 
 	pub, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -293,30 +293,30 @@ func TestRegression_QoS1_QoS2_Retransmit_And_RestartRecovery(t *testing.T) {
 	defer pub.Close()
 	sendPkt(t, pub, &protocol.ConnectPacket{
 		ProtocolName:  "MQTT",
-		ProtocolLevel: protocol.V50,
-		CleanStart:    true,
+		ProtocolLevel: protocol.V311,
+		CleanSession:  true,
 		ClientID:      "retransmit-pub",
 	})
-	_ = recvPkt(t, pub, protocol.V50)
+	_ = recvPkt(t, pub, protocol.V311)
 	sendPkt(t, pub, &protocol.PublishPacket{
-		ProtocolLevel: protocol.V50,
+		ProtocolLevel: protocol.V311,
 		Topic:         "retx/qos1",
 		Payload:       []byte("hello-retx"),
 		QoS:           protocol.QoS1,
 		PacketID:      1,
 	})
-	_ = recvPkt(t, pub, protocol.V50) // PUBACK
+	_ = recvPkt(t, pub, protocol.V311) // PUBACK
 
-	first := recvPkt(t, sub, protocol.V50).(*protocol.PublishPacket)
+	first := recvPkt(t, sub, protocol.V311).(*protocol.PublishPacket)
 	if first.Dup {
 		t.Fatalf("expected initial delivery Dup=false")
 	}
-	// Do not send PUBACK -> expect retransmitted PUBLISH with Dup=true
-	retx := recvPkt(t, sub, protocol.V50).(*protocol.PublishPacket)
+	// Do not send PUBACK -> expect retransmitted PUBLISH with Dup=true (MQTT 3.1.1)
+	retx := recvPkt(t, sub, protocol.V311).(*protocol.PublishPacket)
 	if !retx.Dup || retx.PacketID != first.PacketID || string(retx.Payload) != "hello-retx" {
 		t.Fatalf("expected retransmitted DUP packet with same PacketID=%d, got %+v", first.PacketID, retx)
 	}
-	sendPkt(t, sub, &protocol.PubackPacket{PacketID: retx.PacketID})
+	sendPkt(t, sub, &protocol.PubackPacket{ProtocolLevel: protocol.V311, PacketID: retx.PacketID})
 	_ = srv
 
 	// Part B: Restart recovery of outbound InflightPublish + InflightPubrel + inbound QoS2Inflight

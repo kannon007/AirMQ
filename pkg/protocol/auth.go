@@ -47,7 +47,7 @@ func DecodeAuth(payload []byte) (*AuthPacket, error) {
 	reasonCode := payload[0]
 	var props *Properties
 	if len(payload) > 1 {
-		p, consumed, err := DecodeProperties(payload[1:])
+		p, consumed, err := DecodePropertiesFor(payload[1:], AUTH)
 		if err != nil {
 			return nil, err
 		}

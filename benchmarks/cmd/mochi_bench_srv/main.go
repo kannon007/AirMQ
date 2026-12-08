@@ -24,8 +24,15 @@ func main() {
 		runtime.GOMAXPROCS(*procs)
 	}
 
+	caps := mqtt.NewDefaultServerCapabilities()
+	caps.MaximumClientWritesPending = 16 * 1024
+
 	srv := mqtt.New(&mqtt.Options{
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ClientNetReadBufferSize:  16 * 1024,
+		ClientNetWriteBufferSize: 16 * 1024,
+		SysTopicResendInterval:   0,
+		Capabilities:             caps,
+		Logger:                   slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err := srv.AddHook(new(auth.AllowHook), nil); err != nil {
 		log.Fatalf("mochi add allow hook failed: %v", err)

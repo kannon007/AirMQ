@@ -88,15 +88,12 @@ func main() {
 			log.Printf("Broker exited: %v", err)
 		}
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		c, dErr := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if dErr == nil {
-			_ = c.Close()
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+	readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := b.WaitReady(readyCtx); err != nil {
+		readyCancel()
+		log.Fatalf("Broker failed to become ready: %v", err)
 	}
+	readyCancel()
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()

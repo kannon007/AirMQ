@@ -84,13 +84,13 @@ func DecodePacketLimit(buf []byte, maxPacketSize int, protoLevel ...byte) (Packe
 	case PUBLISH:
 		pkt, err = DecodePublish(flags, payload, protoLevel...)
 	case PUBACK:
-		pkt, err = DecodePuback(payload)
+		pkt, err = DecodePuback(payload, protoLevel...)
 	case PUBREC:
-		pkt, err = DecodePubrec(payload)
+		pkt, err = DecodePubrec(payload, protoLevel...)
 	case PUBREL:
-		pkt, err = DecodePubrel(payload)
+		pkt, err = DecodePubrel(payload, protoLevel...)
 	case PUBCOMP:
-		pkt, err = DecodePubcomp(payload)
+		pkt, err = DecodePubcomp(payload, protoLevel...)
 	case SUBSCRIBE:
 		pkt, err = DecodeSubscribe(payload, protoLevel...)
 	case SUBACK:
@@ -104,7 +104,7 @@ func DecodePacketLimit(buf []byte, maxPacketSize int, protoLevel ...byte) (Packe
 	case PINGRESP:
 		pkt = &PingrespPacket{}
 	case DISCONNECT:
-		pkt, err = DecodeDisconnect(payload)
+		pkt, err = DecodeDisconnect(payload, protoLevel...)
 	case AUTH:
 		pkt, err = DecodeAuth(payload)
 	default:

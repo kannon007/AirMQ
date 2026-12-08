@@ -25,29 +25,48 @@ func (l *tcpTransportListener) Addr() net.Addr                { return staticAdd
 func (l *tcpTransportListener) Start(_ PacketDispatcher) error { return nil }
 func (l *tcpTransportListener) Stop(_ context.Context) error  { return nil }
 
-// OnBoot captures the gnet engine instance.
-func (s *Server) OnBoot(eng gnet.Engine) (action gnet.Action) {
-	s.eng = eng
-	s.ready.Store(true)
-	if s.listeners != nil && s.tcpAddr != "" {
+// gnetEventHandler isolates gnet/v2 event callbacks from Server's public API.
+type gnetEventHandler struct {
+	gnet.BuiltinEventEngine
+	s   *Server
+	eng gnet.Engine
+}
+
+// OnBoot captures the gnet engine instance and signals server readiness.
+func (h *gnetEventHandler) OnBoot(eng gnet.Engine) (action gnet.Action) {
+	h.eng = eng
+	h.s.setTCPStop(func(ctx context.Context) error {
+		if err := eng.Validate(); err == nil {
+			return eng.Stop(ctx)
+		}
+		return nil
+	})
+	if h.s.listeners != nil && h.s.tcpAddr != "" {
 		hasTCP := false
-		for _, l := range s.listeners.Listeners() {
+		for _, l := range h.s.listeners.Listeners() {
 			if l.Name() == "tcp" {
 				hasTCP = true
 				break
 			}
 		}
 		if !hasTCP {
-			s.listeners.Register(&tcpTransportListener{addr: s.tcpAddr})
+			h.s.listeners.Register(&tcpTransportListener{addr: h.s.tcpAddr})
 		}
 	}
-	go s.startHeartbeatLoop()
+	h.s.ensureBackgroundLoops()
+	h.s.markReady()
 	return gnet.None
 }
 
-// Start boots up the gnet engine.
+// Start boots up the TCP gnet engine (or runs in headless no-TCP mode when cfg.Addr == "").
 func (s *Server) Start() error {
-	return gnet.Run(s, s.cfg.Addr,
+	s.ensureBackgroundLoops()
+	if s.cfg.Addr == "" {
+		s.markReady()
+		<-s.stopHeartbeat
+		return nil
+	}
+	return gnet.Run(&gnetEventHandler{s: s}, s.cfg.Addr,
 		gnet.WithMulticore(s.cfg.Multicore),
 		gnet.WithReusePort(s.cfg.ReusePort),
 		gnet.WithTCPKeepAlive(s.cfg.TCPKeepAlive),
@@ -57,31 +76,43 @@ func (s *Server) Start() error {
 	)
 }
 
-// OnOpen is called when a new socket connects.
-func (s *Server) OnOpen(c gnet.Conn) (out []byte, action gnet.Action) {
-	if !s.allowNewConn() {
-		s.metrics.IncRateLimitDropped("conn")
-		s.metrics.IncConnect("rejected")
+// OnOpen is called when a new TCP socket connects.
+func (h *gnetEventHandler) OnOpen(c gnet.Conn) (out []byte, action gnet.Action) {
+	s := h.s
+	var remoteAddr string
+	if c.RemoteAddr() != nil {
+		remoteAddr = c.RemoteAddr().String()
+	}
+	if !s.tryAcquireConn("tcp", remoteAddr) {
 		return nil, gnet.Close
 	}
-	s.metrics.IncConnActive("tcp")
 	ctx := NewConnContext()
+	ctx.Transport = "tcp"
 	ctx.connCounted.Store(true)
-	ctx.conn = NewGnetClientConn(c)
+	ctx.conn = newGnetClientConn(c, s.maxPendingWriteBytes(), func() {
+		s.metrics.IncRateLimitDropped("publish")
+	})
 	c.SetContext(ctx)
-	s.unauthedConns.Store(c, ctx)
+	s.unauthedConns.Store(ctx.conn, ctx)
 	return nil, gnet.None
 }
 
-// OnClose is called when a socket is disconnected.
-func (s *Server) OnClose(c gnet.Conn, err error) (action gnet.Action) {
-	s.unauthedConns.Delete(c)
+// OnClose is called when a TCP socket is disconnected.
+func (h *gnetEventHandler) OnClose(c gnet.Conn, err error) (action gnet.Action) {
 	ctx, ok := c.Context().(*ConnContext)
 	if ok && ctx != nil {
-		s.closeClient(ctx, c.RemoteAddr().String(), err)
+		if ctx.conn != nil {
+			h.s.unauthedConns.Delete(ctx.conn)
+		}
+		var remoteAddr string
+		if c.RemoteAddr() != nil {
+			remoteAddr = c.RemoteAddr().String()
+		}
+		h.s.closeClient(ctx, remoteAddr, err)
 	}
 	return gnet.None
 }
+
 func toGnetAction(act TransportAction) gnet.Action {
 	if act == ActionClose {
 		return gnet.Close
@@ -89,8 +120,9 @@ func toGnetAction(act TransportAction) gnet.Action {
 	return gnet.None
 }
 
-// OnTraffic handles stream parsing and packet routing.
-func (s *Server) OnTraffic(c gnet.Conn) (action gnet.Action) {
+// OnTraffic handles stream parsing and packet routing with Two-Phase Frame Peek.
+func (h *gnetEventHandler) OnTraffic(c gnet.Conn) (action gnet.Action) {
+	s := h.s
 	ctx, ok := c.Context().(*ConnContext)
 	if !ok || ctx == nil || ctx.closing.Load() {
 		return gnet.Close
@@ -108,6 +140,60 @@ func (s *Server) OnTraffic(c gnet.Conn) (action gnet.Action) {
 		return gnet.None
 	}
 
+	// Phase 1: Two-Phase Frame Peek — inspect at most 5 header bytes before allocating c.cache
+	// for a full Peek(buffered). If the first frame is incomplete, return gnet.None with 0 alloc.
+	peekLen := buffered
+	if peekLen > 5 {
+		peekLen = 5
+	}
+	hdr, err := c.Peek(peekLen)
+	if err != nil || len(hdr) < 2 {
+		return gnet.None
+	}
+	firstRemLen, firstVarLen, remErr := protocol.DecodeRemainingLength(hdr[1:])
+	if remErr != nil {
+		if errors.Is(remErr, protocol.ErrIncompletePacket) {
+			// Incomplete variable-byte integer (< 5 bytes); wait for more data.
+			return gnet.None
+		}
+		connWrapper := ctx.conn
+		if connWrapper == nil {
+			connWrapper = newGnetClientConn(c, s.maxPendingWriteBytes(), func() {
+				s.metrics.IncRateLimitDropped("publish")
+			})
+			ctx.conn = connWrapper
+		}
+		if ctx.IsAuthed() && ctx.GetProtocolLevel() == protocol.V50 {
+			reason := protocol.ReasonMalformedPacket
+			if errors.Is(remErr, protocol.ErrProtocolViolation) {
+				reason = protocol.ReasonProtocolError
+			}
+			return toGnetAction(s.sendV5DisconnectAndClose(connWrapper, ctx, reason))
+		}
+		return gnet.Close
+	}
+	firstTotalLen := 1 + firstVarLen + firstRemLen
+	firstMaxIn := s.maxInboundSize(ctx)
+	if firstTotalLen > firstMaxIn {
+		log.Printf("Client %s packet size %d exceeded max %d", ctx.ClientID, firstTotalLen, firstMaxIn)
+		if ctx.IsAuthed() && ctx.GetProtocolLevel() == protocol.V50 {
+			connWrapper := ctx.conn
+			if connWrapper == nil {
+				connWrapper = newGnetClientConn(c, s.maxPendingWriteBytes(), func() {
+					s.metrics.IncRateLimitDropped("publish")
+				})
+				ctx.conn = connWrapper
+			}
+			return toGnetAction(s.sendV5DisconnectAndClose(connWrapper, ctx, protocol.ReasonPacketTooLarge))
+		}
+		return gnet.Close
+	}
+	if buffered < firstTotalLen {
+		// Incomplete frame: do NOT call c.Peek(buffered); avoid c.cache allocation & memcpy.
+		return gnet.None
+	}
+
+	// Phase 2: At least one complete frame is available; peek full buffer and ALWAYS discard consumed bytes.
 	buf, err := c.Peek(buffered)
 	if err != nil {
 		return gnet.None
@@ -164,13 +250,10 @@ func (s *Server) OnTraffic(c gnet.Conn) (action gnet.Action) {
 								hasInternal := s.hasInternalSubs.Load()
 
 								if !hasPipeRouter && !hasPipe && !hasInternal {
-									// Zero-waste fast-path: match using stack scratch before any heap copy.
-									// 0 subscribers => 0 heap allocations.
-									// V3.1.1 subscribers => single lazy wire copy, zero topic/payload copies.
 									s.metrics.IncMsgReceived(0)
 									s.metrics.AddBytesReceived(totalLen)
 									var subScratch [32]trie.Subscriber
-									subs := s.router.MatchInto(topicStr, subScratch[:0], s.isClientOnline)
+									subs := s.router.MatchForSenderInto(topicStr, ctx.ClientID, subScratch[:0], s.isClientOnline)
 									if len(subs) > 0 {
 										s.fastDispatchQoS0Matched(ctx, topicStr, payloadBytes, nil, buf[offset:offset+totalLen], subs)
 									}
@@ -182,7 +265,6 @@ func (s *Server) OnTraffic(c gnet.Conn) (action gnet.Action) {
 								ownedPayload := append([]byte(nil), payloadBytes...)
 								mutated := false
 
-								// Idiomatic Go Pipeline
 								if hasPipeRouter {
 									pipeMsg := pipeline.AcquireMessage()
 									pipeMsg.ClientID = ctx.ClientID
@@ -236,14 +318,14 @@ func (s *Server) OnTraffic(c gnet.Conn) (action gnet.Action) {
 			if offset > 0 {
 				_, _ = c.Discard(offset)
 			}
-			if errors.Is(err, protocol.ErrPacketTooLarge) && ctx.IsAuthed() && protoLevel == protocol.V50 {
-				connWrapper := ctx.conn
-				if connWrapper == nil {
-					connWrapper = NewGnetClientConn(c)
-				}
-				return toGnetAction(s.sendV5DisconnectAndClose(connWrapper, ctx, protocol.ReasonPacketTooLarge))
+			connWrapper := ctx.conn
+			if connWrapper == nil {
+				connWrapper = newGnetClientConn(c, s.maxPendingWriteBytes(), func() {
+					s.metrics.IncRateLimitDropped("publish")
+				})
+				ctx.conn = connWrapper
 			}
-			return gnet.Close
+			return toGnetAction(s.handleDecodeError(connWrapper, ctx, err, buf[offset:]))
 		}
 		if consumed == 0 || pkt == nil {
 			break
@@ -252,7 +334,9 @@ func (s *Server) OnTraffic(c gnet.Conn) (action gnet.Action) {
 
 		connWrapper := ctx.conn
 		if connWrapper == nil {
-			connWrapper = NewGnetClientConn(c)
+			connWrapper = newGnetClientConn(c, s.maxPendingWriteBytes(), func() {
+				s.metrics.IncRateLimitDropped("publish")
+			})
 			ctx.conn = connWrapper
 		}
 		act := s.handlePacket(connWrapper, ctx, pkt)

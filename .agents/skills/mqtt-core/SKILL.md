@@ -62,14 +62,17 @@ func main() {
 	})
 	defer unsub()
 
-	// 3. 启动监听
+	// 3. 启动监听并等待就绪（推荐 WaitReady，禁止脆弱的 time.Sleep）
 	go func() { _ = b.Start() }()
-	time.Sleep(100 * time.Millisecond)
+	readyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := b.WaitReady(readyCtx); err != nil {
+		log.Fatalf("Broker 启动超时: %v", err)
+	}
 
 	// 4. 进程内极速推流
 	_ = b.Publish("devices/sensor1", []byte(`{"temp":25.4}`), 0, false)
 
-	time.Sleep(1 * time.Second)
 	_ = b.Stop(context.Background())
 }
 ```
@@ -125,10 +128,15 @@ pipe.AddFunc("quick_tagger",
 	},
 )
 
-// 绑定到主题模式
+// 绑定到主题模式（方式 A：绑定预组装 Pipe；方式 B：直接通过 WithMiddleware 串联处理器）
 b, _ := core.NewBroker(
 	core.WithTCP(":1883"),
+	core.WithFileStoreOptions("./data", core.FileStoreOptions{
+		SyncWrites:          true,
+		MaxOfflinePerClient: 1000,
+	}),
 	core.WithPipe("alarms/#", pipe),
+	core.WithMiddleware("telemetry/#", &DeviceAlarmProcessor{MaxAllowedTemp: 80.0}),
 )
 ```
 

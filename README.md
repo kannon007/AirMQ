@@ -150,6 +150,12 @@ func main() {
 		}
 	}()
 
+	readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer readyCancel()
+	if err := broker.WaitReady(readyCtx); err != nil {
+		log.Fatalf("broker ready timeout: %v", err)
+	}
+
 	_ = broker.Publish("sensors/temp", []byte(`{"v":23.5}`), 0, false)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -282,17 +288,28 @@ AIRMQ_LOG_LEVEL=debug ./bin/airmq -config ./airmq.json
 
 ### 3. 同机实测对比（AirMQ vs Mochi-MQTT v2）
 
-测试环境：Windows 11 x64，Intel Core i5-12450H（12 逻辑核），Go 1.26.0，`CGO_ENABLED=0`，Broker 固定 `GOMAXPROCS=6`，压测客户端固定 `GOMAXPROCS=6`，双方均使用默认内存模式且开启相同匿名放行，压测代码独立放在 [`benchmarks/`](benchmarks/) 子模块中。
+测试环境：Windows 11 x64，Intel Core i5-12450H（12 逻辑核），Go 1.26.0，`CGO_ENABLED=0`，Broker 固定 `GOMAXPROCS=6`，压测客户端固定 `GOMAXPROCS=6`，压测代码独立放在 [`benchmarks/`](benchmarks/) 子模块中。
 
-| 测试项（128B 负载） | AirMQ | Mochi-MQTT v2 (`v2.7.9`) | 说明 |
+**公平配置与测量口径**：
+- **双端对齐配置**：AirMQ 开启 `core.WithStaticAuth(AllowAnonymous: true, DefaultAllow: true)` 与 16 KB `gnet` 读写缓冲；Mochi-MQTT v2 开启 `auth.AllowHook`、`ClientNetReadBufferSize/WriteBufferSize = 16 KB`、`MaximumClientWritesPending = 16384`、`SysTopicResendInterval = 0` 与静默日志。
+- **消除压测端偏差与协调遗漏（Coordinated Omission）**：所有压测帧在计时循环外预编码并统一经 `bufio.Writer` 发送；通配符扇出拆分为“无节流峰值吞吐”与“定速稳态延迟（500 pub/s = 50,000 deliv/s，按计划发送时间 `t0 + i*interval` 打戳）”；QoS 1 在获取飞行窗口信号量 `sem` **之前**打戳，真实计入排队延迟。
+
+| 测试项（128B 负载，内存模式） | AirMQ | Mochi-MQTT v2 (`v2.7.9`) | 说明 |
 | :--- | :---: | :---: | :--- |
-| 静态二进制体积（仅 TCP 压测服务） | 9.57 MB | 7.34 MB | AirMQ 同时包含 QUIC / TLS / WS / 集群能力 |
-| 2,000 空闲订阅连接增量 RSS | 223.3 MB（114.3 KB/conn） | 160.5 MB（82.2 KB/conn） | Windows 下 `gnet` 回退为每连接 1 协程 + 64KB 读栈数组；Linux `epoll` 下为 0 协程/连接 |
-| QoS 0 点对点（50 对，Batch=1） | **153,702 msg/s** | 151,639 msg/s | 单帧即时写，双方接近 |
-| QoS 0 点对点（50 对，Batch=32） | **2,845,655 msg/s** | 570,545 msg/s | 双缓冲合并写 + 零拷贝转发，约 **5.0x** |
-| QoS 0 通配符扇出（1→100，`bench/fanout/+`） | **2,767,308 deliv/s** | 570,781 deliv/s | 无锁 COW 通配符树，约 **4.85x** |
-| 扇出延迟 P50 / P99 / P999 | **2.97 / 8.31 / 9.92 ms** | 150.12 / 303.60 / 307.18 ms | P99 尾延迟低 **36.5x** |
-| QoS 1 可靠往返（20 对，Inflight=64） | **84,252 msg/s**（P50 8.05ms / P99 62.45ms） | 74,590 msg/s（P50 23.04ms / P99 89.76ms） | 单次编码原地修补 PacketID，P50 延迟低 **2.9x** |
+| 静态二进制体积（仅 TCP 压测服务） | 9.71 MB | 7.34 MB | AirMQ 同时包含 QUIC / TLS / WS / 集群能力 |
+| 2,000 空闲订阅连接增量 RSS | **162.0 MB（82.95 KB/conn）** | 354.9 MB（181.71 KB/conn） | 双方统一 16 KB 缓冲；AirMQ 空闲会话懒分配位图与飞行队列，省内存 **2.2x** |
+| QoS 0 点对点（50 对，Batch=1） | 165,933 msg/s | **167,628 msg/s** | 单帧即时刷出，双方基本持平 |
+| QoS 0 点对点（50 对，Batch=32） | **1,572,372 msg/s** | 781,547 msg/s | 双缓冲合并写 + 64 分片精确表，约 **2.0x** |
+| QoS 0 通配符扇出峰值（1→100，`bench/fanmax/+`） | **2,505,026 deliv/s** | 627,539 deliv/s | 无锁 COW 通配符树 + 共享编码广播，约 **4.0x** |
+| 扇出稳态延迟（500 pub/s，CO-free P50 / P99 / P999） | 0.74 / **2.19 / 3.64 ms** | **0.70** / 9.00 / 19.00 ms | 50,000 deliv/s 稳态下 P99 低 **4.1x**、P999 低 **5.2x** |
+| QoS 1 可靠往返（20 对，Inflight=64，CO 校正） | **107,638 msg/s**（P50 **7.53ms** / P99 **46.05ms**） | 75,355 msg/s（P50 20.15ms / P99 87.35ms） | 吞吐高 **1.43x**，CO 校正 P50 低 **2.7x** |
+
+**AirMQ 持久化 `FileStore` QoS 1 实测**（`-store=file`，`CleanSession=false`，20 对 × 500 条，Inflight=64，128B，CO 校正）：
+
+| 存储模式 | 吞吐（msg/s） | CO P50 / P99（ms） | 说明 |
+| :--- | :---: | :---: | :--- |
+| `FileStore`（`sync_writes=false`） | **90,718** | 9.18 / 32.78 | 持久会话与订阅状态写入 `state.wal`，在线 QoS 1 走内存飞行窗口 |
+| `FileStore`（`sync_writes=true`） | **93,469** | 9.23 / 45.58 | 建连/订阅/退订及离线或保留消息落盘逐帧 `fsync` |
 
 核心微基准（`go test -run=^$ -bench=. -benchmem ./pkg/trie ./pkg/store`，同机）：
 - 精确主题匹配（`MatchBytes` / `Match`）：**20.5 ~ 24.7 ns/op**，**0 B/op，0 allocs/op**

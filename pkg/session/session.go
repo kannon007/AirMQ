@@ -24,6 +24,7 @@ type Session struct {
 	Inflight        *InflightQueue
 	PacketIDs       *PacketIDAllocator
 	QoS2Inflight    map[uint16]*protocol.PublishPacket // Incoming QoS 2 packets awaiting PUBREL
+	headPending     []*protocol.PublishPacket          // Front-of-line buffer drained before PendingOutbound
 	PendingOutbound []*protocol.PublishPacket
 	ConnectedAt     time.Time
 	LastActiveAt    time.Time
@@ -55,6 +56,25 @@ func (s *Session) AddQoS2Incoming(pid uint16, p *protocol.PublishPacket) {
 	}
 	s.QoS2Inflight[pid] = p
 	s.mu.Unlock()
+}
+
+// TryAddQoS2Incoming records an incoming QoS 2 PUBLISH packet if the session has not
+// exceeded limit (when limit > 0). If pid is already tracked, returns (true, true) without
+// counting against limit. Otherwise inserts and returns (false, true), or (false, false) if full.
+func (s *Session) TryAddQoS2Incoming(pid uint16, p *protocol.PublishPacket, limit int) (isDup bool, allowed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.QoS2Inflight[pid]; exists {
+		return true, true
+	}
+	if limit > 0 && len(s.QoS2Inflight) >= limit {
+		return false, false
+	}
+	if s.QoS2Inflight == nil {
+		s.QoS2Inflight = make(map[uint16]*protocol.PublishPacket)
+	}
+	s.QoS2Inflight[pid] = p
+	return false, true
 }
 
 // ReleaseQoS2Incoming releases and returns the stored QoS 2 message when PUBREL arrives.
@@ -106,6 +126,50 @@ func (s *Session) RestoreQoS2Inflight(ids []uint16) {
 	s.mu.Unlock()
 }
 
+// ExportQoS2Packets returns cloned incoming QoS 2 PUBLISH packets awaiting PUBREL, sorted by PacketID.
+func (s *Session) ExportQoS2Packets() []*protocol.PublishPacket {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.QoS2Inflight) == 0 {
+		return nil
+	}
+	ids := make([]uint16, 0, len(s.QoS2Inflight))
+	for pid, pkt := range s.QoS2Inflight {
+		if pkt != nil {
+			ids = append(ids, pid)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	out := make([]*protocol.PublishPacket, 0, len(ids))
+	for _, pid := range ids {
+		cp := clonePublishPacket(s.QoS2Inflight[pid])
+		cp.PacketID = pid
+		out = append(out, cp)
+	}
+	return out
+}
+
+// RestoreQoS2Packets restores incoming QoS 2 PUBLISH packets awaiting PUBREL after session recovery.
+func (s *Session) RestoreQoS2Packets(pkts []*protocol.PublishPacket) {
+	if len(pkts) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.QoS2Inflight == nil {
+		s.QoS2Inflight = make(map[uint16]*protocol.PublishPacket, len(pkts))
+	}
+	for _, pkt := range pkts {
+		if pkt == nil || pkt.PacketID == 0 {
+			continue
+		}
+		s.QoS2Inflight[pkt.PacketID] = clonePublishPacket(pkt)
+	}
+	s.mu.Unlock()
+}
+
 // EnqueuePending appends a QoS 1/2 packet to the bounded in-memory pending outbound queue.
 // Returns false if pkt is nil or the queue has reached MaxPendingOutbound.
 func (s *Session) EnqueuePending(pkt *protocol.PublishPacket) bool {
@@ -114,42 +178,100 @@ func (s *Session) EnqueuePending(pkt *protocol.PublishPacket) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.PendingOutbound) >= MaxPendingOutbound {
+	if len(s.headPending)+len(s.PendingOutbound) >= MaxPendingOutbound {
 		return false
 	}
 	s.PendingOutbound = append(s.PendingOutbound, pkt)
 	return true
 }
 
-// DequeuePending pops up to limit packets from the pending outbound queue and reports
-// whether additional packets remain in the queue.
+// PrependPending places pkts in order at the front of the pending outbound queue
+// (ahead of existing headPending and PendingOutbound) so un-sent head messages preserve FIFO order.
+func (s *Session) PrependPending(pkts []*protocol.PublishPacket) {
+	if len(pkts) == 0 {
+		return
+	}
+	nonNil := make([]*protocol.PublishPacket, 0, len(pkts))
+	for _, p := range pkts {
+		if p != nil {
+			nonNil = append(nonNil, p)
+		}
+	}
+	if len(nonNil) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if len(s.headPending) == 0 {
+		s.headPending = nonNil
+	} else {
+		combined := make([]*protocol.PublishPacket, 0, len(nonNil)+len(s.headPending))
+		combined = append(combined, nonNil...)
+		combined = append(combined, s.headPending...)
+		s.headPending = combined
+	}
+	s.mu.Unlock()
+}
+
+// HasPending reports whether there are any packets waiting in headPending or PendingOutbound.
+func (s *Session) HasPending() bool {
+	s.mu.RLock()
+	has := len(s.headPending) > 0 || len(s.PendingOutbound) > 0
+	s.mu.RUnlock()
+	return has
+}
+
+// DequeuePending pops up to limit packets from headPending first, then PendingOutbound,
+// and reports whether additional packets remain in the queue.
 func (s *Session) DequeuePending(limit int) ([]*protocol.PublishPacket, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n := len(s.PendingOutbound)
-	if n == 0 {
+
+	total := len(s.headPending) + len(s.PendingOutbound)
+	if total == 0 {
 		return nil, false
 	}
-	if limit <= 0 || limit > n {
-		limit = n
+	if limit <= 0 || limit > total {
+		limit = total
 	}
-	out := make([]*protocol.PublishPacket, limit)
-	copy(out, s.PendingOutbound[:limit])
+	out := make([]*protocol.PublishPacket, 0, limit)
 
-	rem := n - limit
-	if rem > 0 {
-		copy(s.PendingOutbound, s.PendingOutbound[limit:])
-		for i := rem; i < n; i++ {
-			s.PendingOutbound[i] = nil
+	if hLen := len(s.headPending); hLen > 0 {
+		take := limit
+		if take > hLen {
+			take = hLen
 		}
-		s.PendingOutbound = s.PendingOutbound[:rem]
-		return out, true
+		out = append(out, s.headPending[:take]...)
+		rem := hLen - take
+		if rem > 0 {
+			copy(s.headPending, s.headPending[take:])
+			clear(s.headPending[rem:])
+			s.headPending = s.headPending[:rem]
+		} else {
+			clear(s.headPending)
+			s.headPending = s.headPending[:0]
+		}
+		limit -= take
 	}
-	for i := 0; i < n; i++ {
-		s.PendingOutbound[i] = nil
+
+	if limit > 0 && len(s.PendingOutbound) > 0 {
+		pLen := len(s.PendingOutbound)
+		take := limit
+		if take > pLen {
+			take = pLen
+		}
+		out = append(out, s.PendingOutbound[:take]...)
+		rem := pLen - take
+		if rem > 0 {
+			copy(s.PendingOutbound, s.PendingOutbound[take:])
+			clear(s.PendingOutbound[rem:])
+			s.PendingOutbound = s.PendingOutbound[:rem]
+		} else {
+			clear(s.PendingOutbound)
+			s.PendingOutbound = s.PendingOutbound[:0]
+		}
 	}
-	s.PendingOutbound = s.PendingOutbound[:0]
-	return out, false
+
+	return out, len(s.headPending)+len(s.PendingOutbound) > 0
 }
 
 // AddSubscription updates or records a topic subscription on the session.
@@ -181,6 +303,31 @@ func (s *Session) RemoveSubscription(topic string) {
 	delete(s.Subscriptions, topic)
 	delete(s.subOpts, topic)
 	s.mu.Unlock()
+}
+
+// SubscriptionCount returns the number of active subscriptions in O(1) without cloning the map.
+func (s *Session) SubscriptionCount() int {
+	s.mu.RLock()
+	n := len(s.Subscriptions)
+	s.mu.RUnlock()
+	return n
+}
+
+// IsCleanSession reports whether the session is marked as CleanSession.
+func (s *Session) IsCleanSession() bool {
+	s.mu.RLock()
+	clean := s.CleanSession
+	s.mu.RUnlock()
+	return clean
+}
+
+// GetExpiryAndDisconnect returns the session's ExpiryInterval and DisconnectedAt timestamp atomically.
+func (s *Session) GetExpiryAndDisconnect() (uint32, time.Time) {
+	s.mu.RLock()
+	expiry := s.ExpiryInterval
+	disconnectedAt := s.DisconnectedAt
+	s.mu.RUnlock()
+	return expiry, disconnectedAt
 }
 
 // GetSubscriptions returns a snapshot of all active subscriptions.

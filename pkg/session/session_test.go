@@ -423,3 +423,183 @@ func TestInflightQueue_RetransmitSnapshotRestoreAndAckMatching(t *testing.T) {
 	}
 }
 
+func TestPacketIDAllocator_MarkInUseAndReset(t *testing.T) {
+	alloc := NewPacketIDAllocator()
+
+	if alloc.MarkInUse(0) {
+		t.Fatalf("MarkInUse(0) must return false")
+	}
+	// Mark a high ID across multiple words when allocator starts empty
+	if !alloc.MarkInUse(500) {
+		t.Fatalf("expected MarkInUse(500) to return true on first call")
+	}
+	if alloc.MarkInUse(500) {
+		t.Fatalf("expected MarkInUse(500) to return false when already in use")
+	}
+	if !alloc.IsInUse(500) || !alloc.IsInUse(0) {
+		t.Fatalf("expected IDs 0 and 500 to be in use")
+	}
+
+	// Ensure Allocate never returns 0 or 500
+	seen := map[uint16]bool{500: true}
+	for i := 0; i < 600; i++ {
+		id, err := alloc.Allocate()
+		if err != nil {
+			t.Fatalf("Allocate failed at %d: %v", i, err)
+		}
+		if id == 0 || seen[id] {
+			t.Fatalf("Allocate returned reserved or duplicate ID %d", id)
+		}
+		seen[id] = true
+	}
+
+	alloc.Reset()
+	if !alloc.IsInUse(0) {
+		t.Fatalf("ID 0 must remain reserved after Reset")
+	}
+	if alloc.IsInUse(500) || alloc.IsInUse(1) {
+		t.Fatalf("IDs should be cleared after Reset")
+	}
+	id, err := alloc.Allocate()
+	if err != nil || id != 1 {
+		t.Fatalf("expected ID 1 after Reset, got %d (err=%v)", id, err)
+	}
+}
+
+func TestInflightQueue_GetPendingDeepCopyAndPrepareReconnect(t *testing.T) {
+	q := NewInflightQueue(16)
+	t0 := time.Now().Add(-30 * time.Second)
+	for i := uint16(1); i <= 5; i++ {
+		if err := q.Push(&InflightMessage{
+			PacketID:   i,
+			Packet:     &protocol.PublishPacket{Topic: "t", Payload: []byte{byte(i)}, QoS: 1, PacketID: i},
+			LastSentAt: t0.UnixNano(),
+		}); err != nil {
+			t.Fatalf("Push %d: %v", i, err)
+		}
+	}
+
+	// Mutating GetPending() result must NOT affect internal queue state
+	pending := q.GetPending()
+	if len(pending) != 5 {
+		t.Fatalf("expected 5 pending, got %d", len(pending))
+	}
+	pending[0].Retries = 999
+	pending[0].Packet.Payload[0] = 0xFF
+
+	check := q.Snapshot()
+	if check[0].Retries != 0 || check[0].Packet.Payload[0] != 1 {
+		t.Fatalf("GetPending exposed internal pointer: retries=%d payload=%v", check[0].Retries, check[0].Packet.Payload)
+	}
+
+	// PrepareReconnect with maxWindow=3 keeps [1,2,3] with updated LastSentAt/Retries and overflows [4,5] in FIFO order
+	now := time.Now()
+	replay, overflow := q.PrepareReconnect(now, 3)
+	if len(replay) != 3 || len(overflow) != 2 {
+		t.Fatalf("expected replay=3 overflow=2, got replay=%d overflow=%d", len(replay), len(overflow))
+	}
+	for idx, m := range replay {
+		wantID := uint16(idx + 1)
+		if m.PacketID != wantID || m.Retries != 1 || m.LastSentAt != now.UnixNano() {
+			t.Fatalf("unexpected replay[%d]: %+v", idx, m)
+		}
+	}
+	if overflow[0].PacketID != 4 || overflow[1].PacketID != 5 {
+		t.Fatalf("expected overflow FIFO [4,5], got [%d,%d]", overflow[0].PacketID, overflow[1].PacketID)
+	}
+	if q.Len() != 3 {
+		t.Fatalf("expected queue len=3 after overflow trim, got %d", q.Len())
+	}
+}
+
+func TestSession_PrependPendingFIFOOrder(t *testing.T) {
+	s := NewSession("fifo-client", false)
+	if s.HasPending() {
+		t.Fatalf("new session should not have pending packets")
+	}
+
+	s.EnqueuePending(&protocol.PublishPacket{Topic: "m3", PacketID: 3})
+	s.EnqueuePending(&protocol.PublishPacket{Topic: "m4", PacketID: 4})
+	s.PrependPending([]*protocol.PublishPacket{
+		{Topic: "m1", PacketID: 1},
+		{Topic: "m2", PacketID: 2},
+	})
+	// Prepending again puts m0 ahead of m1, m2, m3, m4
+	s.PrependPending([]*protocol.PublishPacket{
+		{Topic: "m0", PacketID: 0},
+	})
+	if !s.HasPending() {
+		t.Fatalf("expected HasPending()=true")
+	}
+
+	b1, more := s.DequeuePending(2)
+	if !more || len(b1) != 2 || b1[0].Topic != "m0" || b1[1].Topic != "m1" {
+		t.Fatalf("expected [m0, m1] with more=true, got %+v more=%v", b1, more)
+	}
+	b2, more := s.DequeuePending(2)
+	if !more || len(b2) != 2 || b2[0].Topic != "m2" || b2[1].Topic != "m3" {
+		t.Fatalf("expected [m2, m3] with more=true, got %+v more=%v", b2, more)
+	}
+	b3, more := s.DequeuePending(5)
+	if more || len(b3) != 1 || b3[0].Topic != "m4" {
+		t.Fatalf("expected [m4] with more=false, got %+v more=%v", b3, more)
+	}
+	if s.HasPending() {
+		t.Fatalf("expected HasPending()=false after draining all")
+	}
+}
+
+func TestSession_TryAddQoS2IncomingLimitAndAccessors(t *testing.T) {
+	s := NewSession("qos2-limit-client", false)
+	if s.IsCleanSession() {
+		t.Fatalf("expected IsCleanSession()=false")
+	}
+	now := time.Now().Truncate(time.Second)
+	s.SetDisconnected(now, 120)
+	exp, disc := s.GetExpiryAndDisconnect()
+	if exp != 120 || !disc.Equal(now) {
+		t.Fatalf("GetExpiryAndDisconnect mismatch: exp=%d disc=%v", exp, disc)
+	}
+
+	s.AddSubscription("a/b", 1)
+	s.AddSubscription("c/d", 2)
+	if s.SubscriptionCount() != 2 {
+		t.Fatalf("expected SubscriptionCount()=2, got %d", s.SubscriptionCount())
+	}
+
+	// Session-scoped QoS 2 limit = 2
+	if isDup, ok := s.TryAddQoS2Incoming(10, &protocol.PublishPacket{Topic: "t1", Payload: []byte("p1"), PacketID: 10}, 2); isDup || !ok {
+		t.Fatalf("expected (false, true) for pid 10, got (%v, %v)", isDup, ok)
+	}
+	if isDup, ok := s.TryAddQoS2Incoming(20, &protocol.PublishPacket{Topic: "t2", Payload: []byte("p2"), PacketID: 20}, 2); isDup || !ok {
+		t.Fatalf("expected (false, true) for pid 20, got (%v, %v)", isDup, ok)
+	}
+	// Duplicate of existing pid 10 is allowed even at limit
+	if isDup, ok := s.TryAddQoS2Incoming(10, &protocol.PublishPacket{Topic: "t1-dup", PacketID: 10}, 2); !isDup || !ok {
+		t.Fatalf("expected (true, true) for duplicate pid 10 at limit, got (%v, %v)", isDup, ok)
+	}
+	// New pid 30 exceeds limit=2 and must be rejected
+	if isDup, ok := s.TryAddQoS2Incoming(30, &protocol.PublishPacket{Topic: "t3", PacketID: 30}, 2); isDup || ok {
+		t.Fatalf("expected (false, false) for pid 30 beyond limit, got (%v, %v)", isDup, ok)
+	}
+
+	// ExportQoS2Packets + RestoreQoS2Packets roundtrip
+	exported := s.ExportQoS2Packets()
+	if len(exported) != 2 || exported[0].PacketID != 10 || exported[1].PacketID != 20 {
+		t.Fatalf("unexpected ExportQoS2Packets: %+v", exported)
+	}
+	exported[0].Payload[0] = 'X' // ensure deep copy
+
+	s2 := NewSession("qos2-restored", false)
+	s2.RestoreQoS2Packets(exported)
+	p10, ok := s2.ReleaseQoS2Incoming(10)
+	if !ok || p10 == nil || string(p10.Payload) != "X1" {
+		t.Fatalf("unexpected restored pid 10: %+v ok=%v", p10, ok)
+	}
+	// Original session s must be untouched by mutation of exported slice
+	orig10, ok := s.ReleaseQoS2Incoming(10)
+	if !ok || orig10 == nil || string(orig10.Payload) != "p1" {
+		t.Fatalf("original session packet was mutated: %+v", orig10)
+	}
+}
+

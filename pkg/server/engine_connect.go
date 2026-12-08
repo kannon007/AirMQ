@@ -1,13 +1,19 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/kannon007/AirMQ/pkg/cluster"
+	"github.com/kannon007/AirMQ/pkg/hook"
+	"github.com/kannon007/AirMQ/pkg/pipeline"
 	"github.com/kannon007/AirMQ/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/session"
+	"github.com/kannon007/AirMQ/pkg/store"
+	"github.com/kannon007/AirMQ/pkg/trie"
 )
-
 
 func (s *Server) releaseConnMetric(ctx *ConnContext) {
 	if ctx != nil && ctx.connCounted.CompareAndSwap(true, false) {
@@ -15,10 +21,51 @@ func (s *Server) releaseConnMetric(ctx *ConnContext) {
 	}
 }
 
-func (s *Server) publishWill(willPub *protocol.PublishPacket, senderID string) {
+func (s *Server) publishWill(willPub *protocol.PublishPacket, senderID, username, remoteAddr, certCN string, certSANs []string) {
 	if willPub == nil {
 		return
 	}
+	hookCtx := hook.NewClientContext(senderID, username, remoteAddr)
+	hookCtx.ClientCertCN = certCN
+	if len(certSANs) > 0 {
+		hookCtx.ClientCertSANs = append([]string(nil), certSANs...)
+	}
+	if certCN != "" {
+		hookCtx.SetMeta("cert_cn", certCN)
+	}
+	if len(certSANs) > 0 {
+		hookCtx.SetMeta("cert_sans", append([]string(nil), certSANs...))
+	}
+
+	if s.hookMgr != nil && s.hookMgr.HasAuthorizeHooks() {
+		allowed, err := s.hookMgr.FireAuthorize(hookCtx, hook.AuthActionPublish, willPub.Topic)
+		if err != nil || !allowed {
+			return
+		}
+	}
+	if s.hookMgr != nil && s.hookMgr.HasPublishHooks() {
+		drop, err := s.hookMgr.FirePublish(hookCtx, willPub)
+		if err != nil || drop {
+			return
+		}
+	}
+	if s.pipelineRouter != nil && s.pipelineRouter.HasPipelines() {
+		pipeMsg := pipeline.AcquireMessage()
+		pipeMsg.ClientID = senderID
+		pipeMsg.Username = username
+		pipeMsg.Topic = willPub.Topic
+		pipeMsg.Payload = willPub.Payload
+		pipeMsg.QoS = willPub.QoS
+
+		err := s.pipelineRouter.Process(context.Background(), pipeMsg)
+		willPub.Topic = pipeMsg.Topic
+		willPub.Payload = pipeMsg.Payload
+		pipeline.ReleaseMessage(pipeMsg)
+		if err != nil {
+			return
+		}
+	}
+
 	if willPub.Retain {
 		if len(willPub.Payload) == 0 {
 			_ = s.store.DeleteRetained(willPub.Topic)
@@ -67,6 +114,7 @@ func (s *Server) closeClient(ctx *ConnContext, remoteAddr string, err error) {
 	}
 
 	hookCtx := s.newHookClientContext(ctx.ClientID, ctx.Username, remoteAddr, ctx)
+	certCN, certSANs := ctx.GetCertIdentity()
 
 	mu := s.clientLock(ctx.ClientID)
 	mu.Lock()
@@ -98,29 +146,41 @@ func (s *Server) closeClient(ctx *ConnContext, remoteAddr string, err error) {
 
 	// LWT (Last Will and Testament) execution on abnormal disconnect (suppressed during server shutdown)
 	var immediateWill *protocol.PublishPacket
-	if !s.shuttingDown.Load() && !cleanDisc && ctx.WillTopic != "" {
+	ctx.mu.Lock()
+	willTopic := ctx.WillTopic
+	if !s.shuttingDown.Load() && !cleanDisc && willTopic != "" {
+		ctx.WillTopic = "" // Prevent duplicate firing
+	}
+	ctx.mu.Unlock()
+
+	if !s.shuttingDown.Load() && !cleanDisc && willTopic != "" {
 		var willDelay uint32
 		if ctx.WillProperties != nil && ctx.WillProperties.WillDelayInterval != nil {
 			willDelay = *ctx.WillProperties.WillDelayInterval
 		}
 		willPub := &protocol.PublishPacket{
-			Topic:      ctx.WillTopic,
+			Topic:      willTopic,
 			Payload:    append([]byte(nil), ctx.WillMessage...),
 			QoS:        ctx.WillQoS,
 			Retain:     ctx.WillRetain,
 			Properties: ctx.WillProperties.CloneForForward(),
 		}
-		ctx.WillTopic = "" // Prevent duplicate firing
 
 		protoLevel := ctx.GetProtocolLevel()
-		if protoLevel == protocol.V50 && willDelay > 0 && ctx.SessionExpirySeconds > 0 {
-			if ctx.SessionExpirySeconds < willDelay {
-				willDelay = ctx.SessionExpirySeconds
+		sessExpiry := ctx.GetSessionExpiry()
+		if protoLevel == protocol.V50 && willDelay > 0 && sessExpiry > 0 {
+			if sessExpiry < willDelay {
+				willDelay = sessExpiry
 			}
 			clientID := ctx.ClientID
+			username := ctx.Username
 			entry := &willTimerEntry{
-				pkt:      willPub,
-				clientID: clientID,
+				pkt:        willPub,
+				clientID:   clientID,
+				username:   username,
+				remoteAddr: remoteAddr,
+				certCN:     certCN,
+				certSANs:   certSANs,
 			}
 			if oldVal, loaded := s.pendingWills.LoadAndDelete(clientID); loaded {
 				if oldEntry, ok := oldVal.(*willTimerEntry); ok {
@@ -142,7 +202,7 @@ func (s *Server) closeClient(ctx *ConnContext, remoteAddr string, err error) {
 					rem := *willPub.Properties.MessageExpiryInterval - delayCopy
 					willPub.Properties.MessageExpiryInterval = &rem
 				}
-				s.publishWill(willPub, clientID)
+				s.publishWill(willPub, entry.clientID, entry.username, entry.remoteAddr, entry.certCN, entry.certSANs)
 			})
 			s.pendingWills.Store(clientID, entry)
 		} else {
@@ -152,19 +212,22 @@ func (s *Server) closeClient(ctx *ConnContext, remoteAddr string, err error) {
 
 	// MQTT session lifecycle handling on disconnect guarded by generation token
 	var expiredSubs map[string]byte
+	var persistentSubs map[string]byte
 	var cleanupClientID string
 	if ctx.Session != nil {
 		protoLevel := ctx.GetProtocolLevel()
-		willPersist := (protoLevel == protocol.V311 && !ctx.Session.CleanSession) ||
-			(protoLevel == protocol.V50 && ctx.SessionExpirySeconds > 0)
+		sessExpiry := ctx.GetSessionExpiry()
+		willPersist := (protoLevel <= protocol.V311 && !ctx.Session.IsCleanSession()) ||
+			(protoLevel == protocol.V50 && sessExpiry > 0)
 		if willPersist {
-			expiry := ctx.SessionExpirySeconds
-			if protoLevel == protocol.V311 {
+			expiry := sessExpiry
+			if protoLevel <= protocol.V311 {
 				expiry = 0xFFFFFFFF
 			}
 			if ctx.Session.SetDisconnectedIfGen(ctx.SessionGen) {
 				ctx.Session.SetDisconnected(time.Now(), expiry)
 				s.persistSession(ctx.Session)
+				persistentSubs = ctx.Session.GetSubscriptions()
 			}
 		} else {
 			subs := ctx.Session.GetSubscriptions()
@@ -185,13 +248,14 @@ func (s *Server) closeClient(ctx *ConnContext, remoteAddr string, err error) {
 
 	if cleanupClientID != "" {
 		s.cleanupExpiredSessionState(cleanupClientID, expiredSubs)
+	} else if len(persistentSubs) > 0 {
+		s.notifyClusterSharedPresence(persistentSubs)
 	}
 	s.hookMgr.FireDisconnect(hookCtx, err)
 	if immediateWill != nil {
-		s.publishWill(immediateWill, ctx.ClientID)
+		s.publishWill(immediateWill, ctx.ClientID, ctx.Username, remoteAddr, certCN, certSANs)
 	}
 }
-
 
 func (s *Server) writeAndClose(c ClientConn, ctx *ConnContext, data []byte) TransportAction {
 	if ctx != nil {
@@ -210,6 +274,15 @@ func (s *Server) writeAndClose(c ClientConn, ctx *ConnContext, data []byte) Tran
 
 func (s *Server) sendV5DisconnectAndClose(c ClientConn, ctx *ConnContext, reason byte) TransportAction {
 	if ctx != nil && ctx.GetProtocolLevel() == protocol.V50 {
+		if !ctx.IsAuthed() {
+			// [MQTT-3.14.0-1]: Broker MUST NOT send DISCONNECT before CONNACK
+			connack := &protocol.ConnackPacket{
+				ProtocolLevel: protocol.V50,
+				ReasonCode:    reason,
+			}
+			data, _ := connack.Encode()
+			return s.writeAndClose(c, ctx, data)
+		}
 		disc := &protocol.DisconnectPacket{
 			ReasonCode: reason,
 		}
@@ -302,13 +375,6 @@ func (s *Server) handleConnect(c ClientConn, ctx *ConnContext, p *protocol.Conne
 
 	ctx.SetProtocolLevel(p.ProtocolLevel)
 
-	// Rate limiting on incoming connections
-	if s.connLimiter != nil && !s.connLimiter.Allow(c.RemoteAddr().String()) {
-		s.metrics.IncRateLimitDropped("conn")
-		s.metrics.IncConnect("rejected")
-		return ActionClose
-	}
-
 	// Validate Will parameters if WillFlag is set
 	if p.WillFlag {
 		if p.WillQoS > protocol.QoS2 || !protocol.ValidatePublishTopic(p.WillTopic) || s.exceedsMaxTopicLevels(p.WillTopic) {
@@ -329,7 +395,7 @@ func (s *Server) handleConnect(c ClientConn, ctx *ConnContext, p *protocol.Conne
 
 	// Handle empty ClientID
 	if p.ClientID == "" {
-		if p.ProtocolLevel == protocol.V50 || (p.ProtocolLevel == protocol.V311 && p.CleanSession) {
+		if p.ProtocolLevel == protocol.V50 || (p.ProtocolLevel <= protocol.V311 && p.CleanSession) {
 			p.ClientID = fmt.Sprintf("auto-%d-%d", time.Now().UnixNano(), s.clientSeq.Add(1))
 			ctx.AssignedClientID = true
 		} else {
@@ -346,17 +412,19 @@ func (s *Server) handleConnect(c ClientConn, ctx *ConnContext, p *protocol.Conne
 
 	// Will configuration
 	if p.WillFlag {
+		ctx.mu.Lock()
 		ctx.WillTopic = p.WillTopic
 		ctx.WillMessage = p.WillMessage
 		ctx.WillQoS = p.WillQoS
 		ctx.WillRetain = p.WillRetain
 		ctx.WillProperties = p.WillProperties
+		ctx.mu.Unlock()
 	}
 
 	// MQTT 5.0 properties from CONNECT
 	if p.Properties != nil {
 		if p.Properties.SessionExpiryInterval != nil {
-			ctx.SessionExpirySeconds = *p.Properties.SessionExpiryInterval
+			ctx.SetSessionExpiry(*p.Properties.SessionExpiryInterval)
 		}
 		if p.Properties.MaximumPacketSize != nil {
 			ctx.SetMaxPacketSize(*p.Properties.MaximumPacketSize)
@@ -368,10 +436,10 @@ func (s *Server) handleConnect(c ClientConn, ctx *ConnContext, p *protocol.Conne
 			ctx.SetAuthMethod(p.Properties.AuthenticationMethod)
 		}
 	}
-	if p.ProtocolLevel == protocol.V311 && !p.CleanSession {
-		ctx.SessionExpirySeconds = 0xFFFFFFFF
+	if p.ProtocolLevel <= protocol.V311 && !p.CleanSession {
+		ctx.SetSessionExpiry(0xFFFFFFFF)
 	}
-	ctx.InitialSessionExpiry = ctx.SessionExpirySeconds
+	ctx.InitialSessionExpiry = ctx.GetSessionExpiry()
 
 	hookCtx := s.newHookClientContext(p.ClientID, p.Username, c.RemoteAddr().String(), ctx)
 	allowed, code, err := s.hookMgr.FireConnect(hookCtx, p)
@@ -385,6 +453,21 @@ func (s *Server) handleConnect(c ClientConn, ctx *ConnContext, p *protocol.Conne
 		}
 		data, _ := connack.Encode()
 		return s.writeAndClose(c, ctx, data)
+	}
+
+	// LWT ACL authorization at CONNECT time
+	if p.WillFlag && s.hookMgr != nil && s.hookMgr.HasAuthorizeHooks() {
+		willAllowed, willErr := s.hookMgr.FireAuthorize(hookCtx, hook.AuthActionPublish, p.WillTopic)
+		if willErr != nil || !willAllowed {
+			s.metrics.IncConnect("auth_failed")
+			connack := &protocol.ConnackPacket{
+				ProtocolLevel: p.ProtocolLevel,
+				ReturnCode:    protocol.CodeNotAuthorized,
+				ReasonCode:    protocol.ReasonNotAuthorized,
+			}
+			data, _ := connack.Encode()
+			return s.writeAndClose(c, ctx, data)
+		}
 	}
 
 	// MQTT 5.0 Pre-CONNACK Enhanced AUTH challenge-response when AuthHook is registered
@@ -432,19 +515,103 @@ func (s *Server) handleConnect(c ClientConn, ctx *ConnContext, p *protocol.Conne
 	return s.completeConnect(c, ctx, p, nil)
 }
 
+func (s *Server) restoreHandedOffSessionLocked(hp *cluster.SessionHandoffPayload) []string {
+	if hp == nil || hp.Session == nil || hp.Session.ClientID == "" {
+		return nil
+	}
+	ps := hp.Session
+	now := time.Now()
+	sess := session.NewSession(ps.ClientID, ps.CleanSession)
+	sess.IsConnected = false
+	sess.ExpiryInterval = ps.ExpiryInterval
+	if ps.DisconnectedAt > 0 {
+		sess.DisconnectedAt = time.Unix(ps.DisconnectedAt, 0)
+	}
+	var addedTopics []string
+	for topic, psub := range ps.Subscriptions {
+		opt := trie.SubOption{
+			NoLocal:           psub.NoLocal,
+			RetainAsPublished: psub.RetainAsPublished,
+			RetainHandling:    psub.RetainHandling,
+			SubscriptionID:    psub.SubscriptionID,
+		}
+		sess.AddSubscriptionOpt(topic, psub.QoS, opt)
+		s.subscribeLocalRouter(topic, ps.ClientID, psub.QoS, opt)
+		addedTopics = append(addedTopics, topic)
+	}
+	if len(ps.Subscriptions) > 0 {
+		s.activeSubsCount.Add(int64(len(ps.Subscriptions)))
+	}
+	if len(ps.Inflight) > 0 {
+		nowUnix := now.Unix()
+		restored := make([]*session.InflightMessage, 0, len(ps.Inflight))
+		for _, pinf := range ps.Inflight {
+			if pinf.PacketID == 0 {
+				continue
+			}
+			pkt, valid := store.FilterAndDecrementExpiry(&pinf.Message, nowUnix)
+			if !valid || pkt == nil {
+				continue
+			}
+			pkt.PacketID = pinf.PacketID
+			sess.PacketIDs.MarkInUse(pinf.PacketID)
+			restored = append(restored, &session.InflightMessage{
+				PacketID:   pinf.PacketID,
+				Packet:     pkt,
+				Timestamp:  now,
+				LastSentAt: now.UnixNano(),
+				PubrelSent: pinf.State == uint8(session.InflightPubrel),
+				ExpiryTime: expiryTimeFromProps(pkt.Properties, now),
+			})
+		}
+		sess.Inflight.Restore(restored)
+		if cnt := sess.Inflight.Len(); cnt > 0 {
+			s.metrics.SetInflightCount(s.inflightCount.Add(int64(cnt)))
+		}
+	}
+	if len(ps.QoS2Packets) > 0 {
+		sess.RestoreQoS2Packets(ps.QoS2Packets)
+	} else if len(ps.QoS2Inflight) > 0 {
+		sess.RestoreQoS2Inflight(ps.QoS2Inflight)
+	}
+	if len(hp.Offline) > 0 {
+		for _, off := range hp.Offline {
+			if off == nil {
+				continue
+			}
+			recordPendingDeadline(off, now)
+		}
+		sess.PrependPending(hp.Offline)
+	}
+	s.sessionMgr.RestoreSession(sess)
+	return addedTopics
+}
+
 func (s *Server) completeConnect(c ClientConn, ctx *ConnContext, p *protocol.ConnectPacket, authResp *protocol.AuthPacket) TransportAction {
 	s.metrics.IncConnect("success")
 
 	cleanStart := p.CleanStart
-	if p.ProtocolLevel == protocol.V311 {
+	if p.ProtocolLevel <= protocol.V311 {
 		cleanStart = p.CleanSession
 	}
-	willPersist := (p.ProtocolLevel == protocol.V311 && !p.CleanSession) ||
-		(p.ProtocolLevel == protocol.V50 && ctx.SessionExpirySeconds > 0)
+	sessExpiry := ctx.GetSessionExpiry()
+	willPersist := (p.ProtocolLevel <= protocol.V311 && !p.CleanSession) ||
+		(p.ProtocolLevel == protocol.V50 && sessExpiry > 0)
+
+	// Cluster Option A: if CleanStart=false and no local non-expired session exists,
+	// request atomic session handoff from peers before acquiring local session.
+	var handedOff *cluster.SessionHandoffPayload
+	if !cleanStart && s.clusterMesh != nil {
+		localSess, exists := s.sessionMgr.Get(p.ClientID)
+		if !exists || localSess == nil || localSess.IsExpired(time.Now()) {
+			if hp, found := s.clusterMesh.RequestSessionHandoff(p.ClientID, 500*time.Millisecond); found {
+				handedOff = hp
+			}
+		}
+	}
 
 	var oldEntryToClose *clientEntry
-	var staleSubs map[string]byte
-	var staleCleanupID string
+	var handedOffTopics []string
 
 	mu := s.clientLock(p.ClientID)
 	mu.Lock()
@@ -456,19 +623,25 @@ func (s *Server) completeConnect(c ClientConn, ctx *ConnContext, p *protocol.Con
 		}
 	}
 
-	// Clean old router/store state if cleanStart or old session already expired
+	// Clean old router/store state UNDER mu.Lock() BEFORE persisting any new session
 	if oldSess, ok := s.sessionMgr.Get(p.ClientID); ok {
 		if cleanStart || oldSess.IsExpired(time.Now()) {
-			staleSubs = oldSess.GetSubscriptions()
-			staleCleanupID = p.ClientID
+			staleSubs := oldSess.GetSubscriptions()
 			if oldSess.Inflight != nil {
 				if cnt := oldSess.Inflight.Len(); cnt > 0 {
 					s.metrics.SetInflightCount(s.inflightCount.Add(-int64(cnt)))
 				}
 			}
+			s.cleanupExpiredSessionState(p.ClientID, staleSubs)
 		}
 	} else if cleanStart {
-		staleCleanupID = p.ClientID
+		s.cleanupExpiredSessionState(p.ClientID, nil)
+	}
+
+	if handedOff != nil {
+		if cur, exists := s.sessionMgr.Get(p.ClientID); !exists || cur == nil || cur.IsExpired(time.Now()) {
+			handedOffTopics = s.restoreHandedOffSessionLocked(handedOff)
+		}
 	}
 
 	// Evict existing connection with duplicate ClientID safely under per-ClientID mutex
@@ -478,7 +651,7 @@ func (s *Server) completeConnect(c ClientConn, ctx *ConnContext, p *protocol.Con
 		oldEntryToClose = oldEntry
 	}
 
-	sess, sessionPresent := s.sessionMgr.AcquireSession(p.ClientID, cleanStart, willPersist, ctx.SessionExpirySeconds)
+	sess, sessionPresent := s.sessionMgr.AcquireSession(p.ClientID, cleanStart, willPersist, sessExpiry)
 	gen := s.sessionGen.Add(1)
 	sess.SetGeneration(gen)
 
@@ -488,9 +661,7 @@ func (s *Server) completeConnect(c ClientConn, ctx *ConnContext, p *protocol.Con
 	ctx.SetKeepAlive(time.Duration(p.KeepAlive) * time.Second)
 	ctx.Session = sess
 	ctx.SetAuthed(true)
-	if gc, ok := c.(*gnetClientConn); ok {
-		s.unauthedConns.Delete(gc.RawConn())
-	}
+	s.unauthedConns.Delete(c)
 
 	entry := &clientEntry{conn: c, ctx: ctx}
 	ctx.entry = entry
@@ -499,16 +670,21 @@ func (s *Server) completeConnect(c ClientConn, ctx *ConnContext, p *protocol.Con
 	if willPersist {
 		s.persistSession(sess)
 	}
+	resumedSubs := sess.GetSubscriptions()
+	connectNano := ctx.ConnectedAt.UnixNano()
 	mu.Unlock()
 
-	if staleCleanupID != "" {
-		s.cleanupExpiredSessionState(staleCleanupID, staleSubs)
-	}
 	if oldEntryToClose != nil {
 		s.asyncEvictConn(oldEntryToClose)
 	}
 	if s.clusterMesh != nil {
-		_ = s.clusterMesh.BroadcastClientKick(p.ClientID)
+		for _, topic := range handedOffTopics {
+			_ = s.clusterMesh.BroadcastRoute("", topic, 1)
+		}
+		if len(resumedSubs) > 0 {
+			s.notifyClusterSharedPresence(resumedSubs)
+		}
+		_ = s.clusterMesh.BroadcastClientKickAt(p.ClientID, connectNano)
 	}
 
 	// Send CONNACK
@@ -550,16 +726,35 @@ func (s *Server) completeConnect(c ClientConn, ctx *ConnContext, p *protocol.Con
 	data, _ := connack.Encode()
 	_, _ = c.Write(data)
 
-	// Replay inflight and offline messages only when resuming an existing session
+	// Replay inflight and offline messages in strict FIFO order only when resuming an existing session
 	if sessionPresent {
 		now := time.Now()
 		rm := int(ctx.GetClientReceiveMax())
 		maxOutSize := ctx.GetMaxPacketSize()
 		protoLevel := ctx.GetProtocolLevel()
-		sentPubCount := 0
 
+		mu.Lock()
 		if sess.Inflight != nil {
-			for _, inflight := range sess.Inflight.GetPending() {
+			replay, overflow := sess.Inflight.PrepareReconnect(now, rm)
+			if len(overflow) > 0 {
+				s.metrics.SetInflightCount(s.inflightCount.Add(-int64(len(overflow))))
+				for _, pkt := range overflow {
+					if pkt == nil {
+						continue
+					}
+					if pkt.PacketID != 0 {
+						sess.PacketIDs.Release(pkt.PacketID)
+						pkt.PacketID = 0
+					}
+					pkt.Dup = false
+					recordPendingDeadline(pkt, now)
+				}
+				// Prepend overflow ahead of existing pending/offline to preserve strict FIFO order
+				sess.PrependPending(overflow)
+				ctx.hasOfflineOverflow.Store(true)
+			}
+
+			for _, inflight := range replay {
 				if inflight == nil {
 					continue
 				}
@@ -571,10 +766,10 @@ func (s *Server) completeConnect(c ClientConn, ctx *ConnContext, p *protocol.Con
 				}
 				if inflight.PubrelSent {
 					pubrel := &protocol.PubrelPacket{
-						PacketID:   inflight.PacketID,
-						ReasonCode: protocol.ReasonSuccess,
+						ProtocolLevel: protoLevel,
+						PacketID:      inflight.PacketID,
+						ReasonCode:    protocol.ReasonSuccess,
 					}
-					inflight.Retries++
 					if enc, err := pubrel.Encode(); err == nil {
 						_, _ = c.Write(enc)
 					}
@@ -608,30 +803,13 @@ func (s *Server) completeConnect(c ClientConn, ctx *ConnContext, p *protocol.Con
 						}
 						continue
 					}
-					if rm > 0 && sentPubCount >= rm {
-						// Respect client ReceiveMaximum on reconnect by moving excess inflight back to queue
-						if _, acked := s.ackInflight(sess, inflight.PacketID); acked {
-							sess.PacketIDs.Release(inflight.PacketID)
-						}
-						pktCopy.Dup = false
-						pktCopy.PacketID = 0
-						if !sess.CleanSession && s.store != nil {
-							_ = s.store.StoreOffline(p.ClientID, &pktCopy)
-							s.recordOfflineAdd(p.ClientID, 1)
-						} else {
-							sess.EnqueuePending(&pktCopy)
-						}
-						ctx.hasOfflineOverflow.Store(true)
-						continue
-					}
-					inflight.Retries++
-					sentPubCount++
 					_, _ = c.Write(enc)
 				}
 			}
 		}
 
-		s.deliverOfflineForSession(entry, sess)
+		s.deliverOfflineForSessionLocked(entry, sess)
+		mu.Unlock()
 	} else if s.store != nil {
 		_ = s.store.ClearOffline(p.ClientID)
 		s.recordOfflineClear(p.ClientID)
@@ -734,13 +912,19 @@ func (s *Server) handleDisconnect(c ClientConn, ctx *ConnContext, p *protocol.Di
 		if ctx.InitialSessionExpiry == 0 && *p.Properties.SessionExpiryInterval > 0 {
 			return s.sendV5DisconnectAndClose(c, ctx, protocol.ReasonProtocolError)
 		}
-		ctx.SessionExpirySeconds = *p.Properties.SessionExpiryInterval
+		ctx.SetSessionExpiry(*p.Properties.SessionExpiryInterval)
 	}
 	return ActionClose
 }
 
 // EvictLocalClient evicts any local live connection for clientID on cross-node session takeover.
 func (s *Server) EvictLocalClient(clientID string) {
+	s.EvictLocalClientAt(clientID, 0)
+}
+
+// EvictLocalClientAt evicts any local live connection for clientID if its ConnectedAt is not newer
+// than kickTimeNano, ensuring stale out-of-order cluster kicks never kill newer connections.
+func (s *Server) EvictLocalClientAt(clientID string, kickTimeNano int64) {
 	if clientID == "" {
 		return
 	}
@@ -751,6 +935,11 @@ func (s *Server) EvictLocalClient(clientID string) {
 	mu := s.clientLock(clientID)
 	mu.Lock()
 	if entry, ok := s.conns.Load(clientID); ok && entry != nil && entry.ctx != nil {
+		if kickTimeNano > 0 && entry.ctx.ConnectedAt.UnixNano() > kickTimeNano {
+			// Local connection is newer than this kick; ignore stale kick.
+			mu.Unlock()
+			return
+		}
 		entry.ctx.evicted.Store(true)
 		entry.ctx.closing.Store(true)
 		s.conns.CompareAndDelete(clientID, entry)
@@ -783,4 +972,68 @@ func (s *Server) EvictLocalClient(clientID string) {
 	if oldEntry != nil {
 		s.asyncEvictConn(oldEntry)
 	}
+}
+
+// ExportAndDeleteSession atomically exports a persistent session (subscriptions, inflight, QoS2,
+// pending & offline packets) and removes it from this node for cross-node session handoff.
+func (s *Server) ExportAndDeleteSession(clientID string) (*cluster.SessionHandoffPayload, bool) {
+	if clientID == "" {
+		return nil, false
+	}
+
+	var oldEntry *clientEntry
+	var staleSubs map[string]byte
+	var payload *cluster.SessionHandoffPayload
+
+	mu := s.clientLock(clientID)
+	mu.Lock()
+
+	sess, ok := s.sessionMgr.Get(clientID)
+	if !ok || sess == nil || sess.IsCleanSession() || sess.IsExpired(time.Now()) {
+		mu.Unlock()
+		return nil, false
+	}
+
+	if entry, online := s.conns.Load(clientID); online && entry != nil && entry.ctx != nil {
+		entry.ctx.evicted.Store(true)
+		entry.ctx.closing.Store(true)
+		s.conns.CompareAndDelete(clientID, entry)
+		oldEntry = entry
+	}
+	if val, loaded := s.pendingWills.LoadAndDelete(clientID); loaded {
+		if wEntry, ok := val.(*willTimerEntry); ok {
+			wEntry.Cancel()
+		}
+	}
+
+	ps := s.buildPersistedSession(sess)
+	var offline []*protocol.PublishPacket
+	if pending, _ := sess.DequeuePending(0); len(pending) > 0 {
+		offline = append(offline, pending...)
+	}
+	if s.store != nil {
+		if storedOff, err := s.store.FetchOffline(clientID); err == nil && len(storedOff) > 0 {
+			offline = append(offline, storedOff...)
+		}
+		s.recordOfflineClear(clientID)
+	}
+
+	staleSubs = sess.GetSubscriptions()
+	if sess.Inflight != nil {
+		if cnt := sess.Inflight.Len(); cnt > 0 {
+			s.metrics.SetInflightCount(s.inflightCount.Add(-int64(cnt)))
+		}
+	}
+	s.sessionMgr.Delete(clientID)
+	s.cleanupExpiredSessionState(clientID, staleSubs)
+	payload = &cluster.SessionHandoffPayload{
+		Session: ps,
+		Offline: offline,
+	}
+	mu.Unlock()
+
+	if oldEntry != nil {
+		s.asyncEvictConn(oldEntry)
+	}
+	return payload, true
 }

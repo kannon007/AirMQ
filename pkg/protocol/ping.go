@@ -63,7 +63,13 @@ func (p *DisconnectPacket) Encode() ([]byte, error) {
 }
 
 // DecodeDisconnect parses a DISCONNECT packet payload (excluding fixed header).
-func DecodeDisconnect(payload []byte) (*DisconnectPacket, error) {
+func DecodeDisconnect(payload []byte, protoLevel ...byte) (*DisconnectPacket, error) {
+	if len(protoLevel) > 0 && protoLevel[0] <= V311 {
+		if len(payload) > 0 {
+			return nil, ErrProtocolViolation
+		}
+		return &DisconnectPacket{ReasonCode: ReasonNormalDisconnection}, nil
+	}
 	if len(payload) == 0 {
 		return &DisconnectPacket{ReasonCode: ReasonNormalDisconnection}, nil
 	}
@@ -71,7 +77,7 @@ func DecodeDisconnect(payload []byte) (*DisconnectPacket, error) {
 	reasonCode := payload[0]
 	var props *Properties
 	if len(payload) > 1 {
-		p, consumed, err := DecodeProperties(payload[1:])
+		p, consumed, err := DecodePropertiesFor(payload[1:], DISCONNECT)
 		if err != nil {
 			return nil, err
 		}

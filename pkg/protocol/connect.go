@@ -7,8 +7,8 @@ import (
 
 // Common CONNECT validation errors.
 var (
-	ErrInvalidProtocolName = errors.New("invalid protocol name in CONNECT")
-	ErrUnsupportedVersion  = errors.New("unsupported protocol version")
+	// ErrUnsupportedProtocolVersion indicates an unsupported MQTT protocol level for the given protocol name.
+	ErrUnsupportedProtocolVersion = errors.New("unsupported protocol version")
 )
 
 // MQTT 3.1.1 CONNACK Return Codes.
@@ -174,7 +174,7 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 	offset += protoLen
 
 	if protoName != "MQTT" && protoName != "MQIsdp" {
-		return nil, ErrInvalidProtocolName
+		return nil, ErrProtocolViolation
 	}
 
 	if offset >= len(payload) {
@@ -183,8 +183,9 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 	protoLevel := payload[offset]
 	offset++
 
-	if protoLevel != V311 && protoLevel != V50 && protoLevel != 3 {
-		return nil, ErrUnsupportedVersion
+	if (protoName == "MQTT" && protoLevel != V311 && protoLevel != V50) ||
+		(protoName == "MQIsdp" && protoLevel != V31) {
+		return nil, ErrUnsupportedProtocolVersion
 	}
 
 	if offset >= len(payload) {
@@ -210,7 +211,7 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 	if willFlag && willQoS > QoS2 {
 		return nil, ErrProtocolViolation
 	}
-	if (protoLevel == V311 || protoLevel == 3) && !usernameFlag && passwordFlag {
+	if (protoLevel == V311 || protoLevel == V31) && !usernameFlag && passwordFlag {
 		return nil, ErrProtocolViolation
 	}
 
@@ -222,7 +223,7 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 
 	var connectProps *Properties
 	if protoLevel == V50 {
-		props, consumed, err := DecodeProperties(payload[offset:])
+		props, consumed, err := DecodePropertiesFor(payload[offset:], CONNECT)
 		if err != nil {
 			return nil, err
 		}
@@ -256,7 +257,7 @@ func DecodeConnect(payload []byte) (*ConnectPacket, error) {
 	var willMessage []byte
 	if willFlag {
 		if protoLevel == V50 {
-			wProps, consumed, err := DecodeProperties(payload[offset:])
+			wProps, consumed, err := DecodePropertiesFor(payload[offset:], WillProperties)
 			if err != nil {
 				return nil, err
 			}
@@ -467,7 +468,7 @@ func DecodeConnack(payload []byte) (*ConnackPacket, error) {
 	protoLevel := V311
 	if len(payload) > 2 {
 		protoLevel = V50
-		p, consumed, err := DecodeProperties(payload[2:])
+		p, consumed, err := DecodePropertiesFor(payload[2:], CONNACK)
 		if err != nil {
 			return nil, err
 		}

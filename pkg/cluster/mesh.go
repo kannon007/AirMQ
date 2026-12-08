@@ -6,11 +6,13 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/kannon007/AirMQ/pkg/metrics"
 	"github.com/kannon007/AirMQ/pkg/protocol"
+	"github.com/kannon007/AirMQ/pkg/store"
 )
 
 const (
@@ -50,10 +53,29 @@ type ClusterScopedDispatcher interface {
 	DeliverScopedFromCluster(pkt *protocol.PublishPacket, allowedSharedGroups []string)
 }
 
+// SessionHandoffPayload carries a persistent session snapshot and its offline queue
+// during cross-node CleanStart=false session migration.
+type SessionHandoffPayload struct {
+	Session *store.PersistedSession   `json:"session,omitempty"`
+	Offline []*protocol.PublishPacket `json:"offline,omitempty"`
+}
+
 // ClusterServerCallback is an optional extension of LocalDispatcher for cluster-wide
 // session takeover notifications.
 type ClusterServerCallback interface {
 	EvictLocalClient(clientID string)
+}
+
+// ClusterKickTimestampCallback is an optional extension of LocalDispatcher for timestamp-ordered
+// cross-node session eviction so stale kicks never kill newer connections.
+type ClusterKickTimestampCallback interface {
+	EvictLocalClientAt(clientID string, kickTimeNano int64)
+}
+
+// ClusterSessionHandoffCallback is an optional extension of LocalDispatcher for atomic
+// cross-node session export and deletion during CleanStart=false reconnects.
+type ClusterSessionHandoffCallback interface {
+	ExportAndDeleteSession(clientID string) (*SessionHandoffPayload, bool)
 }
 
 // RetainedSnapshotProvider is an optional extension of LocalDispatcher for supplying
@@ -109,8 +131,24 @@ type ClusterMesh struct {
 	router             *ClusterRouter
 	dispatcher         LocalDispatcher
 	metricsReg         atomic.Pointer[metrics.Registry]
+	handoffSeq         atomic.Uint64
+	handoffPending     sync.Map // uint64 -> chan *SessionHandoffPayload
+	lastKickNano       atomic.Int64
 	stopCh             chan struct{}
 	closeOnce          sync.Once
+}
+
+func isValidPeerAddr(addr string) bool {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || len(addr) > maxHandshakeFieldLen {
+		return false
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	return err == nil && port >= 1 && port <= 65535
 }
 
 func NewClusterMesh(nodeID, listenAddr string, dispatcher LocalDispatcher) *ClusterMesh {
@@ -589,10 +627,10 @@ func (m *ClusterMesh) ConnectPeer(peerID, peerAddr string) error {
 	}
 
 	m.peers[remoteNodeID] = link
-	if remoteListenAddr != "" {
+	if isValidPeerAddr(remoteListenAddr) {
 		m.peerAddrs[remoteNodeID] = remoteListenAddr
 		m.knownAddrs[remoteNodeID] = remoteListenAddr
-	} else if peerAddr != "" {
+	} else if isValidPeerAddr(peerAddr) {
 		m.peerAddrs[remoteNodeID] = peerAddr
 		m.knownAddrs[remoteNodeID] = peerAddr
 	}
@@ -661,7 +699,7 @@ func (m *ClusterMesh) handlePeerConn(conn net.Conn, isOutbound bool) {
 			}
 		}
 		m.peers[remoteNodeID] = link
-		if remoteListenAddr != "" {
+		if isValidPeerAddr(remoteListenAddr) {
 			m.peerAddrs[remoteNodeID] = remoteListenAddr
 			m.knownAddrs[remoteNodeID] = remoteListenAddr
 		}
@@ -886,11 +924,57 @@ func (m *ClusterMesh) handleFrame(remoteNodeID string, msgType byte, payload []b
 			m.dispatcher.DeliverFromCluster(pkt.Topic, pkt.QoS, pkt.Payload)
 		}
 	case MsgClientKick:
-		clientID := string(payload)
+		var kickNano int64
+		var clientID string
+		if len(payload) > 8 {
+			kickNano = int64(binary.BigEndian.Uint64(payload[:8]))
+			clientID = string(payload[8:])
+		} else {
+			clientID = string(payload)
+		}
 		if clientID != "" {
-			if cb, ok := m.dispatcher.(ClusterServerCallback); ok {
+			if cb, ok := m.dispatcher.(ClusterKickTimestampCallback); ok && kickNano > 0 {
+				go cb.EvictLocalClientAt(clientID, kickNano)
+			} else if cb, ok := m.dispatcher.(ClusterServerCallback); ok {
 				go cb.EvictLocalClient(clientID)
 			}
+		}
+	case MsgSessionHandoffReq:
+		if len(payload) <= 8 {
+			return
+		}
+		reqID := binary.BigEndian.Uint64(payload[:8])
+		clientID := string(payload[8:])
+		go m.handleSessionHandoffReq(remoteNodeID, reqID, clientID)
+	case MsgSessionHandoffResp:
+		if len(payload) < 9 {
+			return
+		}
+		reqID := binary.BigEndian.Uint64(payload[:8])
+		found := payload[8] != 0
+		var hp *SessionHandoffPayload
+		if found && len(payload) > 9 {
+			var decoded SessionHandoffPayload
+			if err := json.Unmarshal(payload[9:], &decoded); err == nil && decoded.Session != nil {
+				hp = &decoded
+			}
+		}
+		if val, ok := m.handoffPending.Load(reqID); ok {
+			if ch, ok := val.(chan *SessionHandoffPayload); ok {
+				select {
+				case ch <- hp:
+				default:
+				}
+			}
+		}
+	case MsgSharedPresence:
+		if len(payload) < 2 {
+			return
+		}
+		online := payload[0] != 0
+		group := string(payload[1:])
+		if group != "" {
+			m.router.SetNodeSharedGroupOnline(remoteNodeID, group, online)
 		}
 	case MsgRetainedSnapshot:
 		if len(payload) < 2 {
@@ -924,7 +1008,7 @@ func (m *ClusterMesh) handleFrame(remoteNodeID string, msgType byte, payload []b
 	case MsgPeerJoin:
 		// Gossip new peer discovery: [2-byte idLen][id][2-byte addrLen][addr]
 		pID, pAddr, err := decodePeerTuple(payload)
-		if err == nil && pID != "" && pID != m.nodeID && pAddr != "" {
+		if err == nil && pID != "" && pID != m.nodeID && isValidPeerAddr(pAddr) {
 			m.mu.Lock()
 			m.knownAddrs[pID] = pAddr
 			alreadyConnected := (m.peers[pID] != nil)
@@ -947,7 +1031,7 @@ func (m *ClusterMesh) handleFrame(remoteNodeID string, msgType byte, payload []b
 					break
 				}
 				offset += n
-				if pID == "" || pID == m.nodeID || pAddr == "" {
+				if pID == "" || pID == m.nodeID || !isValidPeerAddr(pAddr) {
 					continue
 				}
 
@@ -1209,8 +1293,29 @@ func (m *ClusterMesh) SendRetainedSnapshot(targetNodeID string) error {
 	return flushChunk(chunk)
 }
 
-// BroadcastClientKick notifies all connected peers to evict any live local session for clientID.
+func (m *ClusterMesh) nextKickTimestampNano() int64 {
+	now := time.Now().UnixNano()
+	for {
+		prev := m.lastKickNano.Load()
+		next := now
+		if next <= prev {
+			next = prev + 1
+		}
+		if m.lastKickNano.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
+}
+
+// BroadcastClientKick notifies all connected peers to evict any live local session for clientID
+// carrying a monotonic TimestampNano so stale kicks never kill newer connections.
 func (m *ClusterMesh) BroadcastClientKick(clientID string) error {
+	return m.BroadcastClientKickAt(clientID, m.nextKickTimestampNano())
+}
+
+// BroadcastClientKickAt notifies all connected peers to evict any live local session for clientID
+// older than timestampNano.
+func (m *ClusterMesh) BroadcastClientKickAt(clientID string, timestampNano int64) error {
 	if clientID == "" {
 		return nil
 	}
@@ -1218,15 +1323,125 @@ func (m *ClusterMesh) BroadcastClientKick(clientID string) error {
 	if len(links) == 0 {
 		return nil
 	}
+	if timestampNano <= 0 {
+		timestampNano = m.nextKickTimestampNano()
+	}
 	idBytes := []byte(clientID)
-	frame := make([]byte, 5+len(idBytes))
+	payloadLen := 8 + len(idBytes)
+	frame := make([]byte, 5+payloadLen)
 	frame[0] = MsgClientKick
-	binary.BigEndian.PutUint32(frame[1:5], uint32(len(idBytes)))
-	copy(frame[5:], idBytes)
+	binary.BigEndian.PutUint32(frame[1:5], uint32(payloadLen))
+	binary.BigEndian.PutUint64(frame[5:13], uint64(timestampNano))
+	copy(frame[13:], idBytes)
 	for _, link := range links {
 		_ = link.writeFrame(frame)
 	}
 	return nil
+}
+
+// RequestSessionHandoff queries connected cluster peers for a persistent session belonging to
+// clientID, returning the exported session + offline queue from the owning peer if found.
+func (m *ClusterMesh) RequestSessionHandoff(clientID string, timeout time.Duration) (*SessionHandoffPayload, bool) {
+	if clientID == "" {
+		return nil, false
+	}
+	links := m.snapshotPeers("")
+	if len(links) == 0 {
+		return nil, false
+	}
+	if timeout <= 0 {
+		timeout = 500 * time.Millisecond
+	}
+
+	reqID := m.handoffSeq.Add(1)
+	respCh := make(chan *SessionHandoffPayload, len(links))
+	m.handoffPending.Store(reqID, respCh)
+	defer m.handoffPending.Delete(reqID)
+
+	idBytes := []byte(clientID)
+	payloadLen := 8 + len(idBytes)
+	frame := make([]byte, 5+payloadLen)
+	frame[0] = MsgSessionHandoffReq
+	binary.BigEndian.PutUint32(frame[1:5], uint32(payloadLen))
+	binary.BigEndian.PutUint64(frame[5:13], reqID)
+	copy(frame[13:], idBytes)
+
+	sent := 0
+	for _, link := range links {
+		if err := link.writeFrame(frame); err == nil {
+			sent++
+		}
+	}
+	if sent == 0 {
+		return nil, false
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for received := 0; received < sent; received++ {
+		select {
+		case hp := <-respCh:
+			if hp != nil && hp.Session != nil {
+				return hp, true
+			}
+		case <-timer.C:
+			return nil, false
+		case <-m.stopCh:
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+func (m *ClusterMesh) handleSessionHandoffReq(remoteNodeID string, reqID uint64, clientID string) {
+	link, ok := m.getPeerLink(remoteNodeID)
+	if !ok {
+		return
+	}
+	var rawJSON []byte
+	found := false
+	if cb, ok := m.dispatcher.(ClusterSessionHandoffCallback); ok && clientID != "" {
+		if payload, exists := cb.ExportAndDeleteSession(clientID); exists && payload != nil && payload.Session != nil {
+			if data, err := json.Marshal(payload); err == nil && 9+len(data) <= maxClusterFrameSize {
+				rawJSON = data
+				found = true
+			}
+		}
+	}
+	payloadLen := 9 + len(rawJSON)
+	frame := make([]byte, 5+payloadLen)
+	frame[0] = MsgSessionHandoffResp
+	binary.BigEndian.PutUint32(frame[1:5], uint32(payloadLen))
+	binary.BigEndian.PutUint64(frame[5:13], reqID)
+	if found {
+		frame[13] = 1
+		copy(frame[14:], rawJSON)
+	}
+	_ = link.writeFrame(frame)
+}
+
+// SetLocalSharedGroupOnline updates local shared-group online presence and broadcasts to peers.
+func (m *ClusterMesh) SetLocalSharedGroupOnline(group string, online bool) {
+	if group == "" {
+		return
+	}
+	m.router.SetNodeSharedGroupOnline(m.nodeID, group, online)
+	links := m.snapshotPeers("")
+	if len(links) == 0 {
+		return
+	}
+	gBytes := []byte(group)
+	payloadLen := 1 + len(gBytes)
+	frame := make([]byte, 5+payloadLen)
+	frame[0] = MsgSharedPresence
+	binary.BigEndian.PutUint32(frame[1:5], uint32(payloadLen))
+	if online {
+		frame[5] = 1
+	}
+	copy(frame[6:], gBytes)
+	for _, link := range links {
+		_ = link.writeFrame(frame)
+	}
 }
 
 // ForwardPublish satisfies cluster.ClusterRPC.

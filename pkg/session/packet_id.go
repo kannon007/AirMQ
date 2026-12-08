@@ -99,3 +99,37 @@ func (a *PacketIDAllocator) IsInUse(id uint16) bool {
 	a.mu.Unlock()
 	return inUse
 }
+
+// MarkInUse marks a specific PacketID as allocated, growing the backing bitset up to idx+1
+// (reserving bit 0 on word 0). Returns true if the ID was previously unused, false if it was
+// already in use (or id == 0).
+func (a *PacketIDAllocator) MarkInUse(id uint16) bool {
+	if id == 0 {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	idx := int(id / 64)
+	if oldLen := len(a.words); idx >= oldLen {
+		a.words = append(a.words, make([]uint64, idx+1-oldLen)...)
+		if oldLen == 0 {
+			// ID 0 is reserved by MQTT spec
+			a.words[0] |= 1
+		}
+	}
+	bit := uint64(1) << (id % 64)
+	if a.words[idx]&bit != 0 {
+		return false
+	}
+	a.words[idx] |= bit
+	return true
+}
+
+// Reset clears all allocated PacketIDs and frees the backing bitset.
+func (a *PacketIDAllocator) Reset() {
+	a.mu.Lock()
+	a.words = nil
+	a.lastIdx = 0
+	a.mu.Unlock()
+}

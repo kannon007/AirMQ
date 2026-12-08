@@ -33,21 +33,26 @@ type InflightMessage struct {
 	ExpiryTime time.Time
 }
 
+func clonePublishPacket(p *protocol.PublishPacket) *protocol.PublishPacket {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if p.Payload != nil {
+		cp.Payload = append([]byte(nil), p.Payload...)
+	}
+	if p.Properties != nil {
+		cp.Properties = p.Properties.Clone()
+	}
+	return &cp
+}
+
 func cloneInflightMessage(msg *InflightMessage) *InflightMessage {
 	if msg == nil {
 		return nil
 	}
 	cp := *msg
-	if msg.Packet != nil {
-		pktCopy := *msg.Packet
-		if msg.Packet.Payload != nil {
-			pktCopy.Payload = append([]byte(nil), msg.Packet.Payload...)
-		}
-		if msg.Packet.Properties != nil {
-			pktCopy.Properties = msg.Packet.Properties.Clone()
-		}
-		cp.Packet = &pktCopy
-	}
+	cp.Packet = clonePublishPacket(msg.Packet)
 	return &cp
 }
 
@@ -173,17 +178,55 @@ func (iq *InflightQueue) Len() int {
 	return c
 }
 
-// GetPending returns a snapshot of all unacknowledged inflight messages in order.
+// GetPending returns a deep-copied snapshot of all unacknowledged inflight messages in FIFO order.
 func (iq *InflightQueue) GetPending() []*InflightMessage {
+	return iq.Snapshot()
+}
+
+// PrepareReconnect prepares inflight messages for replay upon client reconnect.
+// Under iq.mu, it updates LastSentAt = now.UnixNano() and increments Retries on up to maxWindow
+// entries (returning deep-copied snapshots in FIFO order). Any entries beyond maxWindow (when
+// maxWindow > 0) are removed from the queue and their cloned PublishPackets are returned in
+// overflow in FIFO order.
+func (iq *InflightQueue) PrepareReconnect(now time.Time, maxWindow int) (replay []*InflightMessage, overflow []*protocol.PublishPacket) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	nowNano := now.UnixNano()
+
 	iq.mu.Lock()
 	defer iq.mu.Unlock()
-	res := make([]*InflightMessage, 0, len(iq.byID))
-	for _, id := range iq.order {
-		if msg, ok := iq.byID[id]; ok {
-			res = append(res, msg)
-		}
+
+	if len(iq.byID) == 0 {
+		return nil, nil
 	}
-	return res
+
+	capHint := len(iq.byID)
+	if maxWindow > 0 && capHint > maxWindow {
+		capHint = maxWindow
+	}
+	replay = make([]*InflightMessage, 0, capHint)
+	keptOrder := make([]uint16, 0, capHint)
+
+	for _, id := range iq.order {
+		msg, ok := iq.byID[id]
+		if !ok || msg == nil {
+			continue
+		}
+		if maxWindow > 0 && len(replay) >= maxWindow {
+			delete(iq.byID, id)
+			if msg.Packet != nil {
+				overflow = append(overflow, clonePublishPacket(msg.Packet))
+			}
+			continue
+		}
+		msg.LastSentAt = nowNano
+		msg.Retries++
+		replay = append(replay, cloneInflightMessage(msg))
+		keptOrder = append(keptOrder, id)
+	}
+	iq.order = keptOrder
+	return replay, overflow
 }
 
 // DueForRetransmit returns copies of all inflight messages whose LastSentAt is older than

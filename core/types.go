@@ -132,10 +132,27 @@ type BridgeStatus = pipeline.BridgeStatus
 // RulePingResult reports the connectivity probe result for a rule or bridge.
 type RulePingResult = pipeline.RulePingResult
 
-// Storage type alias.
+// Transport configuration and listener type aliases.
+
+// TLSConfig configures the MQTT over TLS (and optional mTLS) listener.
+type TLSConfig = server.TLSConfig
+
+// WSConfig configures the MQTT over WebSocket / WSS listener.
+type WSConfig = server.WSConfig
+
+// QUICConfig configures the MQTT over QUIC (UDP) listener.
+type QUICConfig = server.QUICConfig
+
+// TransportListener is the interface implemented by pluggable network transport listeners.
+type TransportListener = server.TransportListener
+
+// Storage type aliases.
 
 // MessageStore defines the persistence interface for retained messages, offline queues, and sessions.
 type MessageStore = store.MessageStore
+
+// FileStoreOptions configures FileStore durability and offline queue limits before WAL recovery runs.
+type FileStoreOptions = store.FileStoreOptions
 
 // MessageHandler is the callback function invoked for in-process subscriptions.
 type MessageHandler func(topic string, payload []byte)

@@ -38,16 +38,17 @@ func (m *MemoryStore) SetMaxOfflinePerClient(limit int) {
 	m.offlineMu.Unlock()
 }
 
-func toStoredMessage(msg *protocol.PublishPacket, nowUnix int64) *StoredMessage {
+func toStoredMessage(msg *protocol.PublishPacket, now time.Time) *StoredMessage {
 	cloned := ClonePublishForStorage(msg)
 	return &StoredMessage{
-		Topic:      cloned.Topic,
-		Payload:    cloned.Payload,
-		QoS:        cloned.QoS,
-		Retain:     cloned.Retain,
-		PacketID:   cloned.PacketID,
-		Properties: cloned.Properties,
-		SavedAt:    nowUnix,
+		Topic:       cloned.Topic,
+		Payload:     cloned.Payload,
+		QoS:         cloned.QoS,
+		Retain:      cloned.Retain,
+		PacketID:    cloned.PacketID,
+		Properties:  cloned.Properties,
+		SavedAt:     now.Unix(),
+		SavedAtNano: now.UnixNano(),
 	}
 }
 
@@ -56,7 +57,7 @@ func (m *MemoryStore) SetRetained(topic string, msg *protocol.PublishPacket) err
 	if msg == nil {
 		return nil
 	}
-	sm := toStoredMessage(msg, time.Now().Unix())
+	sm := toStoredMessage(msg, time.Now())
 	m.retainedMu.Lock()
 	m.retained[topic] = sm
 	m.retainedMu.Unlock()
@@ -123,13 +124,45 @@ func (m *MemoryStore) GetAllRetained() ([]*protocol.PublishPacket, error) {
 	return res, nil
 }
 
+// GetAllRetainedEntries returns all non-expired retained messages along with their SavedAt timestamps.
+func (m *MemoryStore) GetAllRetainedEntries() ([]RetainedEntry, error) {
+	now := time.Now().Unix()
+	m.retainedMu.RLock()
+	res := make([]RetainedEntry, 0, len(m.retained))
+	var expired []string
+	var expiredPtrs []*StoredMessage
+	for topic, sm := range m.retained {
+		if pkt, valid := FilterAndDecrementExpiry(sm, now); valid {
+			res = append(res, RetainedEntry{
+				Packet:  pkt,
+				SavedAt: sm.savedAtTime(),
+			})
+		} else {
+			expired = append(expired, topic)
+			expiredPtrs = append(expiredPtrs, sm)
+		}
+	}
+	m.retainedMu.RUnlock()
+
+	if len(expired) > 0 {
+		m.retainedMu.Lock()
+		for i, topic := range expired {
+			if curr, exists := m.retained[topic]; exists && curr == expiredPtrs[i] {
+				delete(m.retained, topic)
+			}
+		}
+		m.retainedMu.Unlock()
+	}
+	return res, nil
+}
+
 // StoreOffline appends an offline message for clientID, evicting the oldest entries
 // if the per-client queue limit is reached.
 func (m *MemoryStore) StoreOffline(clientID string, msg *protocol.PublishPacket) error {
 	if msg == nil {
 		return nil
 	}
-	sm := toStoredMessage(msg, time.Now().Unix())
+	sm := toStoredMessage(msg, time.Now())
 	m.offlineMu.Lock()
 	q := m.offline[clientID]
 	if m.maxOffline > 0 && len(q) >= m.maxOffline {
@@ -167,9 +200,13 @@ func (m *MemoryStore) FetchOffline(clientID string) ([]*protocol.PublishPacket, 
 
 // FetchOfflineBatch pops up to limit non-expired offline messages for clientID,
 // deleting only the popped entries and reporting whether additional entries remain.
+// When limit <= 0, no messages are popped and hasMore reports whether any messages are queued.
 func (m *MemoryStore) FetchOfflineBatch(clientID string, limit int) ([]*protocol.PublishPacket, bool, error) {
 	if limit <= 0 {
-		return nil, false, nil
+		m.offlineMu.RLock()
+		hasMore := len(m.offline[clientID]) > 0
+		m.offlineMu.RUnlock()
+		return nil, hasMore, nil
 	}
 	now := time.Now().Unix()
 	m.offlineMu.Lock()

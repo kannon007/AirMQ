@@ -37,8 +37,11 @@ const (
 	MsgForwardPubV5     byte = 11 // Cross-node MQTT 5.0 PUBLISH forwarding with properties
 	MsgClientKick       byte = 12 // Cross-node ClientID takeover kick notification
 	MsgRetainedSnapshot byte = 13 // Full retained message snapshot on peer handshake
-	MsgRouteSnapshotCont byte = 14 // Continuation chunk for large route snapshots
-	MsgForwardPubScoped byte = 15 // Cross-node MQTT 5.0 PUBLISH with explicit shared-group delivery scope
+	MsgRouteSnapshotCont  byte = 14 // Continuation chunk for large route snapshots
+	MsgForwardPubScoped   byte = 15 // Cross-node MQTT 5.0 PUBLISH with explicit shared-group delivery scope
+	MsgSessionHandoffReq  byte = 16 // Cross-node persistent session handoff request
+	MsgSessionHandoffResp byte = 17 // Cross-node persistent session handoff response
+	MsgSharedPresence     byte = 18 // Cross-node shared-subscription group online presence update
 )
 
 // NodeInfo contains information about a peer broker in the cluster.

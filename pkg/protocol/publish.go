@@ -29,6 +29,9 @@ func (p *PublishPacket) Type() byte {
 
 // Encode serializes a PUBLISH packet into wire format.
 func (p *PublishPacket) Encode() ([]byte, error) {
+	if p.QoS > QoS2 || (p.QoS > QoS0 && p.PacketID == 0) {
+		return nil, ErrProtocolViolation
+	}
 	topicLen := len(p.Topic)
 	if err := checkFieldLen(topicLen, "topic"); err != nil {
 		return nil, err
@@ -100,7 +103,7 @@ func (p *PublishPacket) Encode() ([]byte, error) {
 // already-encoded QoS 1/2 PUBLISH wire packet (MQTT 3.1.1 and MQTT 5.0).
 // Returns false if wire is not a valid QoS 1/2 PUBLISH frame.
 func PatchPublishPacketID(wire []byte, packetID uint16) bool {
-	if len(wire) < 6 {
+	if packetID == 0 || len(wire) < 6 {
 		return false
 	}
 	if (wire[0] >> 4) != PUBLISH {
@@ -173,7 +176,7 @@ func DecodePublish(flags byte, data []byte, protoLevel ...byte) (*PublishPacket,
 		if offset >= len(data) {
 			return nil, ErrIncompletePacket
 		}
-		p, consumed, err := DecodeProperties(data[offset:])
+		p, consumed, err := DecodePropertiesFor(data[offset:], PUBLISH)
 		if err != nil {
 			return nil, err
 		}
@@ -212,9 +215,10 @@ func DecodePublish(flags byte, data []byte, protoLevel ...byte) (*PublishPacket,
 
 // PubackPacket represents an MQTT PUBACK packet (QoS 1 response).
 type PubackPacket struct {
-	PacketID   uint16
-	ReasonCode byte        // MQTT 5.0 ReasonCode (default 0x00 Success)
-	Properties *Properties // MQTT 5.0 Properties
+	ProtocolLevel byte
+	PacketID      uint16
+	ReasonCode    byte        // MQTT 5.0 ReasonCode (default 0x00 Success)
+	Properties    *Properties // MQTT 5.0 Properties
 }
 
 // Type returns the PUBACK control packet type identifier.
@@ -224,23 +228,24 @@ func (p *PubackPacket) Type() byte {
 
 // Encode serializes a PUBACK packet into wire format.
 func (p *PubackPacket) Encode() ([]byte, error) {
-	return encodeAckPacket(PUBACK, 0x00, p.PacketID, p.ReasonCode, p.Properties)
+	return encodeAckPacket(PUBACK, 0x00, p.ProtocolLevel, p.PacketID, p.ReasonCode, p.Properties)
 }
 
 // DecodePuback parses PUBACK packets.
-func DecodePuback(data []byte) (*PubackPacket, error) {
-	pid, code, props, err := decodeAckPacket(data)
+func DecodePuback(data []byte, protoLevel ...byte) (*PubackPacket, error) {
+	pid, code, props, lvl, err := decodeAckPacket(PUBACK, data, protoLevel...)
 	if err != nil {
 		return nil, err
 	}
-	return &PubackPacket{PacketID: pid, ReasonCode: code, Properties: props}, nil
+	return &PubackPacket{ProtocolLevel: lvl, PacketID: pid, ReasonCode: code, Properties: props}, nil
 }
 
 // PubrecPacket represents PUBREC (QoS 2, part 1).
 type PubrecPacket struct {
-	PacketID   uint16
-	ReasonCode byte
-	Properties *Properties
+	ProtocolLevel byte
+	PacketID      uint16
+	ReasonCode    byte
+	Properties    *Properties
 }
 
 // Type returns the PUBREC control packet type identifier.
@@ -248,23 +253,24 @@ func (p *PubrecPacket) Type() byte { return PUBREC }
 
 // Encode serializes a PUBREC packet into wire format.
 func (p *PubrecPacket) Encode() ([]byte, error) {
-	return encodeAckPacket(PUBREC, 0x00, p.PacketID, p.ReasonCode, p.Properties)
+	return encodeAckPacket(PUBREC, 0x00, p.ProtocolLevel, p.PacketID, p.ReasonCode, p.Properties)
 }
 
 // DecodePubrec parses a PUBREC packet payload (excluding fixed header).
-func DecodePubrec(data []byte) (*PubrecPacket, error) {
-	pid, code, props, err := decodeAckPacket(data)
+func DecodePubrec(data []byte, protoLevel ...byte) (*PubrecPacket, error) {
+	pid, code, props, lvl, err := decodeAckPacket(PUBREC, data, protoLevel...)
 	if err != nil {
 		return nil, err
 	}
-	return &PubrecPacket{PacketID: pid, ReasonCode: code, Properties: props}, nil
+	return &PubrecPacket{ProtocolLevel: lvl, PacketID: pid, ReasonCode: code, Properties: props}, nil
 }
 
 // PubrelPacket represents PUBREL (QoS 2, part 2).
 type PubrelPacket struct {
-	PacketID   uint16
-	ReasonCode byte
-	Properties *Properties
+	ProtocolLevel byte
+	PacketID      uint16
+	ReasonCode    byte
+	Properties    *Properties
 }
 
 // Type returns the PUBREL control packet type identifier.
@@ -272,23 +278,24 @@ func (p *PubrelPacket) Type() byte { return PUBREL }
 
 // Encode serializes a PUBREL packet into wire format.
 func (p *PubrelPacket) Encode() ([]byte, error) {
-	return encodeAckPacket(PUBREL, 0x02, p.PacketID, p.ReasonCode, p.Properties) // Bit 1 reserved
+	return encodeAckPacket(PUBREL, 0x02, p.ProtocolLevel, p.PacketID, p.ReasonCode, p.Properties) // Bit 1 reserved
 }
 
 // DecodePubrel parses a PUBREL packet payload (excluding fixed header).
-func DecodePubrel(data []byte) (*PubrelPacket, error) {
-	pid, code, props, err := decodeAckPacket(data)
+func DecodePubrel(data []byte, protoLevel ...byte) (*PubrelPacket, error) {
+	pid, code, props, lvl, err := decodeAckPacket(PUBREL, data, protoLevel...)
 	if err != nil {
 		return nil, err
 	}
-	return &PubrelPacket{PacketID: pid, ReasonCode: code, Properties: props}, nil
+	return &PubrelPacket{ProtocolLevel: lvl, PacketID: pid, ReasonCode: code, Properties: props}, nil
 }
 
 // PubcompPacket represents PUBCOMP (QoS 2, part 3).
 type PubcompPacket struct {
-	PacketID   uint16
-	ReasonCode byte
-	Properties *Properties
+	ProtocolLevel byte
+	PacketID      uint16
+	ReasonCode    byte
+	Properties    *Properties
 }
 
 // Type returns the PUBCOMP control packet type identifier.
@@ -296,21 +303,21 @@ func (p *PubcompPacket) Type() byte { return PUBCOMP }
 
 // Encode serializes a PUBCOMP packet into wire format.
 func (p *PubcompPacket) Encode() ([]byte, error) {
-	return encodeAckPacket(PUBCOMP, 0x00, p.PacketID, p.ReasonCode, p.Properties)
+	return encodeAckPacket(PUBCOMP, 0x00, p.ProtocolLevel, p.PacketID, p.ReasonCode, p.Properties)
 }
 
 // DecodePubcomp parses a PUBCOMP packet payload (excluding fixed header).
-func DecodePubcomp(data []byte) (*PubcompPacket, error) {
-	pid, code, props, err := decodeAckPacket(data)
+func DecodePubcomp(data []byte, protoLevel ...byte) (*PubcompPacket, error) {
+	pid, code, props, lvl, err := decodeAckPacket(PUBCOMP, data, protoLevel...)
 	if err != nil {
 		return nil, err
 	}
-	return &PubcompPacket{PacketID: pid, ReasonCode: code, Properties: props}, nil
+	return &PubcompPacket{ProtocolLevel: lvl, PacketID: pid, ReasonCode: code, Properties: props}, nil
 }
 
 // Helper to encode PUBACK/PUBREC/PUBREL/PUBCOMP packets.
-func encodeAckPacket(pktType, flags byte, packetID uint16, reasonCode byte, props *Properties) ([]byte, error) {
-	if reasonCode == 0 && (props == nil || props.IsEmpty()) {
+func encodeAckPacket(pktType, flags, protoLevel byte, packetID uint16, reasonCode byte, props *Properties) ([]byte, error) {
+	if protoLevel == V311 || protoLevel == V31 || (reasonCode == 0 && (props == nil || props.IsEmpty())) {
 		// Standard 4-byte 3.1.1 format
 		buf := make([]byte, 4)
 		buf[0] = (pktType << 4) | flags
@@ -347,30 +354,37 @@ func encodeAckPacket(pktType, flags byte, packetID uint16, reasonCode byte, prop
 }
 
 // Helper to decode PUBACK/PUBREC/PUBREL/PUBCOMP packets.
-func decodeAckPacket(data []byte) (uint16, byte, *Properties, error) {
+func decodeAckPacket(pktType byte, data []byte, protoLevel ...byte) (uint16, byte, *Properties, byte, error) {
 	if len(data) < 2 {
-		return 0, 0, nil, ErrIncompletePacket
+		return 0, 0, nil, 0, ErrIncompletePacket
+	}
+	var lvl byte
+	if len(protoLevel) > 0 {
+		lvl = protoLevel[0]
+	}
+	if (lvl == V311 || lvl == V31) && len(data) != 2 {
+		return 0, 0, nil, lvl, ErrProtocolViolation
 	}
 	packetID := binary.BigEndian.Uint16(data[:2])
 	if packetID == 0 {
-		return 0, 0, nil, ErrProtocolViolation
+		return 0, 0, nil, lvl, ErrProtocolViolation
 	}
 	if len(data) == 2 {
-		return packetID, ReasonSuccess, nil, nil
+		return packetID, ReasonSuccess, nil, lvl, nil
 	}
 
 	reasonCode := data[2]
 	var props *Properties
 	if len(data) > 3 {
-		p, consumed, err := DecodeProperties(data[3:])
+		p, consumed, err := DecodePropertiesFor(data[3:], pktType)
 		if err != nil {
-			return packetID, reasonCode, nil, err
+			return packetID, reasonCode, nil, lvl, err
 		}
 		if 3+consumed != len(data) {
-			return 0, 0, nil, ErrProtocolViolation
+			return 0, 0, nil, lvl, ErrProtocolViolation
 		}
 		props = p
 	}
 
-	return packetID, reasonCode, props, nil
+	return packetID, reasonCode, props, lvl, nil
 }

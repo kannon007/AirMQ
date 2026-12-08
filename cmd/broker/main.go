@@ -20,7 +20,6 @@ import (
 	"github.com/kannon007/AirMQ/core"
 	"github.com/kannon007/AirMQ/pkg/hook"
 	"github.com/kannon007/AirMQ/pkg/plugin/auth_http"
-	"github.com/kannon007/AirMQ/pkg/server"
 	"github.com/kannon007/AirMQ/pkg/store"
 )
 
@@ -701,8 +700,6 @@ func loadClusterTLSConfig(certFile, keyFile, caFile string) (serverTLS, clientTL
 }
 
 func main() {
-	server.BuildVersion = Version
-
 	cfg, err := loadBrokerConfig(os.Args[1:], os.Getenv, os.Stderr)
 	if err != nil {
 		if err == flag.ErrHelp {
@@ -738,7 +735,10 @@ func main() {
 	switch strings.ToLower(cfg.StoreType) {
 	case "file":
 		slog.Info("Initializing binary FileStore storage", "dir", cfg.DataDir, "sync_writes", cfg.SyncWrites, "max_offline", cfg.MaxOffline)
-		fsStore, err := store.NewFileStore(cfg.DataDir)
+		fsStore, err := store.NewFileStoreWithOptions(cfg.DataDir, store.FileStoreOptions{
+			SyncWrites:          cfg.SyncWrites,
+			MaxOfflinePerClient: cfg.MaxOffline,
+		})
 		if err != nil {
 			slog.Error("Failed to initialize FileStore", "error", err)
 			os.Exit(1)
@@ -830,7 +830,7 @@ func main() {
 
 	if cfg.TLSAddr != "" && cfg.TLSCert != "" && cfg.TLSKey != "" {
 		slog.Info("Enabling MQTT over TLS listener", "addr", cfg.TLSAddr, "mtls", cfg.TLSVerifyClient)
-		brokerOpts = append(brokerOpts, core.WithTLS(server.TLSConfig{
+		brokerOpts = append(brokerOpts, core.WithTLS(core.TLSConfig{
 			Addr:              cfg.TLSAddr,
 			CertFile:          cfg.TLSCert,
 			KeyFile:           cfg.TLSKey,
@@ -851,7 +851,7 @@ func main() {
 
 	if cfg.QUICEnable {
 		slog.Info("Enabling MQTT over QUIC listener", "addr", cfg.QUICAddr)
-		brokerOpts = append(brokerOpts, core.WithQUIC(server.QUICConfig{
+		brokerOpts = append(brokerOpts, core.WithQUIC(core.QUICConfig{
 			Addr:     cfg.QUICAddr,
 			CertFile: cfg.QUICCert,
 			KeyFile:  cfg.QUICKey,

@@ -392,3 +392,70 @@ func TestStaticAuthHook_PasswordsACLAndReload(t *testing.T) {
 		t.Fatalf("reloaded wildcard rule should allow")
 	}
 }
+
+func TestClientContext_LazyMetaAllocation(t *testing.T) {
+	ctx := NewClientContext("c1", "u1", "127.0.0.1:5000")
+	if ctx.Attrs != nil {
+		t.Fatalf("expected Attrs to be nil until SetMeta is called")
+	}
+	if _, ok := ctx.GetMeta("k"); ok {
+		t.Fatalf("expected GetMeta on nil Attrs to return false")
+	}
+
+	ctx.SetMeta("role", "device")
+	v, ok := ctx.GetMeta("role")
+	if !ok || v != "device" {
+		t.Fatalf("expected GetMeta(role)=device, got %v (%v)", v, ok)
+	}
+}
+
+func TestStaticAuthHook_HasActiveACLAndManagerFastPath(t *testing.T) {
+	// DefaultAllow=true with 0 rules must report HasActiveACL()==false and NOT trigger HasAuthorizeHooks()
+	h := NewStaticAuthHook(StaticAuthConfig{
+		AllowAnonymous: true,
+		DefaultAllow:   true,
+	})
+	if h.HasActiveACL() {
+		t.Fatal("expected HasActiveACL() to be false when DefaultAllow=true and len(Rules)==0")
+	}
+
+	mgr := NewManager()
+	mgr.Register(h)
+	if mgr.HasAuthorizeHooks() {
+		t.Fatal("expected Manager.HasAuthorizeHooks() to be false when only inactive StaticAuthHook is registered")
+	}
+
+	// Reload with DefaultAllow=false and 0 rules -> active ACL (deny all)
+	h.Reload(StaticAuthConfig{
+		AllowAnonymous: true,
+		DefaultAllow:   false,
+	})
+	if !h.HasActiveACL() {
+		t.Fatal("expected HasActiveACL() to be true when DefaultAllow=false")
+	}
+	if !mgr.HasAuthorizeHooks() {
+		t.Fatal("expected Manager.HasAuthorizeHooks() to become true after Reload")
+	}
+	if allow, err := mgr.FireAuthorize(NewClientContext("c1", "", "127.0.0.1:1"), AuthActionPublish, "a/b"); allow || err != nil {
+		t.Fatalf("expected deny when DefaultAllow=false and 0 rules, got allow=%v err=%v", allow, err)
+	}
+
+	// Reload with DefaultAllow=true and 1 rule -> active ACL
+	h.Reload(StaticAuthConfig{
+		AllowAnonymous: true,
+		DefaultAllow:   true,
+		Rules:          []StaticACLRule{{Action: "publish", Topic: "secret/#", Allow: false}},
+	})
+	if !h.HasActiveACL() || !mgr.HasAuthorizeHooks() {
+		t.Fatal("expected HasActiveACL() and HasAuthorizeHooks() to be true when rules exist")
+	}
+
+	// Reload back to DefaultAllow=true and 0 rules -> inactive again
+	h.Reload(StaticAuthConfig{
+		AllowAnonymous: true,
+		DefaultAllow:   true,
+	})
+	if h.HasActiveACL() || mgr.HasAuthorizeHooks() {
+		t.Fatal("expected HasActiveACL() and HasAuthorizeHooks() to return false after clearing rules")
+	}
+}

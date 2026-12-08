@@ -170,19 +170,6 @@ func allocFreeAddr() string {
 	return addr
 }
 
-func waitForBroker(addr string) {
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if err == nil {
-			_ = c.Close()
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	log.Fatalf("Timed out waiting for broker at %s", addr)
-}
-
 func main() {
 	// Mode A: Built-in pure-Go (CGO_ENABLED=0) Kafka Wire streaming pipeline against local mock Kafka TCP listener
 	mockKafkaAddr, produceBatches, closeMockKafka := startLocalMockKafka()
@@ -213,7 +200,12 @@ func main() {
 		log.Printf("MQTT Broker (Mode A: pure-Go Kafka Wire pipeline -> %s) listening on %s", mockKafkaAddr, addrA)
 		_ = brokerWithPipeline.Start()
 	}()
-	waitForBroker(addrA)
+	readyCtxA, readyCancelA := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := brokerWithPipeline.WaitReady(readyCtxA); err != nil {
+		readyCancelA()
+		log.Fatalf("Broker A failed to become ready: %v", err)
+	}
+	readyCancelA()
 
 	for i := 1; i <= 5; i++ {
 		payload := []byte(`{"device":"dev-001","temp":26.4}`)
@@ -265,7 +257,12 @@ func main() {
 		log.Printf("MQTT Broker (Mode B: in-process custom Kafka forwarder) listening on %s", addrB)
 		_ = brokerCustom.Start()
 	}()
-	waitForBroker(addrB)
+	readyCtxB, readyCancelB := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := brokerCustom.WaitReady(readyCtxB); err != nil {
+		readyCancelB()
+		log.Fatalf("Broker B failed to become ready: %v", err)
+	}
+	readyCancelB()
 
 	if err := brokerCustom.Publish("telemetry/devices/dev-001/temperature", []byte(`{"temp":28.5,"hum":65}`), 0, false); err != nil {
 		log.Fatalf("Publish failed: %v", err)

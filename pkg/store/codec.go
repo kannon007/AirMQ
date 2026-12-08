@@ -8,6 +8,10 @@ import (
 	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
+// MaxStoreFrameBytes caps the maximum size of any single binary store frame (16 MiB)
+// to bound memory allocation during WAL, snapshot, and segment decoding.
+const MaxStoreFrameBytes = 16 * 1024 * 1024
+
 // ErrCorruptRecord indicates a truncated, malformed, or checksum-mismatched binary store record.
 var ErrCorruptRecord = errors.New("store: corrupt binary record")
 
@@ -97,6 +101,23 @@ func (r *binReader) remaining() int {
 	return len(r.data) - r.pos
 }
 
+// readCount reads a uint32 element count and validates in uint64 arithmetic that
+// cnt * minElemBytes <= remaining bytes, preventing OOM panics from corrupt counts.
+func (r *binReader) readCount(minElemBytes int) (int, bool) {
+	cnt, err := r.readUint32()
+	if err != nil {
+		return 0, false
+	}
+	if minElemBytes <= 0 {
+		minElemBytes = 1
+	}
+	rem := r.remaining()
+	if rem < 0 || uint64(cnt)*uint64(minElemBytes) > uint64(rem) {
+		return 0, false
+	}
+	return int(cnt), true
+}
+
 func (r *binReader) readByte() (byte, error) {
 	if r.remaining() < 1 {
 		return 0, ErrCorruptRecord
@@ -148,7 +169,7 @@ func (r *binReader) readString() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if int(n) < 0 || r.remaining() < int(n) {
+	if uint64(n) > uint64(r.remaining()) {
 		return "", ErrCorruptRecord
 	}
 	s := string(r.data[r.pos : r.pos+int(n)])
@@ -164,10 +185,10 @@ func (r *binReader) readBytes() ([]byte, error) {
 	if n == 0xFFFFFFFF {
 		return nil, nil
 	}
-	if int(n) < 0 || r.remaining() < int(n) {
+	if uint64(n) > uint64(r.remaining()) {
 		return nil, ErrCorruptRecord
 	}
-	b := make([]byte, n)
+	b := make([]byte, int(n))
 	copy(b, r.data[r.pos:r.pos+int(n)])
 	r.pos += int(n)
 	return b, nil
@@ -421,8 +442,8 @@ func (r *binReader) readProperties() (*protocol.Properties, error) {
 		p.SubscriptionIdentifier = &iv
 	}
 	if mask&propBitSubIDs != 0 {
-		cnt, err := r.readUint32()
-		if err != nil || int(cnt) < 0 || r.remaining() < int(cnt)*4 {
+		cnt, ok := r.readCount(4)
+		if !ok {
 			return nil, ErrCorruptRecord
 		}
 		ids := make([]int, cnt)
@@ -548,8 +569,8 @@ func (r *binReader) readProperties() (*protocol.Properties, error) {
 		p.RetainAvailable = &v
 	}
 	if mask&propBitUserProps != 0 {
-		cnt, err := r.readUint32()
-		if err != nil || int(cnt) < 0 {
+		cnt, ok := r.readCount(8)
+		if !ok {
 			return nil, ErrCorruptRecord
 		}
 		ups := make([]protocol.UserPropertyEntry, cnt)
@@ -604,6 +625,7 @@ func (w *binWriter) writeStoredMessage(sm *StoredMessage) {
 	w.writeBool(sm.Retain)
 	w.writeUint16(sm.PacketID)
 	w.writeInt64(sm.SavedAt)
+	w.writeInt64(sm.SavedAtNano)
 	w.writeProperties(sm.Properties)
 }
 
@@ -632,18 +654,91 @@ func (r *binReader) readStoredMessage() (*StoredMessage, error) {
 	if err != nil {
 		return nil, err
 	}
+	savedAtNano, err := r.readInt64()
+	if err != nil {
+		return nil, err
+	}
 	props, err := r.readProperties()
 	if err != nil {
 		return nil, err
 	}
 	return &StoredMessage{
-		Topic:      topic,
-		Payload:    payload,
-		QoS:        qos,
-		Retain:     retain,
-		PacketID:   pid,
-		Properties: props,
-		SavedAt:    savedAt,
+		Topic:       topic,
+		Payload:     payload,
+		QoS:         qos,
+		Retain:      retain,
+		PacketID:    pid,
+		Properties:  props,
+		SavedAt:     savedAt,
+		SavedAtNano: savedAtNano,
+	}, nil
+}
+
+func (w *binWriter) writePublishPacket(pkt *protocol.PublishPacket) {
+	if pkt == nil {
+		w.writeByte(0)
+		return
+	}
+	w.writeByte(1)
+	w.writeByte(pkt.ProtocolLevel)
+	w.writeBool(pkt.Dup)
+	w.writeByte(pkt.QoS)
+	w.writeBool(pkt.Retain)
+	w.writeString(pkt.Topic)
+	w.writeUint16(pkt.PacketID)
+	w.writeBytes(pkt.Payload)
+	w.writeProperties(pkt.Properties)
+}
+
+func (r *binReader) readPublishPacket() (*protocol.PublishPacket, error) {
+	present, err := r.readByte()
+	if err != nil {
+		return nil, err
+	}
+	if present == 0 {
+		return nil, nil
+	}
+	level, err := r.readByte()
+	if err != nil {
+		return nil, err
+	}
+	dup, err := r.readBool()
+	if err != nil {
+		return nil, err
+	}
+	qos, err := r.readByte()
+	if err != nil {
+		return nil, err
+	}
+	retain, err := r.readBool()
+	if err != nil {
+		return nil, err
+	}
+	topic, err := r.readString()
+	if err != nil {
+		return nil, err
+	}
+	pid, err := r.readUint16()
+	if err != nil {
+		return nil, err
+	}
+	payload, err := r.readBytes()
+	if err != nil {
+		return nil, err
+	}
+	props, err := r.readProperties()
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.PublishPacket{
+		ProtocolLevel: level,
+		Dup:           dup,
+		QoS:           qos,
+		Retain:        retain,
+		Topic:         topic,
+		PacketID:      pid,
+		Payload:       payload,
+		Properties:    props,
 	}, nil
 }
 
@@ -675,6 +770,11 @@ func (w *binWriter) writePersistedSession(sess *PersistedSession) {
 	for _, pid := range sess.QoS2Inflight {
 		w.writeUint16(pid)
 	}
+
+	w.writeUint32(uint32(len(sess.QoS2Packets)))
+	for _, pkt := range sess.QoS2Packets {
+		w.writePublishPacket(pkt)
+	}
 }
 
 func (r *binReader) readPersistedSession() (*PersistedSession, error) {
@@ -695,14 +795,14 @@ func (r *binReader) readPersistedSession() (*PersistedSession, error) {
 		return nil, err
 	}
 
-	subCnt, err := r.readUint32()
-	if err != nil {
-		return nil, err
+	subCnt, ok := r.readCount(12)
+	if !ok {
+		return nil, ErrCorruptRecord
 	}
 	var subs map[string]PersistedSub
 	if subCnt > 0 {
 		subs = make(map[string]PersistedSub, subCnt)
-		for i := uint32(0); i < subCnt; i++ {
+		for i := 0; i < subCnt; i++ {
 			topic, err := r.readString()
 			if err != nil {
 				return nil, err
@@ -737,14 +837,14 @@ func (r *binReader) readPersistedSession() (*PersistedSession, error) {
 		}
 	}
 
-	infCnt, err := r.readUint32()
-	if err != nil {
-		return nil, err
+	infCnt, ok := r.readCount(32)
+	if !ok {
+		return nil, ErrCorruptRecord
 	}
 	var inflight []PersistedInflight
 	if infCnt > 0 {
 		inflight = make([]PersistedInflight, infCnt)
-		for i := uint32(0); i < infCnt; i++ {
+		for i := 0; i < infCnt; i++ {
 			pid, err := r.readUint16()
 			if err != nil {
 				return nil, err
@@ -765,15 +865,12 @@ func (r *binReader) readPersistedSession() (*PersistedSession, error) {
 		}
 	}
 
-	q2Cnt, err := r.readUint32()
-	if err != nil {
-		return nil, err
+	q2Cnt, ok := r.readCount(2)
+	if !ok {
+		return nil, ErrCorruptRecord
 	}
 	var qos2 []uint16
 	if q2Cnt > 0 {
-		if r.remaining() < int(q2Cnt)*2 {
-			return nil, ErrCorruptRecord
-		}
 		qos2 = make([]uint16, q2Cnt)
 		for i := range qos2 {
 			pid, err := r.readUint16()
@@ -781,6 +878,22 @@ func (r *binReader) readPersistedSession() (*PersistedSession, error) {
 				return nil, err
 			}
 			qos2[i] = pid
+		}
+	}
+
+	q2PktCnt, ok := r.readCount(1)
+	if !ok {
+		return nil, ErrCorruptRecord
+	}
+	var qos2Pkts []*protocol.PublishPacket
+	if q2PktCnt > 0 {
+		qos2Pkts = make([]*protocol.PublishPacket, q2PktCnt)
+		for i := range qos2Pkts {
+			pkt, err := r.readPublishPacket()
+			if err != nil {
+				return nil, err
+			}
+			qos2Pkts[i] = pkt
 		}
 	}
 
@@ -792,6 +905,7 @@ func (r *binReader) readPersistedSession() (*PersistedSession, error) {
 		Subscriptions:  subs,
 		Inflight:       inflight,
 		QoS2Inflight:   qos2,
+		QoS2Packets:    qos2Pkts,
 	}, nil
 }
 

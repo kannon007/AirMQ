@@ -19,8 +19,9 @@ import (
 func TestServer_PrometheusMetricsEndpoint(t *testing.T) {
 	s := NewServer(Config{}, nil, nil, nil)
 	wsSrv, err := s.StartWS(WSConfig{
-		Addr: "127.0.0.1:0",
-		Path: "/mqtt",
+		Addr:          "127.0.0.1:0",
+		Path:          "/mqtt",
+		ExposeMetrics: true,
 	})
 	if err != nil {
 		t.Fatalf("failed to start WS: %v", err)

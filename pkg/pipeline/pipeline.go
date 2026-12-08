@@ -676,9 +676,9 @@ func (p *Pipeline) processOneBatch(workerID int, batchBuf *[]*Record) bool {
 			if !cand.spool.HasPending() {
 				continue
 			}
-			spoolBatch, err := cand.spool.ReadBatch(p.cfg.BatchSize)
+			spoolBatch, ack, err := cand.spool.PeekBatch(p.cfg.BatchSize)
 			if err == nil && len(spoolBatch) > 0 {
-				return p.dispatchBatch(spoolBatch, true)
+				return p.dispatchSpoolBatch(cand.spool, spoolBatch, ack)
 			}
 		}
 	}
@@ -739,6 +739,134 @@ func (p *Pipeline) dispatchBatch(records []*Record, fromSpool bool) bool {
 		}
 	}
 	return allOK
+}
+
+// dispatchSpoolBatch delivers a peeked spool batch using two-phase commit:
+// segments and read offsets only advance after downstream sink.SendBatch succeeds.
+func (p *Pipeline) dispatchSpoolBatch(srcSpool *DiskSpooler, records []*Record, ack SpoolBatchAck) bool {
+	if len(records) == 0 {
+		_ = srcSpool.CommitBatch(ack)
+		return true
+	}
+
+	firstBridge := records[0].BridgeID
+	uniform := true
+	for i := 1; i < len(records); i++ {
+		if records[i].BridgeID != firstBridge {
+			uniform = false
+			break
+		}
+	}
+
+	if !uniform {
+		// Mixed-bridge spool batch: commit source batch after per-bridge dispatch re-spools any failures.
+		ok := p.dispatchBatch(records, true)
+		_ = srcSpool.CommitBatch(ack)
+		return ok
+	}
+
+	mb, sink, breaker, spool := p.resolveBridgeTarget(firstBridge)
+	if sink == nil {
+		p.recordDroppedRecords(mb, records)
+		_ = srcSpool.CommitBatch(ack)
+		for _, r := range records {
+			ReleaseRecord(r)
+		}
+		return false
+	}
+	if spool == nil {
+		spool = srcSpool
+	}
+
+	if breaker != nil && !breaker.Allow() {
+		srcSpool.AbortBatch(ack)
+		for _, r := range records {
+			ReleaseRecord(r)
+		}
+		return false
+	}
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	var failed []*Record
+	var sendErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				sendErr = fmt.Errorf("sink panic for bridge %q: %v", firstBridge, r)
+			}
+		}()
+		failed, sendErr = sink.SendBatch(ctx, records)
+	}()
+	cancel()
+	elapsedMs := time.Since(start).Milliseconds()
+
+	if sendErr != nil {
+		if breaker != nil {
+			breaker.RecordFailure()
+		}
+		if len(failed) == 0 || len(failed) >= len(records) {
+			// Full failure: leave records untouched in spool without re-appending.
+			srcSpool.AbortBatch(ack)
+			for _, r := range records {
+				ReleaseRecord(r)
+			}
+			return false
+		}
+
+		// Partial success: commit peeked batch, re-spool only failed records, and account succeeded ones.
+		p.spoolOrDropRecords(spool, mb, failed, true)
+		_ = srcSpool.CommitBatch(ack)
+
+		failedSet := make(map[*Record]struct{}, len(failed))
+		for _, f := range failed {
+			failedSet[f] = struct{}{}
+		}
+		var succeeded uint64
+		for _, r := range records {
+			if _, isFailed := failedSet[r]; !isFailed {
+				succeeded++
+				if p.ruleEngine != nil && r.RuleID != "" {
+					p.ruleEngine.RecordDelivered(r.RuleID, 1)
+				}
+			}
+		}
+		if succeeded > 0 {
+			if mb != nil && mb.metrics != nil {
+				mb.metrics.delivered.Add(succeeded)
+				mb.metrics.latencyMs.Store(elapsedMs)
+			}
+			p.stats.DrainedTotal.Add(succeeded)
+		}
+
+		for _, r := range records {
+			ReleaseRecord(r)
+		}
+		return false
+	}
+
+	// Delivery succeeded: commit spool cursor/segment deletion AFTER SendBatch succeeded.
+	_ = srcSpool.CommitBatch(ack)
+	if breaker != nil {
+		breaker.RecordSuccess()
+	}
+	n := uint64(len(records))
+	if mb != nil && mb.metrics != nil {
+		mb.metrics.delivered.Add(n)
+		mb.metrics.latencyMs.Store(elapsedMs)
+	}
+	p.stats.DrainedTotal.Add(n)
+	if p.ruleEngine != nil {
+		for _, r := range records {
+			if r.RuleID != "" {
+				p.ruleEngine.RecordDelivered(r.RuleID, 1)
+			}
+		}
+	}
+	for _, r := range records {
+		ReleaseRecord(r)
+	}
+	return true
 }
 
 func (p *Pipeline) recordDroppedRecords(mb *managedBridge, records []*Record) {

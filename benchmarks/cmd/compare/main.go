@@ -21,20 +21,43 @@ import (
 )
 
 type benchResult struct {
-	Name          string
-	BaseRSSMB     float64
-	IdleRSSMB     float64
-	IdleDeltaMB   float64
-	IdleKBPerConn float64
-	QoS0B1MsgS    float64
-	QoS0B32MsgS   float64
-	FanoutMsgS    float64
-	FanoutP50Ms   float64
-	FanoutP99Ms   float64
-	FanoutP999Ms  float64
-	QoS1MsgS      float64
-	QoS1P50Ms     float64
-	QoS1P99Ms     float64
+	Name              string
+	BaseRSSMB         float64
+	IdleRSSMB         float64
+	IdleDeltaMB       float64
+	IdleKBPerConn     float64
+	QoS0B1MsgS        float64
+	QoS0B32MsgS       float64
+	FanoutMaxDelivS   float64
+	FanoutPacedDelivS float64
+	FanoutPacedP50Ms  float64
+	FanoutPacedP99Ms  float64
+	FanoutPacedP999Ms float64
+	QoS1MsgS          float64
+	QoS1P50Ms         float64
+	QoS1P99Ms         float64
+}
+
+type fileStoreResult struct {
+	Name      string
+	SyncWrite bool
+	QoS1MsgS  float64
+	QoS1P50Ms float64
+	QoS1P99Ms float64
+}
+
+type suiteConfig struct {
+	idleConns       int
+	qos0Pairs       int
+	qos0PerPair     int
+	fanoutSubs      int
+	fanoutMaxMsgs   int
+	fanoutPacedMsgs int
+	fanoutPacedRate int
+	qos1Pairs       int
+	qos1PerPair     int
+	qos1Inflight    int
+	fsQoS1PerPair   int
 }
 
 func main() {
@@ -48,10 +71,14 @@ func main() {
 	qos0Pairs := flag.Int("qos0-pairs", 50, "Number of pub/sub pairs for QoS 0 P2P")
 	qos0PerPair := flag.Int("qos0-per-pair", 2000, "Messages per pair for QoS 0 P2P")
 	fanoutSubs := flag.Int("fanout-subs", 100, "Number of wildcard subscribers for 1-to-N fanout")
-	fanoutMsgs := flag.Int("fanout-msgs", 2000, "Messages published in fanout test")
+	fanoutMaxMsgs := flag.Int("fanout-msgs", 2000, "Messages published in unthrottled fanout throughput test")
+	fanoutPacedMsgs := flag.Int("fanout-paced-msgs", 1000, "Messages published in paced fanout latency test")
+	fanoutPacedRate := flag.Int("fanout-paced-rate", 500, "Fixed publish rate (pub/s) for paced fanout latency test")
 	qos1Pairs := flag.Int("qos1-pairs", 20, "Number of pub/sub pairs for QoS 1")
-	qos1PerPair := flag.Int("qos1-per-pair", 1000, "Messages per pair for QoS 1")
+	qos1PerPair := flag.Int("qos1-per-pair", 1000, "Messages per pair for QoS 1 (Memory mode)")
 	qos1Inflight := flag.Int("qos1-inflight", 64, "Max inflight per publisher for QoS 1")
+	fsQoS1PerPair := flag.Int("fs-qos1-per-pair", 500, "Messages per pair for AirMQ FileStore QoS 1")
+	runFileStore := flag.Bool("run-filestore", true, "Run AirMQ FileStore persistent QoS 1 benchmark")
 	flag.Parse()
 
 	totalCPU := runtime.NumCPU()
@@ -68,16 +95,32 @@ func main() {
 	}
 	runtime.GOMAXPROCS(loadProcs)
 
-	fmt.Printf("=== AirMQ Head-to-Head Benchmark ===\n")
+	cfg := suiteConfig{
+		idleConns:       *idleConns,
+		qos0Pairs:       *qos0Pairs,
+		qos0PerPair:     *qos0PerPair,
+		fanoutSubs:      *fanoutSubs,
+		fanoutMaxMsgs:   *fanoutMaxMsgs,
+		fanoutPacedMsgs: *fanoutPacedMsgs,
+		fanoutPacedRate: *fanoutPacedRate,
+		qos1Pairs:       *qos1Pairs,
+		qos1PerPair:     *qos1PerPair,
+		qos1Inflight:    *qos1Inflight,
+		fsQoS1PerPair:   *fsQoS1PerPair,
+	}
+
+	fmt.Printf("=== AirMQ Fair Head-to-Head Benchmark (CO-Corrected) ===\n")
 	fmt.Printf("OS/Arch: %s/%s | Go: %s | Host CPUs: %d | Broker GOMAXPROCS: %d | LoadGen GOMAXPROCS: %d\n",
 		runtime.GOOS, runtime.GOARCH, runtime.Version(), totalCPU, bProcs, loadProcs)
-	fmt.Printf("Workloads: Idle=%d conns | QoS0 P2P=%dx%d (128B) | Fanout=1->%dx%d (128B) | QoS1=%dx%d (Inflight=%d, 128B)\n\n",
-		*idleConns, *qos0Pairs, *qos0PerPair, *fanoutSubs, *fanoutMsgs, *qos1Pairs, *qos1PerPair, *qos1Inflight)
+	fmt.Printf("Workloads: Idle=%d conns | QoS0 P2P=%dx%d (128B) | FanoutMax=1->%dx%d | FanoutPaced=%d pub/s x %d | QoS1=%dx%d (Inflight=%d)\n\n",
+		cfg.idleConns, cfg.qos0Pairs, cfg.qos0PerPair, cfg.fanoutSubs, cfg.fanoutMaxMsgs,
+		cfg.fanoutPacedRate, cfg.fanoutPacedMsgs, cfg.qos1Pairs, cfg.qos1PerPair, cfg.qos1Inflight)
 
 	var results []benchResult
+	var fsResults []fileStoreResult
 
 	if *airmqBin != "" {
-		res, err := runManagedBroker("AirMQ", *airmqBin, bProcs, *idleConns, *qos0Pairs, *qos0PerPair, *fanoutSubs, *fanoutMsgs, *qos1Pairs, *qos1PerPair, *qos1Inflight)
+		res, err := runManagedBroker("AirMQ", *airmqBin, bProcs, cfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "AirMQ benchmark failed: %v\n", err)
 			os.Exit(1)
@@ -86,7 +129,7 @@ func main() {
 	}
 
 	if *mochiBin != "" {
-		res, err := runManagedBroker("Mochi-MQTT v2", *mochiBin, bProcs, *idleConns, *qos0Pairs, *qos0PerPair, *fanoutSubs, *fanoutMsgs, *qos1Pairs, *qos1PerPair, *qos1Inflight)
+		res, err := runManagedBroker("Mochi-MQTT v2", *mochiBin, bProcs, cfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Mochi-MQTT v2 benchmark failed: %v\n", err)
 			os.Exit(1)
@@ -95,7 +138,7 @@ func main() {
 	}
 
 	if *extName != "" && *extAddr != "" {
-		res, err := runSuite(*extName, *extAddr, *extPID, *idleConns, *qos0Pairs, *qos0PerPair, *fanoutSubs, *fanoutMsgs, *qos1Pairs, *qos1PerPair, *qos1Inflight)
+		res, err := runSuite(*extName, *extAddr, *extPID, cfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s benchmark failed: %v\n", *extName, err)
 			os.Exit(1)
@@ -103,15 +146,35 @@ func main() {
 		results = append(results, res)
 	}
 
-	if len(results) == 0 {
+	if *airmqBin != "" && *runFileStore {
+		for _, syncWrites := range []bool{false, true} {
+			label := "AirMQ FileStore (sync_writes=false)"
+			if syncWrites {
+				label = "AirMQ FileStore (sync_writes=true)"
+			}
+			fsRes, err := runAirMQFileStoreQoS1(label, *airmqBin, bProcs, syncWrites, cfg)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "%s benchmark failed: %v\n", label, err)
+				os.Exit(1)
+			}
+			fsResults = append(fsResults, fsRes)
+		}
+	}
+
+	if len(results) == 0 && len(fsResults) == 0 {
 		fmt.Println("No broker specified. Pass -airmq-bin, -mochi-bin, or -external-name/-external-addr.")
 		return
 	}
 
-	printMarkdownSummary(results, *idleConns)
+	if len(results) > 0 {
+		printMarkdownSummary(results, cfg)
+	}
+	if len(fsResults) > 0 {
+		printFileStoreSummary(fsResults, cfg)
+	}
 }
 
-func runManagedBroker(name, binPath string, procs, idleConns, qos0Pairs, qos0PerPair, fanoutSubs, fanoutMsgs, qos1Pairs, qos1PerPair, qos1Inflight int) (benchResult, error) {
+func runManagedBroker(name, binPath string, procs int, cfg suiteConfig) (benchResult, error) {
 	addr, err := pickFreeAddr()
 	if err != nil {
 		return benchResult{}, err
@@ -133,17 +196,73 @@ func runManagedBroker(name, binPath string, procs, idleConns, qos0Pairs, qos0Per
 	}
 	time.Sleep(300 * time.Millisecond)
 
-	return runSuite(name, addr, cmd.Process.Pid, idleConns, qos0Pairs, qos0PerPair, fanoutSubs, fanoutMsgs, qos1Pairs, qos1PerPair, qos1Inflight)
+	return runSuite(name, addr, cmd.Process.Pid, cfg)
 }
 
-func runSuite(name, addr string, pid, idleConns, qos0Pairs, qos0PerPair, fanoutSubs, fanoutMsgs, qos1Pairs, qos1PerPair, qos1Inflight int) (benchResult, error) {
+func runAirMQFileStoreQoS1(label, binPath string, procs int, syncWrites bool, cfg suiteConfig) (fileStoreResult, error) {
+	tmpDir, err := os.MkdirTemp("", "airmq-bench-fs-*")
+	if err != nil {
+		return fileStoreResult{}, fmt.Errorf("create temp data dir: %w", err)
+	}
+	defer func() {
+		_ = os.RemoveAll(tmpDir)
+	}()
+
+	addr, err := pickFreeAddr()
+	if err != nil {
+		return fileStoreResult{}, err
+	}
+
+	args := []string{
+		"-addr", addr,
+		"-procs", strconv.Itoa(procs),
+		"-store", "file",
+		"-data-dir", tmpDir,
+		fmt.Sprintf("-sync-writes=%t", syncWrites),
+	}
+	cmd := exec.Command(binPath, args...)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return fileStoreResult{}, fmt.Errorf("start %s: %w", label, err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	}()
+
+	if err := waitPortReady(addr, 10*time.Second); err != nil {
+		return fileStoreResult{}, fmt.Errorf("%s not ready on %s: %w", label, addr, err)
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	fmt.Printf("--- Running: %s (%s, CleanSession=false, %dx%d, Inflight=%d) ---\n",
+		label, addr, cfg.qos1Pairs, cfg.fsQoS1PerPair, cfg.qos1Inflight)
+
+	rate, p50, p99, err := benchQoS1(addr, cfg.qos1Pairs, cfg.fsQoS1PerPair, cfg.qos1Inflight, false)
+	if err != nil {
+		return fileStoreResult{}, err
+	}
+	fmt.Printf("  [6] Persistent QoS 1 (CleanSession=false, 128B): %.0f msg/s | CO P50=%.2fms P99=%.2fms\n\n",
+		rate, p50, p99)
+
+	return fileStoreResult{
+		Name:      label,
+		SyncWrite: syncWrites,
+		QoS1MsgS:  rate,
+		QoS1P50Ms: p50,
+		QoS1P99Ms: p99,
+	}, nil
+}
+
+func runSuite(name, addr string, pid int, cfg suiteConfig) (benchResult, error) {
 	fmt.Printf("--- Running: %s (%s, pid=%d) ---\n", name, addr, pid)
 	res := benchResult{Name: name}
 
 	// 1. Idle Connection Memory
-	if idleConns > 0 {
+	if cfg.idleConns > 0 {
 		baseRSS := readRSSBytes(pid)
-		loadedRSS, err := benchIdleMemory(addr, pid, idleConns)
+		loadedRSS, err := benchIdleMemory(addr, pid, cfg.idleConns)
 		if err != nil {
 			return res, fmt.Errorf("idle memory: %w", err)
 		}
@@ -151,15 +270,15 @@ func runSuite(name, addr string, pid, idleConns, qos0Pairs, qos0PerPair, fanoutS
 		res.IdleRSSMB = float64(loadedRSS) / (1024 * 1024)
 		if loadedRSS > baseRSS {
 			res.IdleDeltaMB = float64(loadedRSS-baseRSS) / (1024 * 1024)
-			res.IdleKBPerConn = float64(loadedRSS-baseRSS) / 1024.0 / float64(idleConns)
+			res.IdleKBPerConn = float64(loadedRSS-baseRSS) / 1024.0 / float64(cfg.idleConns)
 		}
 		fmt.Printf("  [1] Idle %d conns: Base=%.1f MB, Loaded=%.1f MB, Delta=%.1f MB (%.2f KB/conn)\n",
-			idleConns, res.BaseRSSMB, res.IdleRSSMB, res.IdleDeltaMB, res.IdleKBPerConn)
+			cfg.idleConns, res.BaseRSSMB, res.IdleRSSMB, res.IdleDeltaMB, res.IdleKBPerConn)
 		time.Sleep(500 * time.Millisecond)
 	}
 
-	// 2. QoS 0 P2P (Batch=1 and Batch=32)
-	b1Rate, err := benchQoS0P2P(addr, qos0Pairs, qos0PerPair, 1)
+	// 2. QoS 0 P2P Max Throughput (Batch=1 and Batch=32)
+	b1Rate, err := benchQoS0P2P(addr, cfg.qos0Pairs, cfg.qos0PerPair, 1)
 	if err != nil {
 		return res, fmt.Errorf("qos0 batch=1: %w", err)
 	}
@@ -167,7 +286,7 @@ func runSuite(name, addr string, pid, idleConns, qos0Pairs, qos0PerPair, fanoutS
 	fmt.Printf("  [2a] QoS 0 P2P (Batch=1,  128B): %.0f msg/s\n", res.QoS0B1MsgS)
 	time.Sleep(300 * time.Millisecond)
 
-	b32Rate, err := benchQoS0P2P(addr, qos0Pairs, qos0PerPair, 32)
+	b32Rate, err := benchQoS0P2P(addr, cfg.qos0Pairs, cfg.qos0PerPair, 32)
 	if err != nil {
 		return res, fmt.Errorf("qos0 batch=32: %w", err)
 	}
@@ -175,29 +294,39 @@ func runSuite(name, addr string, pid, idleConns, qos0Pairs, qos0PerPair, fanoutS
 	fmt.Printf("  [2b] QoS 0 P2P (Batch=32, 128B): %.0f msg/s\n", res.QoS0B32MsgS)
 	time.Sleep(300 * time.Millisecond)
 
-	// 3. QoS 0 1-to-N Wildcard Fanout
-	fanRate, p50, p99, p999, err := benchFanout(addr, fanoutSubs, fanoutMsgs)
+	// 3. QoS 0 1-to-N Wildcard Fanout Max Throughput (unthrottled)
+	fanMaxRate, err := benchFanoutMax(addr, cfg.fanoutSubs, cfg.fanoutMaxMsgs)
 	if err != nil {
-		return res, fmt.Errorf("fanout: %w", err)
+		return res, fmt.Errorf("fanout max: %w", err)
 	}
-	res.FanoutMsgS = fanRate
-	res.FanoutP50Ms = p50
-	res.FanoutP99Ms = p99
-	res.FanoutP999Ms = p999
-	fmt.Printf("  [3] QoS 0 Fanout (1->%d wildcard, 128B): %.0f deliv/s | P50=%.2fms P99=%.2fms P999=%.2fms\n",
-		fanoutSubs, res.FanoutMsgS, res.FanoutP50Ms, res.FanoutP99Ms, res.FanoutP999Ms)
+	res.FanoutMaxDelivS = fanMaxRate
+	fmt.Printf("  [3] QoS 0 Fanout Max (1->%d wildcard, 128B): %.0f deliv/s\n",
+		cfg.fanoutSubs, res.FanoutMaxDelivS)
 	time.Sleep(300 * time.Millisecond)
 
-	// 4. QoS 1 Reliable Round-Trip
-	q1Rate, q1P50, q1P99, err := benchQoS1(addr, qos1Pairs, qos1PerPair, qos1Inflight)
+	// 4. QoS 0 1-to-N Wildcard Fanout Paced Steady-State Latency (CO-free)
+	pacedRate, p50, p99, p999, err := benchFanoutPaced(addr, cfg.fanoutSubs, cfg.fanoutPacedMsgs, cfg.fanoutPacedRate)
+	if err != nil {
+		return res, fmt.Errorf("fanout paced: %w", err)
+	}
+	res.FanoutPacedDelivS = pacedRate
+	res.FanoutPacedP50Ms = p50
+	res.FanoutPacedP99Ms = p99
+	res.FanoutPacedP999Ms = p999
+	fmt.Printf("  [4] QoS 0 Fanout Paced (%d pub/s -> %.0f deliv/s): CO P50=%.2fms P99=%.2fms P999=%.2fms\n",
+		cfg.fanoutPacedRate, res.FanoutPacedDelivS, res.FanoutPacedP50Ms, res.FanoutPacedP99Ms, res.FanoutPacedP999Ms)
+	time.Sleep(300 * time.Millisecond)
+
+	// 5. QoS 1 Reliable Round-Trip (CO-corrected: stamp sentNs before sem acquire)
+	q1Rate, q1P50, q1P99, err := benchQoS1(addr, cfg.qos1Pairs, cfg.qos1PerPair, cfg.qos1Inflight, true)
 	if err != nil {
 		return res, fmt.Errorf("qos1: %w", err)
 	}
 	res.QoS1MsgS = q1Rate
 	res.QoS1P50Ms = q1P50
 	res.QoS1P99Ms = q1P99
-	fmt.Printf("  [4] QoS 1 Round-Trip (Inflight=%d, 128B): %.0f msg/s | P50=%.2fms P99=%.2fms\n\n",
-		qos1Inflight, res.QoS1MsgS, res.QoS1P50Ms, res.QoS1P99Ms)
+	fmt.Printf("  [5] QoS 1 Round-Trip (Inflight=%d, 128B): %.0f msg/s | CO P50=%.2fms P99=%.2fms\n\n",
+		cfg.qos1Inflight, res.QoS1MsgS, res.QoS1P50Ms, res.QoS1P99Ms)
 
 	return res, nil
 }
@@ -210,7 +339,7 @@ type rawClient struct {
 	w    *bufio.Writer
 }
 
-func dialMQTT(addr, clientID string) (*rawClient, error) {
+func dialMQTT(addr, clientID string, cleanSession bool) (*rawClient, error) {
 	c, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
 		return nil, err
@@ -226,12 +355,16 @@ func dialMQTT(addr, clientID string) (*rawClient, error) {
 	connPkt := &protocol.ConnectPacket{
 		ProtocolName:  "MQTT",
 		ProtocolLevel: protocol.V311,
-		CleanSession:  true,
+		CleanSession:  cleanSession,
 		KeepAlive:     120,
 		ClientID:      clientID,
 	}
 	b, _ := connPkt.Encode()
-	if _, err := rc.conn.Write(b); err != nil {
+	if _, err := rc.w.Write(b); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	if err := rc.w.Flush(); err != nil {
 		_ = c.Close()
 		return nil, err
 	}
@@ -257,7 +390,10 @@ func (c *rawClient) subscribe(topic string, qos byte) error {
 		Topics:        []protocol.TopicSub{{Topic: topic, QoS: qos}},
 	}
 	b, _ := sub.Encode()
-	if _, err := c.conn.Write(b); err != nil {
+	if _, err := c.w.Write(b); err != nil {
+		return err
+	}
+	if err := c.w.Flush(); err != nil {
 		return err
 	}
 	_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -332,7 +468,7 @@ func benchIdleMemory(addr string, pid int, count int) (uint64, error) {
 		go func(idx int) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			rc, err := dialMQTT(addr, fmt.Sprintf("idle-%d", idx))
+			rc, err := dialMQTT(addr, fmt.Sprintf("idle-%d", idx), true)
 			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
@@ -366,6 +502,7 @@ func benchIdleMemory(addr string, pid int, count int) (uint64, error) {
 func benchQoS0P2P(addr string, pairs, msgsPerPair, batchSize int) (float64, error) {
 	subs := make([]*rawClient, pairs)
 	pubs := make([]*rawClient, pairs)
+	frames := make([][]byte, pairs)
 	defer func() {
 		for _, c := range subs {
 			if c != nil {
@@ -379,8 +516,13 @@ func benchQoS0P2P(addr string, pairs, msgsPerPair, batchSize int) (float64, erro
 		}
 	}()
 
+	payload := make([]byte, 128)
+	for i := range payload {
+		payload[i] = byte('a' + i%26)
+	}
+
 	for i := 0; i < pairs; i++ {
-		sc, err := dialMQTT(addr, fmt.Sprintf("q0sub-%d-%d", batchSize, i))
+		sc, err := dialMQTT(addr, fmt.Sprintf("q0sub-%d-%d", batchSize, i), true)
 		if err != nil {
 			return 0, err
 		}
@@ -390,16 +532,19 @@ func benchQoS0P2P(addr string, pairs, msgsPerPair, batchSize int) (float64, erro
 		}
 		subs[i] = sc
 
-		pc, err := dialMQTT(addr, fmt.Sprintf("q0pub-%d-%d", batchSize, i))
+		pc, err := dialMQTT(addr, fmt.Sprintf("q0pub-%d-%d", batchSize, i), true)
 		if err != nil {
 			return 0, err
 		}
 		pubs[i] = pc
-	}
 
-	payload := make([]byte, 128)
-	for i := range payload {
-		payload[i] = byte('a' + i%26)
+		pub := &protocol.PublishPacket{
+			ProtocolLevel: protocol.V311,
+			QoS:           0,
+			Topic:         topic,
+			Payload:       payload,
+		}
+		frames[i], _ = pub.Encode()
 	}
 
 	var recvTotal atomic.Int64
@@ -426,43 +571,46 @@ func benchQoS0P2P(addr string, pairs, msgsPerPair, batchSize int) (float64, erro
 
 	start := time.Now()
 	var pubWg sync.WaitGroup
+	var pubErr atomic.Value
 	for i := 0; i < pairs; i++ {
 		pubWg.Add(1)
-		go func(idx int, c *rawClient) {
+		go func(c *rawClient, frame []byte) {
 			defer pubWg.Done()
-			topic := fmt.Sprintf("bench/q0/%d", idx)
-			pub := &protocol.PublishPacket{
-				ProtocolLevel: protocol.V311,
-				QoS:           0,
-				Topic:         topic,
-				Payload:       payload,
-			}
-			frame, _ := pub.Encode()
 			for sent := 0; sent < msgsPerPair; {
 				n := batchSize
 				if sent+n > msgsPerPair {
 					n = msgsPerPair - sent
 				}
 				for k := 0; k < n; k++ {
-					_, _ = c.w.Write(frame)
+					if _, err := c.w.Write(frame); err != nil {
+						pubErr.Store(err)
+						return
+					}
 				}
-				_ = c.w.Flush()
+				if err := c.w.Flush(); err != nil {
+					pubErr.Store(err)
+					return
+				}
 				sent += n
 			}
-		}(i, pubs[i])
+		}(pubs[i], frames[i])
 	}
 
 	pubWg.Wait()
 	subWg.Wait()
 	elapsed := time.Since(start)
 
+	if v := pubErr.Load(); v != nil {
+		return 0, v.(error)
+	}
 	if v := subErr.Load(); v != nil {
 		return 0, v.(error)
 	}
 	return float64(recvTotal.Load()) / elapsed.Seconds(), nil
 }
 
-func benchFanout(addr string, numSubs, numMsgs int) (rate, p50, p99, p999 float64, err error) {
+// benchFanoutMax measures unthrottled 1->N wildcard fanout peak delivery throughput.
+func benchFanoutMax(addr string, numSubs, numMsgs int) (float64, error) {
 	subs := make([]*rawClient, numSubs)
 	defer func() {
 		for _, c := range subs {
@@ -473,21 +621,118 @@ func benchFanout(addr string, numSubs, numMsgs int) (rate, p50, p99, p999 float6
 	}()
 
 	for i := 0; i < numSubs; i++ {
-		sc, derr := dialMQTT(addr, fmt.Sprintf("fansub-%d", i))
+		sc, derr := dialMQTT(addr, fmt.Sprintf("fanmax-sub-%d", i), true)
+		if derr != nil {
+			return 0, derr
+		}
+		if serr := sc.subscribe("bench/fanmax/+", 0); serr != nil {
+			return 0, serr
+		}
+		subs[i] = sc
+	}
+
+	pub, err := dialMQTT(addr, "fanmax-pub-0", true)
+	if err != nil {
+		return 0, err
+	}
+	defer pub.close()
+
+	payload := make([]byte, 128)
+	for i := range payload {
+		payload[i] = byte('a' + i%26)
+	}
+	pkt := &protocol.PublishPacket{
+		ProtocolLevel: protocol.V311,
+		QoS:           0,
+		Topic:         "bench/fanmax/ch1",
+		Payload:       payload,
+	}
+	frame, _ := pkt.Encode()
+
+	var recvTotal atomic.Int64
+	var subWg sync.WaitGroup
+	var subErr atomic.Value
+
+	for i := 0; i < numSubs; i++ {
+		subWg.Add(1)
+		go func(c *rawClient) {
+			defer subWg.Done()
+			_ = c.conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+			for got := 0; got < numMsgs; got++ {
+				p, rerr := c.readPacket()
+				if rerr != nil {
+					subErr.Store(rerr)
+					return
+				}
+				if _, ok := p.(*protocol.PublishPacket); ok {
+					recvTotal.Add(1)
+				}
+			}
+		}(subs[i])
+	}
+
+	start := time.Now()
+	const flushEvery = 32
+	for i := 0; i < numMsgs; i++ {
+		if _, werr := pub.w.Write(frame); werr != nil {
+			return 0, werr
+		}
+		if (i+1)%flushEvery == 0 {
+			if ferr := pub.w.Flush(); ferr != nil {
+				return 0, ferr
+			}
+		}
+	}
+	if ferr := pub.w.Flush(); ferr != nil {
+		return 0, ferr
+	}
+
+	subWg.Wait()
+	elapsed := time.Since(start)
+	if v := subErr.Load(); v != nil {
+		return 0, v.(error)
+	}
+	return float64(recvTotal.Load()) / elapsed.Seconds(), nil
+}
+
+// benchFanoutPaced measures steady-state 1->N wildcard fanout latency at a fixed publish rate,
+// stamping each packet with its scheduled send time (t0 + i*interval) to avoid Coordinated Omission.
+func benchFanoutPaced(addr string, numSubs, numMsgs, pubRatePerSec int) (rate, p50, p99, p999 float64, err error) {
+	subs := make([]*rawClient, numSubs)
+	defer func() {
+		for _, c := range subs {
+			if c != nil {
+				c.close()
+			}
+		}
+	}()
+
+	for i := 0; i < numSubs; i++ {
+		sc, derr := dialMQTT(addr, fmt.Sprintf("fanpaced-sub-%d", i), true)
 		if derr != nil {
 			return 0, 0, 0, 0, derr
 		}
-		if serr := sc.subscribe("bench/fanout/+", 0); serr != nil {
+		if serr := sc.subscribe("bench/fanpaced/+", 0); serr != nil {
 			return 0, 0, 0, 0, serr
 		}
 		subs[i] = sc
 	}
 
-	pub, err := dialMQTT(addr, "fanpub-0")
+	pub, err := dialMQTT(addr, "fanpaced-pub-0", true)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
 	defer pub.close()
+
+	payload := make([]byte, 128)
+	pkt := &protocol.PublishPacket{
+		ProtocolLevel: protocol.V311,
+		QoS:           0,
+		Topic:         "bench/fanpaced/ch1",
+		Payload:       payload,
+	}
+	frame, _ := pkt.Encode()
+	payloadOff := len(frame) - len(payload)
 
 	latSlices := make([][]int64, numSubs)
 	var subWg sync.WaitGroup
@@ -498,16 +743,16 @@ func benchFanout(addr string, numSubs, numMsgs int) (rate, p50, p99, p999 float6
 		subWg.Add(1)
 		go func(idx int, c *rawClient) {
 			defer subWg.Done()
-			_ = c.conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+			_ = c.conn.SetReadDeadline(time.Now().Add(45 * time.Second))
 			local := latSlices[idx]
 			for got := 0; got < numMsgs; got++ {
-				pkt, rerr := c.readPacket()
+				p, rerr := c.readPacket()
 				if rerr != nil {
 					subErr.Store(rerr)
 					return
 				}
-				if p, ok := pkt.(*protocol.PublishPacket); ok && len(p.Payload) >= 8 {
-					sentNs := int64(binary.BigEndian.Uint64(p.Payload[:8]))
+				if pp, ok := p.(*protocol.PublishPacket); ok && len(pp.Payload) >= 8 {
+					sentNs := int64(binary.BigEndian.Uint64(pp.Payload[:8]))
 					d := time.Now().UnixNano() - sentNs
 					if d < 0 {
 						d = 0
@@ -519,24 +764,33 @@ func benchFanout(addr string, numSubs, numMsgs int) (rate, p50, p99, p999 float6
 		}(i, subs[i])
 	}
 
-	payload := make([]byte, 128)
-	start := time.Now()
+	interval := time.Second / time.Duration(pubRatePerSec)
+	t0 := time.Now()
 	for i := 0; i < numMsgs; i++ {
-		binary.BigEndian.PutUint64(payload[:8], uint64(time.Now().UnixNano()))
-		pkt := &protocol.PublishPacket{
-			ProtocolLevel: protocol.V311,
-			QoS:           0,
-			Topic:         "bench/fanout/ch1",
-			Payload:       payload,
+		scheduled := t0.Add(time.Duration(i) * interval)
+		for {
+			rem := time.Until(scheduled)
+			if rem <= 0 {
+				break
+			}
+			if rem > 1500*time.Microsecond {
+				time.Sleep(rem - time.Millisecond)
+			} else {
+				runtime.Gosched()
+			}
 		}
-		frame, _ := pkt.Encode()
-		if _, werr := pub.conn.Write(frame); werr != nil {
+		// Stamp intended scheduled time (t0 + i*interval), not actual write time (CO-free).
+		binary.BigEndian.PutUint64(frame[payloadOff:payloadOff+8], uint64(scheduled.UnixNano()))
+		if _, werr := pub.w.Write(frame); werr != nil {
 			return 0, 0, 0, 0, werr
+		}
+		if ferr := pub.w.Flush(); ferr != nil {
+			return 0, 0, 0, 0, ferr
 		}
 	}
 
 	subWg.Wait()
-	elapsed := time.Since(start)
+	elapsed := time.Since(t0)
 	if v := subErr.Load(); v != nil {
 		return 0, 0, 0, 0, v.(error)
 	}
@@ -546,17 +800,18 @@ func benchFanout(addr string, numSubs, numMsgs int) (rate, p50, p99, p999 float6
 		all = append(all, s...)
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
-	total := len(all)
-	return float64(total) / elapsed.Seconds(),
+	return float64(len(all)) / elapsed.Seconds(),
 		percentileMs(all, 0.50),
 		percentileMs(all, 0.99),
 		percentileMs(all, 0.999),
 		nil
 }
 
-func benchQoS1(addr string, pairs, msgsPerPair, maxInflight int) (rate, p50, p99 float64, err error) {
+// benchQoS1 measures QoS 1 round-trip throughput and CO-corrected latency (stamping sentNs before sem acquire).
+func benchQoS1(addr string, pairs, msgsPerPair, maxInflight int, cleanSession bool) (rate, p50, p99 float64, err error) {
 	subs := make([]*rawClient, pairs)
 	pubs := make([]*rawClient, pairs)
+	frames := make([][]byte, pairs)
 	defer func() {
 		for _, c := range subs {
 			if c != nil {
@@ -570,8 +825,9 @@ func benchQoS1(addr string, pairs, msgsPerPair, maxInflight int) (rate, p50, p99
 		}
 	}()
 
+	payload := make([]byte, 128)
 	for i := 0; i < pairs; i++ {
-		sc, derr := dialMQTT(addr, fmt.Sprintf("q1sub-%d", i))
+		sc, derr := dialMQTT(addr, fmt.Sprintf("q1sub-%t-%d", cleanSession, i), cleanSession)
 		if derr != nil {
 			return 0, 0, 0, derr
 		}
@@ -581,11 +837,20 @@ func benchQoS1(addr string, pairs, msgsPerPair, maxInflight int) (rate, p50, p99
 		}
 		subs[i] = sc
 
-		pc, derr := dialMQTT(addr, fmt.Sprintf("q1pub-%d", i))
+		pc, derr := dialMQTT(addr, fmt.Sprintf("q1pub-%t-%d", cleanSession, i), cleanSession)
 		if derr != nil {
 			return 0, 0, 0, derr
 		}
 		pubs[i] = pc
+
+		pkt := &protocol.PublishPacket{
+			ProtocolLevel: protocol.V311,
+			QoS:           1,
+			PacketID:      1,
+			Topic:         topic,
+			Payload:       payload,
+		}
+		frames[i], _ = pkt.Encode()
 	}
 
 	latSlices := make([][]int64, pairs)
@@ -597,8 +862,11 @@ func benchQoS1(addr string, pairs, msgsPerPair, maxInflight int) (rate, p50, p99
 		subWg.Add(1)
 		go func(idx int, c *rawClient) {
 			defer subWg.Done()
-			_ = c.conn.SetReadDeadline(time.Now().Add(45 * time.Second))
+			_ = c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 			local := latSlices[idx]
+			var ackBuf [4]byte
+			ackBuf[0] = 0x40 // PUBACK
+			ackBuf[1] = 0x02 // Remaining length = 2
 			for got := 0; got < msgsPerPair; got++ {
 				pkt, rerr := c.readPacket()
 				if rerr != nil {
@@ -615,9 +883,16 @@ func benchQoS1(addr string, pairs, msgsPerPair, maxInflight int) (rate, p50, p99
 						local = append(local, d)
 					}
 					if p.QoS == 1 {
-						ack := &protocol.PubackPacket{PacketID: p.PacketID}
-						ab, _ := ack.Encode()
-						_, _ = c.conn.Write(ab)
+						ackBuf[2] = byte(p.PacketID >> 8)
+						ackBuf[3] = byte(p.PacketID)
+						if _, werr := c.w.Write(ackBuf[:]); werr != nil {
+							subErr.Store(werr)
+							return
+						}
+						if ferr := c.w.Flush(); ferr != nil {
+							subErr.Store(ferr)
+							return
+						}
 					}
 				}
 			}
@@ -631,14 +906,17 @@ func benchQoS1(addr string, pairs, msgsPerPair, maxInflight int) (rate, p50, p99
 
 	for i := 0; i < pairs; i++ {
 		pubWg.Add(1)
-		go func(idx int, c *rawClient) {
+		go func(c *rawClient, tmpl []byte) {
 			defer pubWg.Done()
-			topic := fmt.Sprintf("bench/q1/%d", idx)
+			frame := append([]byte(nil), tmpl...)
+			payloadOff := len(frame) - 128
+			pidOff := payloadOff - 2
+
 			sem := make(chan struct{}, maxInflight)
 			ackDone := make(chan error, 1)
 
 			go func() {
-				_ = c.conn.SetReadDeadline(time.Now().Add(45 * time.Second))
+				_ = c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 				for acked := 0; acked < msgsPerPair; acked++ {
 					pkt, rerr := c.readPacket()
 					if rerr != nil {
@@ -652,32 +930,31 @@ func benchQoS1(addr string, pairs, msgsPerPair, maxInflight int) (rate, p50, p99
 				ackDone <- nil
 			}()
 
-			payload := make([]byte, 128)
 			var pid uint16 = 1
 			for sent := 0; sent < msgsPerPair; sent++ {
+				// Stamp sentNs BEFORE acquiring inflight semaphore (true queuing + wire CO-corrected latency).
+				sentNs := time.Now().UnixNano()
 				sem <- struct{}{}
-				binary.BigEndian.PutUint64(payload[:8], uint64(time.Now().UnixNano()))
-				pkt := &protocol.PublishPacket{
-					ProtocolLevel: protocol.V311,
-					QoS:           1,
-					PacketID:      pid,
-					Topic:         topic,
-					Payload:       payload,
-				}
+
+				binary.BigEndian.PutUint16(frame[pidOff:pidOff+2], pid)
+				binary.BigEndian.PutUint64(frame[payloadOff:payloadOff+8], uint64(sentNs))
 				pid++
 				if pid == 0 {
 					pid = 1
 				}
-				frame, _ := pkt.Encode()
-				if _, werr := c.conn.Write(frame); werr != nil {
+				if _, werr := c.w.Write(frame); werr != nil {
 					pubErr.Store(werr)
+					return
+				}
+				if ferr := c.w.Flush(); ferr != nil {
+					pubErr.Store(ferr)
 					return
 				}
 			}
 			if aerr := <-ackDone; aerr != nil {
 				pubErr.Store(aerr)
 			}
-		}(i, pubs[i])
+		}(pubs[i], frames[i])
 	}
 
 	pubWg.Wait()
@@ -771,14 +1048,27 @@ func readRSSBytes(pid int) uint64 {
 	return 0
 }
 
-func printMarkdownSummary(results []benchResult, idleConns int) {
-	fmt.Println("=== Markdown Summary Table ===")
-	fmt.Printf("| Broker | Idle %d Conns Delta RSS (KB/conn) | QoS0 P2P Batch=1 (msg/s) | QoS0 P2P Batch=32 (msg/s) | Fanout 1->100 (deliv/s) | Fanout P50/P99/P999 (ms) | QoS1 Inflight=64 (msg/s) | QoS1 P50/P99 (ms) |\n", idleConns)
+func printMarkdownSummary(results []benchResult, cfg suiteConfig) {
+	fmt.Println("=== Markdown Summary Table (Memory Mode, CO-Corrected) ===")
+	fmt.Printf("| Broker | Idle %d Conns Delta RSS (KB/conn) | QoS0 P2P Batch=1 (msg/s) | QoS0 P2P Batch=32 (msg/s) | Fanout 1->%d Max (deliv/s) | Fanout Paced %d pub/s CO P50/P99/P999 (ms) | QoS1 Inflight=%d (msg/s) | QoS1 CO P50/P99 (ms) |\n",
+		cfg.idleConns, cfg.fanoutSubs, cfg.fanoutPacedRate, cfg.qos1Inflight)
 	fmt.Println("| --- | --- | --- | --- | --- | --- | --- | --- |")
 	for _, r := range results {
 		fmt.Printf("| %s | %.1f MB (%.2f KB) | %.0f | %.0f | %.0f | %.2f / %.2f / %.2f | %.0f | %.2f / %.2f |\n",
 			r.Name, r.IdleDeltaMB, r.IdleKBPerConn, r.QoS0B1MsgS, r.QoS0B32MsgS,
-			r.FanoutMsgS, r.FanoutP50Ms, r.FanoutP99Ms, r.FanoutP999Ms,
+			r.FanoutMaxDelivS, r.FanoutPacedP50Ms, r.FanoutPacedP99Ms, r.FanoutPacedP999Ms,
 			r.QoS1MsgS, r.QoS1P50Ms, r.QoS1P99Ms)
 	}
+	fmt.Println()
+}
+
+func printFileStoreSummary(results []fileStoreResult, cfg suiteConfig) {
+	fmt.Println("=== AirMQ Persistent FileStore QoS 1 (CleanSession=false) ===")
+	fmt.Printf("| Mode | Workload | Throughput (msg/s) | CO P50 / P99 (ms) |\n")
+	fmt.Println("| --- | --- | --- | --- |")
+	for _, r := range results {
+		fmt.Printf("| %s | %dx%d, Inflight=%d, 128B | %.0f | %.2f / %.2f |\n",
+			r.Name, cfg.qos1Pairs, cfg.fsQoS1PerPair, cfg.qos1Inflight, r.QoS1MsgS, r.QoS1P50Ms, r.QoS1P99Ms)
+	}
+	fmt.Println()
 }

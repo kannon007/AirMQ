@@ -179,24 +179,40 @@ func TestTrie_OverlappingSubIDsAndSharedMerge(t *testing.T) {
 	isOnline := func(cid string) bool { return online[cid] }
 
 	matched := router.MatchWithFilter("devices/room1/temp", isOnline)
-	if len(matched) != 1 {
-		t.Fatalf("Expected 1 merged delivery for c1 (c2 offline, c1 shared+regular merged), got %d: %+v", len(matched), matched)
+	if len(matched) != 2 {
+		t.Fatalf("Expected 2 deliveries for c1 (1 merged normal + 1 shared group g), got %d: %+v", len(matched), matched)
 	}
-	sub := matched[0]
-	if sub.ClientID != "c1" {
-		t.Fatalf("Expected c1, got %s", sub.ClientID)
+	var normalSub, sharedSub Subscriber
+	var foundNormal, foundShared bool
+	for _, m := range matched {
+		if m.ClientID != "c1" {
+			t.Fatalf("Expected c1, got %s", m.ClientID)
+		}
+		if m.ShareGroup == "" {
+			normalSub = m
+			foundNormal = true
+		} else if m.ShareGroup == "g" {
+			sharedSub = m
+			foundShared = true
+		}
 	}
-	if sub.QoS != 2 {
-		t.Errorf("Expected merged QoS=2, got %d", sub.QoS)
+	if !foundNormal || !foundShared {
+		t.Fatalf("Expected both normal and shared(g) deliveries for c1, got %+v", matched)
 	}
-	if !sub.RetainAsPublished {
+	if normalSub.QoS != 2 {
+		t.Errorf("Expected merged normal QoS=2, got %d", normalSub.QoS)
+	}
+	if !normalSub.RetainAsPublished {
 		t.Errorf("Expected RetainAsPublished=true after || merge")
 	}
-	if sub.NoLocal {
-		t.Errorf("Expected NoLocal=false after && merge with shared sub (NoLocal=false)")
+	if !normalSub.NoLocal {
+		t.Errorf("Expected normal NoLocal=true after && merge of two NoLocal=true subs")
 	}
-	if len(sub.MatchedSubIDs) != 3 {
-		t.Fatalf("Expected 3 MatchedSubIDs (11,22,33), got %v", sub.MatchedSubIDs)
+	if len(normalSub.MatchedSubIDs) != 2 {
+		t.Fatalf("Expected 2 MatchedSubIDs (11,22) on normal sub, got %v", normalSub.MatchedSubIDs)
+	}
+	if sharedSub.QoS != 1 || sharedSub.NoLocal || len(sharedSub.MatchedSubIDs) != 1 || sharedSub.MatchedSubIDs[0] != 33 {
+		t.Fatalf("Unexpected shared sub: %+v", sharedSub)
 	}
 }
 
@@ -241,26 +257,26 @@ func TestTrie_SharedOnlineFilterRoundRobin(t *testing.T) {
 func TestRouter_WildcardFastPathRecomputeAndSharedCursorPrune(t *testing.T) {
 	r := NewRouter()
 	r.Subscribe("exact/topic", "c1", 1)
-	if r.hasWildSub.Load() {
-		t.Fatalf("expected hasWildSub=false for exact subscription")
+	if r.tree.HasSubscriptions() {
+		t.Fatalf("expected tree.HasSubscriptions()=false for exact subscription")
 	}
 
 	// Add wildcard subscription
 	r.Subscribe("sensor/+", "c2", 1)
-	if !r.hasWildSub.Load() {
-		t.Fatalf("expected hasWildSub=true after wildcard subscribe")
+	if !r.tree.HasSubscriptions() {
+		t.Fatalf("expected tree.HasSubscriptions()=true after wildcard subscribe")
 	}
 	// Duplicate subscribe + bogus unsubscribe must not underflow
 	r.Subscribe("sensor/+", "c2", 2)
 	r.Unsubscribe("nonexistent/+", "c9")
-	if !r.hasWildSub.Load() {
-		t.Fatalf("expected hasWildSub=true after nonexistent unsubscribe")
+	if !r.tree.HasSubscriptions() {
+		t.Fatalf("expected tree.HasSubscriptions()=true after nonexistent unsubscribe")
 	}
 
 	// Removing actual wildcard drops wildcard count to 0 and restores fast path
 	r.Unsubscribe("sensor/+", "c2")
-	if r.hasWildSub.Load() {
-		t.Fatalf("expected hasWildSub=false after last wildcard unsubscribed")
+	if r.tree.HasSubscriptions() {
+		t.Fatalf("expected tree.HasSubscriptions()=false after last wildcard unsubscribed")
 	}
 	matched := r.Match("exact/topic")
 	if len(matched) != 1 || matched[0].ClientID != "c1" {
@@ -288,8 +304,8 @@ func TestRouter_WildcardFastPathRecomputeAndSharedCursorPrune(t *testing.T) {
 	if _, ok := r.tree.sharedCursors.Load("grpA"); ok {
 		t.Fatalf("expected sharedCursor for grpA to be pruned when empty")
 	}
-	if r.hasWildSub.Load() {
-		t.Fatalf("expected hasWildSub=false after all shared/wildcard subs removed")
+	if r.tree.HasSubscriptions() {
+		t.Fatalf("expected tree.HasSubscriptions()=false after all shared/wildcard subs removed")
 	}
 }
 
@@ -386,5 +402,119 @@ func BenchmarkRouter_MatchInto_Wildcard(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = router.MatchInto("sensor/temperature/reading", scratch[:0], nil)
+	}
+}
+
+func TestRouter_DualSharedGroupDelivery(t *testing.T) {
+	r := NewRouter()
+	r.Subscribe("$share/gA/orders/created", "c1", 1, SubOption{SubscriptionID: 101})
+	r.Subscribe("$share/gB/orders/created", "c1", 2, SubOption{SubscriptionID: 202})
+
+	matched := r.Match("orders/created")
+	if len(matched) != 2 {
+		t.Fatalf("expected 2 separate deliveries for c1 across gA and gB, got %d: %+v", len(matched), matched)
+	}
+	seen := map[string]Subscriber{}
+	for _, m := range matched {
+		if m.ClientID != "c1" {
+			t.Fatalf("unexpected client %s", m.ClientID)
+		}
+		seen[m.ShareGroup] = m
+	}
+	if subA, ok := seen["gA"]; !ok || subA.QoS != 1 || len(subA.MatchedSubIDs) != 1 || subA.MatchedSubIDs[0] != 101 {
+		t.Fatalf("unexpected gA delivery: %+v", subA)
+	}
+	if subB, ok := seen["gB"]; !ok || subB.QoS != 2 || len(subB.MatchedSubIDs) != 1 || subB.MatchedSubIDs[0] != 202 {
+		t.Fatalf("unexpected gB delivery: %+v", subB)
+	}
+}
+
+func TestRouter_NoLocalAndSharedSubIDIsolation(t *testing.T) {
+	r := NewRouter()
+	// Exact normal sub with NoLocal=true and SubID=10
+	r.Subscribe("telemetry/room1", "c1", 1, SubOption{NoLocal: true, SubscriptionID: 10})
+	// Wildcard normal sub with NoLocal=false and SubID=20
+	r.Subscribe("telemetry/+", "c1", 1, SubOption{NoLocal: false, SubscriptionID: 20})
+	// Shared sub for same client with SubID=30
+	r.Subscribe("$share/workers/telemetry/+", "c1", 1, SubOption{NoLocal: false, SubscriptionID: 30})
+
+	// When c1 is the publisher, exact NoLocal sub (SubID=10) must be filtered BEFORE merge.
+	var scratch [8]Subscriber
+	matched := r.MatchForSenderInto("telemetry/room1", "c1", scratch[:0], nil)
+	if len(matched) != 2 {
+		t.Fatalf("expected 2 deliveries (normal + shared), got %d: %+v", len(matched), matched)
+	}
+	for _, m := range matched {
+		if m.ShareGroup == "" {
+			if len(m.MatchedSubIDs) != 1 || m.MatchedSubIDs[0] != 20 {
+				t.Fatalf("blocked NoLocal SubID=10 polluted normal MatchedSubIDs: %v", m.MatchedSubIDs)
+			}
+		} else if m.ShareGroup == "workers" {
+			if len(m.MatchedSubIDs) != 1 || m.MatchedSubIDs[0] != 30 {
+				t.Fatalf("blocked NoLocal SubID=10 polluted shared MatchedSubIDs: %v", m.MatchedSubIDs)
+			}
+		} else {
+			t.Fatalf("unexpected ShareGroup %q", m.ShareGroup)
+		}
+	}
+
+	// If c1 ONLY has NoLocal normal sub + shared sub, only shared sub is delivered with SubID=30.
+	r.Unsubscribe("telemetry/+", "c1")
+	matched2 := r.MatchForSenderInto("telemetry/room1", "c1", scratch[:0], nil)
+	if len(matched2) != 1 || matched2[0].ShareGroup != "workers" || len(matched2[0].MatchedSubIDs) != 1 || matched2[0].MatchedSubIDs[0] != 30 {
+		t.Fatalf("expected only shared delivery with SubID=30, got %+v", matched2)
+	}
+}
+
+func TestRouter_5000OverlappingWildcardMerge(t *testing.T) {
+	const n = 5000
+	r := NewRouter()
+	for i := 0; i < n; i++ {
+		cid := fmt.Sprintf("client-%05d", i)
+		r.Subscribe("fleet/zone1/telemetry", cid, 0, SubOption{SubscriptionID: 1})
+		r.Subscribe("fleet/+/telemetry", cid, 1, SubOption{SubscriptionID: 2})
+		r.Subscribe("fleet/#", cid, 2, SubOption{SubscriptionID: 3, RetainAsPublished: true})
+	}
+
+	matched := r.Match("fleet/zone1/telemetry")
+	if len(matched) != n {
+		t.Fatalf("expected %d merged subscribers, got %d", n, len(matched))
+	}
+	for _, m := range matched {
+		if m.QoS != 2 || !m.RetainAsPublished || len(m.MatchedSubIDs) != 3 {
+			t.Fatalf("unexpected merged subscriber %+v", m)
+		}
+	}
+}
+
+func TestRouter_MatchSliceIsolation(t *testing.T) {
+	r := NewRouter()
+	r.Subscribe("isolated/topic", "c1", 1)
+	r.Subscribe("isolated/topic", "c2", 2)
+
+	res1 := r.Match("isolated/topic")
+	if len(res1) != 2 {
+		t.Fatalf("expected 2 subscribers, got %d", len(res1))
+	}
+	// Mutate returned slice heavily
+	res1[0] = Subscriber{ClientID: "corrupted", QoS: 99}
+	res1[1] = Subscriber{ClientID: "corrupted2", QoS: 99}
+
+	res2 := r.MatchBytes([]byte("isolated/topic"))
+	if len(res2) != 2 {
+		t.Fatalf("expected 2 subscribers on MatchBytes, got %d", len(res2))
+	}
+	for _, m := range res2 {
+		if m.ClientID == "corrupted" || m.ClientID == "corrupted2" {
+			t.Fatalf("internal shard slice was mutated by caller: %+v", res2)
+		}
+	}
+	res2[0].ClientID = "mutated-bytes"
+
+	res3 := r.MatchWithFilter("isolated/topic", nil)
+	for _, m := range res3 {
+		if m.ClientID == "mutated-bytes" {
+			t.Fatalf("internal shard slice was mutated via MatchBytes: %+v", res3)
+		}
 	}
 }

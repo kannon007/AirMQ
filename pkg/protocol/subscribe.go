@@ -157,7 +157,7 @@ func DecodeSubscribe(data []byte, protoLevel ...byte) (*SubscribePacket, error) 
 		if offset >= len(data) {
 			return nil, ErrIncompletePacket
 		}
-		p, consumed, err := DecodeProperties(data[offset:])
+		p, consumed, err := DecodePropertiesFor(data[offset:], SUBSCRIBE)
 		if err != nil {
 			return nil, err
 		}
@@ -188,7 +188,11 @@ func DecodeSubscribe(data []byte, protoLevel ...byte) (*SubscribePacket, error) 
 		optByte := data[offset]
 		offset++
 
-		if (optByte & 0xC0) != 0 {
+		if !isV5 {
+			if (optByte & 0xFC) != 0 {
+				return nil, ErrProtocolViolation
+			}
+		} else if (optByte & 0xC0) != 0 {
 			return nil, ErrProtocolViolation
 		}
 
@@ -295,7 +299,7 @@ func DecodeSuback(data []byte, protoLevel ...byte) (*SubackPacket, error) {
 		if offset >= len(data) {
 			return nil, ErrIncompletePacket
 		}
-		p, consumed, err := DecodeProperties(data[offset:])
+		p, consumed, err := DecodePropertiesFor(data[offset:], SUBACK)
 		if err != nil {
 			return nil, err
 		}
@@ -392,7 +396,7 @@ func DecodeUnsubscribe(data []byte, protoLevel ...byte) (*UnsubscribePacket, err
 		if offset >= len(data) {
 			return nil, ErrIncompletePacket
 		}
-		p, consumed, err := DecodeProperties(data[offset:])
+		p, consumed, err := DecodePropertiesFor(data[offset:], UNSUBSCRIBE)
 		if err != nil {
 			return nil, err
 		}
@@ -446,7 +450,7 @@ func (p *UnsubackPacket) Type() byte {
 
 // Encode serializes an UNSUBACK packet into wire format.
 func (p *UnsubackPacket) Encode() ([]byte, error) {
-	isV5 := p.ProtocolLevel == V50 || len(p.ReasonCodes) > 0 || (p.Properties != nil && !p.Properties.IsEmpty())
+	isV5 := p.ProtocolLevel == V50 || (p.ProtocolLevel == 0 && (len(p.ReasonCodes) > 0 || (p.Properties != nil && !p.Properties.IsEmpty())))
 	if !isV5 {
 		// Standard MQTT 3.1.1 4-byte UNSUBACK
 		buf := make([]byte, 4)
@@ -497,7 +501,7 @@ func DecodeUnsuback(data []byte, protoLevel ...byte) (*UnsubackPacket, error) {
 		if offset >= len(data) {
 			return nil, ErrIncompletePacket
 		}
-		p, consumed, err := DecodeProperties(data[offset:])
+		p, consumed, err := DecodePropertiesFor(data[offset:], UNSUBACK)
 		if err != nil {
 			return nil, err
 		}

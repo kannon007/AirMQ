@@ -169,11 +169,23 @@ func verifyStaticPassword(u StaticUser, password []byte) bool {
 	return subtle.ConstantTimeCompare([]byte(u.Password), password) == 1
 }
 
+// HasActiveACL returns true if ACL enforcement is active (rules exist or DefaultAllow is false).
+func (h *StaticAuthHook) HasActiveACL() bool {
+	snap := h.snapshot.Load()
+	if snap == nil {
+		return false
+	}
+	return !(snap.defaultAllow && len(snap.rules) == 0)
+}
+
 // OnAuthorize evaluates ordered ACL rules for the client's publish or subscribe topic.
 func (h *StaticAuthHook) OnAuthorize(ctx *ClientContext, action AuthAction, topic string) (bool, error) {
 	snap := h.snapshot.Load()
-	if snap == nil || len(snap.rules) == 0 {
+	if snap == nil {
 		return true, nil
+	}
+	if len(snap.rules) == 0 {
+		return snap.defaultAllow, nil
 	}
 
 	var clientID, username string

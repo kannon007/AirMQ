@@ -3,7 +3,9 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"net"
 	"os"
 	"path/filepath"
@@ -33,7 +35,10 @@ func TestRecord_EncodeDecode_CRC(t *testing.T) {
 	rec.Timestamp = time.Now()
 	rec.QoS = 1
 
-	encoded := rec.Encode(nil)
+	encoded, err := rec.Encode(nil)
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
 	if len(encoded) < 16 {
 		t.Fatalf("encoded record too short: %d bytes", len(encoded))
 	}
@@ -462,13 +467,16 @@ func TestDiskSpooler_RestartRecovery_Truncation_And_CorruptSkip(t *testing.T) {
 
 	var recovered []*Record
 	for sp2.HasPending() {
-		recs, err := sp2.ReadBatch(4)
+		recs, ack, err := sp2.PeekBatch(4)
 		if err != nil {
-			t.Fatalf("ReadBatch failed: %v", err)
+			t.Fatalf("PeekBatch failed: %v", err)
 		}
 		if len(recs) == 0 {
-			t.Fatalf("ReadBatch stalled with HasPending=true (readSeg=%d writeSeg=%d readBytes=%d writeBytes=%d)",
+			t.Fatalf("PeekBatch stalled with HasPending=true (readSeg=%d writeSeg=%d readBytes=%d writeBytes=%d)",
 				sp2.readSegID, sp2.writeSegID, sp2.readBytes, sp2.writeBytes)
+		}
+		if err := sp2.CommitBatch(ack); err != nil {
+			t.Fatalf("CommitBatch failed: %v", err)
 		}
 		recovered = append(recovered, recs...)
 	}
@@ -480,7 +488,7 @@ func TestDiskSpooler_RestartRecovery_Truncation_And_CorruptSkip(t *testing.T) {
 		t.Fatalf("unexpected big recovered record: %+v", recovered[12])
 	}
 
-	// Verify corrupt record skipping does not deadlock ReadBatch
+	// Verify corrupt record skipping does not deadlock PeekBatch
 	rGood1 := AcquireRecord()
 	rGood1.ID = 1001
 	rGood1.Value = []byte("good1")
@@ -492,11 +500,20 @@ func TestDiskSpooler_RestartRecovery_Truncation_And_CorruptSkip(t *testing.T) {
 	rGood2.Value = []byte("good2")
 
 	var rawBuf []byte
-	rawBuf = rGood1.Encode(rawBuf)
+	rawBuf, err = rGood1.Encode(rawBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
 	badStart := len(rawBuf)
-	rawBuf = rBad.Encode(rawBuf)
+	rawBuf, err = rBad.Encode(rawBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rawBuf[badStart+10] ^= 0xFF // corrupt CRC body byte in record 2
-	rawBuf = rGood2.Encode(rawBuf)
+	rawBuf, err = rGood2.Encode(rawBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ReleaseRecord(rGood1)
 	ReleaseRecord(rBad)
 	ReleaseRecord(rGood2)
@@ -511,12 +528,17 @@ func TestDiskSpooler_RestartRecovery_Truncation_And_CorruptSkip(t *testing.T) {
 	spCorrupt.mu.Lock()
 	_, _ = spCorrupt.writeFile.WriteAt(rawBuf, 0)
 	spCorrupt.writeBytes = int64(len(rawBuf))
+	spCorrupt.segSizes[spCorrupt.writeSegID] = int64(len(rawBuf))
+	spCorrupt.diskBytes.Store(int64(len(rawBuf)))
 	spCorrupt.pendingCount.Store(3)
 	spCorrupt.mu.Unlock()
 
-	gotRecs, err := spCorrupt.ReadBatch(10)
+	gotRecs, ack, err := spCorrupt.PeekBatch(10)
 	if err != nil {
-		t.Fatalf("ReadBatch with corrupt record failed: %v", err)
+		t.Fatalf("PeekBatch with corrupt record failed: %v", err)
+	}
+	if err := spCorrupt.CommitBatch(ack); err != nil {
+		t.Fatalf("CommitBatch with corrupt record failed: %v", err)
 	}
 	if len(gotRecs) != 2 || gotRecs[0].ID != 1001 || gotRecs[1].ID != 1003 {
 		t.Fatalf("expected [1001, 1003] after skipping corrupt record, got %+v", gotRecs)
@@ -878,7 +900,10 @@ func TestDiskSpooler_ActiveSegmentCursorRecovery_And_QuotaCount(t *testing.T) {
 	r1.ID = 11
 	r1.Value = []byte("valid-rec")
 	var raw []byte
-	raw = r1.Encode(raw)
+	raw, err = r1.Encode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ReleaseRecord(r1)
 	// Append 4 zero bytes (ErrInvalidRecordSize) as corrupt active-segment tail
 	raw = append(raw, 0, 0, 0, 0)
@@ -886,16 +911,21 @@ func TestDiskSpooler_ActiveSegmentCursorRecovery_And_QuotaCount(t *testing.T) {
 	sp.mu.Lock()
 	_, _ = sp.writeFile.WriteAt(raw, 0)
 	sp.writeBytes = int64(len(raw))
+	sp.segSizes[sp.writeSegID] = int64(len(raw))
+	sp.diskBytes.Store(int64(len(raw)))
 	sp.segCounts[sp.writeSegID] = 2
 	sp.pendingCount.Store(2)
 	sp.mu.Unlock()
 
-	recs, err := sp.ReadBatch(1)
+	recs, ack1, err := sp.PeekBatch(1)
 	if err != nil || len(recs) != 1 || recs[0].ID != 11 {
 		t.Fatalf("expected valid record 11 first, got %+v err=%v", recs, err)
 	}
-	// Second ReadBatch hits zero-tail on active segment: must recover cursor & clear HasPending!
-	recs2, err := sp.ReadBatch(10)
+	if err := sp.CommitBatch(ack1); err != nil {
+		t.Fatal(err)
+	}
+	// Second PeekBatch hits zero-tail on active segment: must recover cursor & clear HasPending!
+	recs2, _, err := sp.PeekBatch(10)
 	if err != nil || len(recs2) != 0 {
 		t.Fatalf("expected 0 records on corrupt tail, got %+v err=%v", recs2, err)
 	}
@@ -928,12 +958,15 @@ func TestDiskSpooler_ActiveSegmentCursorRecovery_And_QuotaCount(t *testing.T) {
 
 	var drained []*Record
 	for spQ.HasPending() {
-		batch, err := spQ.ReadBatch(10)
+		batch, ack, err := spQ.PeekBatch(10)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(batch) == 0 {
 			break
+		}
+		if err := spQ.CommitBatch(ack); err != nil {
+			t.Fatal(err)
 		}
 		drained = append(drained, batch...)
 	}
@@ -971,6 +1004,130 @@ func TestRecord_PoolCapLargeSlice(t *testing.T) {
 	if cap(r.Value) > maxPooledSliceCap || cap(r.Key) > maxPooledSliceCap {
 		t.Fatalf("expected ReleaseRecord to cap slice capacity <= %d, got key=%d val=%d",
 			maxPooledSliceCap, cap(r.Key), cap(r.Value))
+	}
+}
+
+func TestRecord_EncodeValidationAndDecodeExactLength(t *testing.T) {
+	// 1. Oversized uint16-prefixed Topic must return ErrInvalidRecordSize (not wrap around)
+	r := AcquireRecord()
+	defer ReleaseRecord(r)
+	r.Topic = strings.Repeat("a", 65536)
+	if _, err := r.Encode(nil); err != ErrInvalidRecordSize {
+		t.Fatalf("expected ErrInvalidRecordSize for >65535 topic, got %v", err)
+	}
+
+	// 2. Oversized header value must return ErrInvalidRecordSize
+	r.Topic = "ok"
+	r.Headers["k"] = strings.Repeat("v", 65536)
+	if _, err := r.Encode(nil); err != ErrInvalidRecordSize {
+		t.Fatalf("expected ErrInvalidRecordSize for >65535 header value, got %v", err)
+	}
+	delete(r.Headers, "k")
+
+	// 3. Trailing bytes inside valid-CRC body must fail DecodeRecord with ErrCorruptRecord (offset != bodyLen)
+	r.Target = "tgt"
+	r.Value = []byte("hello")
+	raw, err := r.Encode(nil)
+	if err != nil {
+		t.Fatalf("valid Encode failed: %v", err)
+	}
+	bodyLen := int(binary.BigEndian.Uint32(raw[:4]))
+	extendedBody := append(append([]byte(nil), raw[4:4+bodyLen]...), 0xAA, 0xBB)
+	badFrame := make([]byte, 4+len(extendedBody)+4)
+	binary.BigEndian.PutUint32(badFrame[:4], uint32(len(extendedBody)))
+	copy(badFrame[4:], extendedBody)
+	binary.BigEndian.PutUint32(badFrame[4+len(extendedBody):], crc32.ChecksumIEEE(extendedBody))
+	if _, _, err := DecodeRecord(bytes.NewReader(badFrame)); err != ErrCorruptRecord {
+		t.Fatalf("expected ErrCorruptRecord for trailing bytes (offset != bodyLen), got %v", err)
+	}
+}
+
+func TestDiskSpooler_TwoPhasePeekCommitAbort_And_MetaReconstruction(t *testing.T) {
+	dir := t.TempDir()
+	// 16 MiB maxSegmentSize must NOT pre-allocate 16 MiB on disk
+	sp, err := NewDiskSpooler(dir, 16*1024*1024, 64*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	batch := make([]*Record, 5)
+	for i := range batch {
+		r := AcquireRecord()
+		r.ID = uint64(i + 1)
+		r.Topic = "t/a"
+		r.Target = "t.a"
+		r.Value = []byte(fmt.Sprintf("msg-%d", i+1))
+		batch[i] = r
+	}
+	if err := sp.AppendBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range batch {
+		ReleaseRecord(r)
+	}
+
+	// Verify NO 16 MiB zero-preallocation occurred
+	info, err := os.Stat(sp.segPath(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() >= 4096 {
+		t.Fatalf("expected compact segment without 16 MiB zero preallocation, got %d bytes", info.Size())
+	}
+	if sp.DiskUsage() != info.Size() {
+		t.Fatalf("expected in-memory DiskUsage=%d, got %d", info.Size(), sp.DiskUsage())
+	}
+
+	// PeekBatch followed by AbortBatch must NOT advance cursor or lose records
+	peek1, ack1, err := sp.PeekBatch(3)
+	if err != nil || len(peek1) != 3 {
+		t.Fatalf("PeekBatch(3) failed: len=%d err=%v", len(peek1), err)
+	}
+	// Concurrent PeekBatch while in-flight must return nil (no duplicate delivery)
+	dupPeek, _, err := sp.PeekBatch(3)
+	if err != nil || len(dupPeek) != 0 {
+		t.Fatalf("expected nil from concurrent PeekBatch while in-flight, got len=%d err=%v", len(dupPeek), err)
+	}
+	sp.AbortBatch(ack1)
+
+	// Re-peek must return the exact same 3 records!
+	peek2, ack2, err := sp.PeekBatch(3)
+	if err != nil || len(peek2) != 3 || peek2[0].ID != 1 || peek2[2].ID != 3 {
+		t.Fatalf("expected same [1..3] after AbortBatch, got %+v err=%v", peek2, err)
+	}
+	if err := sp.CommitBatch(ack2); err != nil {
+		t.Fatal(err)
+	}
+	if sp.PendingCount() != 2 {
+		t.Fatalf("expected PendingCount=2 after committing 3 of 5, got %d", sp.PendingCount())
+	}
+	if err := sp.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt spool.meta with invalid JSON and reopen -> must reconstruct from spool_*.seg!
+	if err := os.WriteFile(filepath.Join(dir, "spool.meta"), []byte("{corrupt-json"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	spRec, err := NewDiskSpooler(dir, 16*1024*1024, 64*1024*1024)
+	if err != nil {
+		t.Fatalf("reopen with corrupt spool.meta failed: %v", err)
+	}
+	defer spRec.Close()
+
+	if !spRec.HasPending() || spRec.PendingCount() != 5 {
+		t.Fatalf("expected reconstructed spool to recover all 5 records in segment, got HasPending=%v count=%d",
+			spRec.HasPending(), spRec.PendingCount())
+	}
+	all, ackAll, err := spRec.PeekBatch(10)
+	if err != nil || len(all) != 5 {
+		t.Fatalf("expected 5 reconstructed records, got len=%d err=%v", len(all), err)
+	}
+	if err := spRec.CommitBatch(ackAll); err != nil {
+		t.Fatal(err)
+	}
+	if spRec.HasPending() {
+		t.Fatalf("expected empty spool after committing all reconstructed records")
 	}
 }
 

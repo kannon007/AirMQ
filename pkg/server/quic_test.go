@@ -210,7 +210,8 @@ func TestQUIC_CrossProtocol_TCP_TLS_WS_QUIC(t *testing.T) {
 
 	// 3. WebSocket Client connects and subscribes to "broadcast/alerts"
 	wsURL := url.URL{Scheme: "ws", Host: wsAddr, Path: "/mqtt"}
-	wsConn, _, err := websocket.DefaultDialer.Dial(wsURL.String(), nil)
+	wsDialer := websocket.Dialer{Subprotocols: []string{"mqtt"}}
+	wsConn, _, err := wsDialer.Dial(wsURL.String(), nil)
 	if err != nil {
 		t.Fatalf("Dial WS failed: %v", err)
 	}

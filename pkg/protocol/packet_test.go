@@ -506,4 +506,225 @@ func TestPatchPublishPacketID(t *testing.T) {
 	if PatchPublishPacketID([]byte{0xC0, 0x00}, 1) {
 		t.Fatalf("expected false for PINGREQ")
 	}
+
+	// PacketID == 0 must be rejected by both PublishPacket.Encode and PatchPublishPacketID
+	if _, err := (&PublishPacket{ProtocolLevel: V311, QoS: QoS1, Topic: "a/b", PacketID: 0}).Encode(); err != ErrProtocolViolation {
+		t.Fatalf("PublishPacket.Encode QoS1 PacketID=0: expected ErrProtocolViolation, got %v", err)
+	}
+	qos1Wire, err := (&PublishPacket{ProtocolLevel: V311, QoS: QoS1, Topic: "a/b", PacketID: 7}).Encode()
+	if err != nil {
+		t.Fatalf("Encode valid QoS1 failed: %v", err)
+	}
+	if PatchPublishPacketID(qos1Wire, 0) {
+		t.Fatalf("expected PatchPublishPacketID with packetID=0 to return false")
+	}
+}
+
+func TestShortestFormRemainingLength(t *testing.T) {
+	nonShortest := [][]byte{
+		{0x80, 0x00},
+		{0x85, 0x00},
+		{0x80, 0x80, 0x00},
+		{0x81, 0x80, 0x80, 0x00},
+	}
+	for _, tc := range nonShortest {
+		if _, _, err := DecodeRemainingLength(tc); err != ErrProtocolViolation {
+			t.Errorf("DecodeRemainingLength(%x): expected ErrProtocolViolation, got %v", tc, err)
+		}
+	}
+}
+
+func TestConnectProtocolNameLevelCrossValidation(t *testing.T) {
+	makeConnect := func(name string, level byte) []byte {
+		var b []byte
+		b = append(b, 0x00, byte(len(name)))
+		b = append(b, name...)
+		b = append(b, level, 0x02, 0x00, 0x3C) // CleanSession, KeepAlive=60
+		if level == V50 {
+			b = append(b, 0x00) // empty V5 properties
+		}
+		b = append(b, 0x00, 0x02, 'c', '1')
+		return b
+	}
+
+	// Valid combinations
+	for _, tc := range []struct {
+		name  string
+		level byte
+	}{
+		{"MQTT", V311},
+		{"MQTT", V50},
+		{"MQIsdp", V31},
+	} {
+		if _, err := DecodeConnect(makeConnect(tc.name, tc.level)); err != nil {
+			t.Fatalf("DecodeConnect(%q, %d) unexpected error: %v", tc.name, tc.level, err)
+		}
+	}
+
+	// Mismatched protocol name/level -> ErrUnsupportedProtocolVersion
+	for _, tc := range []struct {
+		name  string
+		level byte
+	}{
+		{"MQTT", V31},
+		{"MQTT", 6},
+		{"MQIsdp", V311},
+		{"MQIsdp", V50},
+	} {
+		if _, err := DecodeConnect(makeConnect(tc.name, tc.level)); err != ErrUnsupportedProtocolVersion {
+			t.Fatalf("DecodeConnect(%q, %d): expected ErrUnsupportedProtocolVersion, got %v", tc.name, tc.level, err)
+		}
+	}
+
+	// Unknown protocol name -> ErrProtocolViolation
+	if _, err := DecodeConnect(makeConnect("AMQP", V311)); err != ErrProtocolViolation {
+		t.Fatalf("DecodeConnect(AMQP, V311): expected ErrProtocolViolation, got %v", err)
+	}
+}
+
+func TestDecodePropertiesForCompliance(t *testing.T) {
+	// Illegal property for packet type (SessionExpiryInterval on PUBLISH)
+	illegalPubProp := []byte{0x05, PropSessionExpiryInterval, 0x00, 0x00, 0x00, 0x0A}
+	if _, _, err := DecodePropertiesFor(illegalPubProp, PUBLISH); err != ErrProtocolViolation {
+		t.Fatalf("SessionExpiryInterval on PUBLISH: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// Illegal property on SUBSCRIBE (ReasonString not allowed)
+	illegalSubProp := []byte{0x04, PropReasonString, 0x00, 0x01, 'x'}
+	if _, _, err := DecodePropertiesFor(illegalSubProp, SUBSCRIBE); err != ErrProtocolViolation {
+		t.Fatalf("ReasonString on SUBSCRIBE: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// Duplicate single-occurrence property (two ContentType on PUBLISH)
+	dupContentType := []byte{
+		0x08,
+		PropContentType, 0x00, 0x01, 'a',
+		PropContentType, 0x00, 0x01, 'b',
+	}
+	if _, _, err := DecodePropertiesFor(dupContentType, PUBLISH); err != ErrProtocolViolation {
+		t.Fatalf("duplicate ContentType on PUBLISH: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// Duplicate SubscriptionIdentifier rejected on SUBSCRIBE, allowed on PUBLISH
+	dupSubID := []byte{
+		0x04,
+		PropSubscriptionIdentifier, 0x01,
+		PropSubscriptionIdentifier, 0x02,
+	}
+	if _, _, err := DecodePropertiesFor(dupSubID, SUBSCRIBE); err != ErrProtocolViolation {
+		t.Fatalf("duplicate SubscriptionIdentifier on SUBSCRIBE: expected ErrProtocolViolation, got %v", err)
+	}
+	if props, _, err := DecodePropertiesFor(dupSubID, PUBLISH); err != nil || len(props.SubscriptionIdentifiers) != 2 {
+		t.Fatalf("multiple SubscriptionIdentifier on PUBLISH should succeed, got props=%+v err=%v", props, err)
+	}
+
+	// Boolean properties > 1 rejected
+	if _, _, err := DecodePropertiesFor([]byte{0x02, PropPayloadFormatIndicator, 0x02}, PUBLISH); err != ErrProtocolViolation {
+		t.Fatalf("PayloadFormatIndicator=2: expected ErrProtocolViolation, got %v", err)
+	}
+	if _, _, err := DecodePropertiesFor([]byte{0x02, PropRequestProblemInformation, 0x02}, CONNECT); err != ErrProtocolViolation {
+		t.Fatalf("RequestProblemInformation=2: expected ErrProtocolViolation, got %v", err)
+	}
+	if _, _, err := DecodePropertiesFor([]byte{0x02, PropRequestResponseInformation, 0x02}, CONNECT); err != ErrProtocolViolation {
+		t.Fatalf("RequestResponseInformation=2: expected ErrProtocolViolation, got %v", err)
+	}
+
+	// Wildcard ResponseTopic rejected
+	for _, rt := range []string{"reply/+/1", "reply/#"} {
+		raw := []byte{byte(3 + len(rt)), PropResponseTopic, 0x00, byte(len(rt))}
+		raw = append(raw, rt...)
+		if _, _, err := DecodePropertiesFor(raw, PUBLISH); err != ErrProtocolViolation {
+			t.Fatalf("ResponseTopic %q: expected ErrProtocolViolation, got %v", rt, err)
+		}
+	}
+
+	// CloneForForward strips non-forwardable control properties
+	pfi := byte(1)
+	mei := uint32(60)
+	sei := uint32(120)
+	alias := uint16(4)
+	wdi := uint32(15)
+	subID := 9
+	full := &Properties{
+		PayloadFormatIndicator:  &pfi,
+		MessageExpiryInterval:   &mei,
+		ContentType:             "text/plain",
+		ResponseTopic:           "resp/ok",
+		CorrelationData:         []byte("cid"),
+		UserProperties:          []UserPropertyEntry{{Key: "k", Value: "v"}},
+		SessionExpiryInterval:   &sei,
+		TopicAlias:              &alias,
+		WillDelayInterval:       &wdi,
+		SubscriptionIdentifier:  &subID,
+		SubscriptionIdentifiers: []int{9, 10},
+		ReasonString:            "internal",
+		ServerReference:         "other:1883",
+	}
+	fwd := full.CloneForForward()
+	if fwd.SessionExpiryInterval != nil || fwd.TopicAlias != nil || fwd.WillDelayInterval != nil ||
+		fwd.SubscriptionIdentifier != nil || len(fwd.SubscriptionIdentifiers) != 0 ||
+		fwd.ReasonString != "" || fwd.ServerReference != "" {
+		t.Fatalf("CloneForForward retained non-forwardable fields: %+v", fwd)
+	}
+	if fwd.PayloadFormatIndicator == nil || *fwd.PayloadFormatIndicator != 1 ||
+		fwd.MessageExpiryInterval == nil || *fwd.MessageExpiryInterval != 60 ||
+		fwd.ContentType != "text/plain" || fwd.ResponseTopic != "resp/ok" ||
+		string(fwd.CorrelationData) != "cid" || len(fwd.UserProperties) != 1 {
+		t.Fatalf("CloneForForward dropped forwardable fields: %+v", fwd)
+	}
+}
+
+func TestV311SubscribeDisconnectAndAckCompliance(t *testing.T) {
+	// V3.1.1 SUBSCRIBE reserved bits (bits 2..7 must be 0)
+	for _, opt := range []byte{0x04, 0x08, 0x10, 0x20, 0x40, 0x80} {
+		subPayload := []byte{0x00, 0x01, 0x00, 0x01, 'a', opt}
+		if _, err := DecodeSubscribe(subPayload, V311); err != ErrProtocolViolation {
+			t.Fatalf("V3.1.1 SUBSCRIBE opt=0x%02x: expected ErrProtocolViolation, got %v", opt, err)
+		}
+	}
+
+	// V3.1.1 DISCONNECT with non-empty payload must be rejected
+	if _, err := DecodeDisconnect([]byte{0x00}, V311); err != ErrProtocolViolation {
+		t.Fatalf("V3.1.1 non-empty DISCONNECT: expected ErrProtocolViolation, got %v", err)
+	}
+	if _, _, err := DecodePacket([]byte{DISCONNECT << 4, 0x01, 0x00}, V311); err != ErrProtocolViolation {
+		t.Fatalf("V3.1.1 DecodePacket non-empty DISCONNECT: expected ErrProtocolViolation, got %v", err)
+	}
+	if _, _, err := DecodePacket([]byte{DISCONNECT << 4, 0x00}, V311); err != nil {
+		t.Fatalf("V3.1.1 empty DISCONNECT should succeed, got %v", err)
+	}
+
+	// V3.1.1 / V3.1 PUBACK/PUBREC/PUBREL/PUBCOMP Encode must always emit 4 bytes (remLen=2)
+	props := &Properties{ReasonString: "v5 reason"}
+	acks := []struct {
+		name string
+		pkt  Packet
+		hdr  byte
+	}{
+		{"PUBACK", &PubackPacket{ProtocolLevel: V311, PacketID: 0x0102, ReasonCode: ReasonNotAuthorized, Properties: props}, PUBACK << 4},
+		{"PUBREC", &PubrecPacket{ProtocolLevel: V311, PacketID: 0x0102, ReasonCode: ReasonNotAuthorized, Properties: props}, PUBREC << 4},
+		{"PUBREL", &PubrelPacket{ProtocolLevel: V311, PacketID: 0x0102, ReasonCode: ReasonPacketIdentifierNotFound, Properties: props}, (PUBREL << 4) | 0x02},
+		{"PUBCOMP", &PubcompPacket{ProtocolLevel: V31, PacketID: 0x0102, ReasonCode: ReasonPacketIdentifierNotFound, Properties: props}, PUBCOMP << 4},
+	}
+	for _, tc := range acks {
+		wire, err := tc.pkt.Encode()
+		if err != nil {
+			t.Fatalf("%s Encode failed: %v", tc.name, err)
+		}
+		want := []byte{tc.hdr, 0x02, 0x01, 0x02}
+		if !bytes.Equal(wire, want) {
+			t.Fatalf("%s V3.1.1 wire mismatch: got %x, want %x", tc.name, wire, want)
+		}
+		if _, _, err := DecodePacketLimit(wire, DefaultMaxPacketSize, V311); err != nil {
+			t.Fatalf("%s V3.1.1 DecodePacketLimit valid 2-byte payload failed: %v", tc.name, err)
+		}
+		// V3.1.1 / V3.1 DecodePacketLimit must reject >2-byte ACK payloads
+		v5Ack := []byte{tc.hdr, 0x03, 0x01, 0x02, 0x00}
+		if _, _, err := DecodePacketLimit(v5Ack, DefaultMaxPacketSize, V311); err != ErrProtocolViolation {
+			t.Fatalf("%s V3.1.1 DecodePacketLimit 3-byte payload: expected ErrProtocolViolation, got %v", tc.name, err)
+		}
+		if _, _, err := DecodePacketLimit(v5Ack, DefaultMaxPacketSize, V31); err != ErrProtocolViolation {
+			t.Fatalf("%s V3.1 DecodePacketLimit 3-byte payload: expected ErrProtocolViolation, got %v", tc.name, err)
+		}
+	}
 }

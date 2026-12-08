@@ -121,8 +121,8 @@ func TestFuzz_MalformedPackets(t *testing.T) {
 		0x00, 0x3C, // KeepAlive 60
 	}
 	_, err := DecodeConnect(badProtoName)
-	if err != ErrInvalidProtocolName {
-		t.Fatalf("Expected ErrInvalidProtocolName, got %v", err)
+	if err != ErrProtocolViolation {
+		t.Fatalf("Expected ErrProtocolViolation, got %v", err)
 	}
 
 	// 2. Invalid CONNECT protocol version
@@ -133,8 +133,8 @@ func TestFuzz_MalformedPackets(t *testing.T) {
 		0x00, 0x3C, // KeepAlive 60
 	}
 	_, err = DecodeConnect(badProtoVer)
-	if err != ErrUnsupportedVersion {
-		t.Fatalf("Expected ErrUnsupportedVersion, got %v", err)
+	if err != ErrUnsupportedProtocolVersion {
+		t.Fatalf("Expected ErrUnsupportedProtocolVersion, got %v", err)
 	}
 
 	// 3. Truncated ClientID in CONNECT

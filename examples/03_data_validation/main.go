@@ -124,15 +124,12 @@ func main() {
 		log.Printf("MQTT Broker (带数据格式与字段校验) 正在运行在 %s", addr)
 		_ = broker.Start()
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		c, dErr := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if dErr == nil {
-			_ = c.Close()
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+	readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := broker.WaitReady(readyCtx); err != nil {
+		readyCancel()
+		log.Fatalf("等待 Broker 就绪超时: %v", err)
 	}
+	readyCancel()
 
 	// -------------------------------------------------------------------------
 	// 测试用例 1: 发送完全合规的 JSON 数据 -> 预期: 校验通过，业务后端成功接收
