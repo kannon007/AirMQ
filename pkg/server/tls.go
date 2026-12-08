@@ -405,7 +405,7 @@ func (ts *TLSServer) handleConn(rawConn net.Conn) {
 			offset += consumed
 
 			act := ts.server.handlePacket(clientConn, ctx, pkt)
-			if act != 0 { // gnet.Close is 1
+			if act == ActionClose {
 				return
 			}
 		}

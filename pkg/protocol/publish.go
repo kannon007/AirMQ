@@ -96,6 +96,37 @@ func (p *PublishPacket) Encode() ([]byte, error) {
 	return buf, nil
 }
 
+// PatchPublishPacketID patches the 2-byte big-endian Packet Identifier in-place inside an
+// already-encoded QoS 1/2 PUBLISH wire packet (MQTT 3.1.1 and MQTT 5.0).
+// Returns false if wire is not a valid QoS 1/2 PUBLISH frame.
+func PatchPublishPacketID(wire []byte, packetID uint16) bool {
+	if len(wire) < 6 {
+		return false
+	}
+	if (wire[0] >> 4) != PUBLISH {
+		return false
+	}
+	qos := (wire[0] >> 1) & 0x03
+	if qos == QoS0 || qos == 3 {
+		return false
+	}
+	remLen, varLen, err := DecodeRemainingLength(wire[1:])
+	if err != nil || varLen <= 0 || 1+varLen+remLen > len(wire) {
+		return false
+	}
+	topicStart := 1 + varLen
+	if topicStart+2 > len(wire) {
+		return false
+	}
+	topicLen := int(binary.BigEndian.Uint16(wire[topicStart:]))
+	pidOffset := topicStart + 2 + topicLen
+	if pidOffset+2 > 1+varLen+remLen {
+		return false
+	}
+	binary.BigEndian.PutUint16(wire[pidOffset:], packetID)
+	return true
+}
+
 // DecodePublish parses a PUBLISH packet from the raw buffer given flags and payload.
 func DecodePublish(flags byte, data []byte, protoLevel ...byte) (*PublishPacket, error) {
 	dup := (flags & 0x08) != 0

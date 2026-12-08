@@ -16,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/panjf2000/gnet/v2"
 	"github.com/quic-go/quic-go"
 
 	"github.com/kannon007/AirMQ/pkg/protocol"
@@ -379,7 +378,7 @@ func (ql *QUICListener) handleStream(clientConn *quicClientConn, ctx *ConnContex
 			offset += consumed
 
 			action := ql.dispatcher.ProcessPacket(clientConn, ctx, pkt)
-			if action == gnet.Close {
+			if action == ActionClose {
 				_ = clientConn.Close()
 				return
 			}

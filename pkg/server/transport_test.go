@@ -353,11 +353,10 @@ func TestMQTTS_mTLS_ClientCertAuth(t *testing.T) {
 	}
 
 	// Verify that the server extracted ClientCertCN correctly
-	val, ok := s.conns.Load("mtls-client-1")
+	entry, ok := s.conns.Load("mtls-client-1")
 	if !ok {
 		t.Fatalf("expected client to be registered in s.conns")
 	}
-	entry := val.(*clientEntry)
 	if entry.ctx.ClientCertCN != "device-sensor-alpha" {
 		t.Fatalf("expected ClientCertCN 'device-sensor-alpha', got '%s'", entry.ctx.ClientCertCN)
 	}

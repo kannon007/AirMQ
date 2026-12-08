@@ -40,6 +40,7 @@ type brokerConfig struct {
 	tlsConfig        *server.TLSConfig
 	wsConfig         *server.WSConfig
 	quicConfig       *server.QUICConfig
+	extraTransports  []server.TransportListener
 	pipelineConfig   *pipelineConfigWrapper
 	clusterConfig    *clusterConfigWrapper
 	pipelines        []pipelineBindingConfig
@@ -115,6 +116,16 @@ func WithReusePort(reusePort bool) Option {
 	}
 }
 
+// WithTransport registers a custom transport listener (implementing server.TransportListener)
+// that will be started alongside TCP/TLS/WS/QUIC and stopped cleanly on Broker.Stop.
+func WithTransport(l server.TransportListener) Option {
+	return func(c *brokerConfig) {
+		if l != nil {
+			c.extraTransports = append(c.extraTransports, l)
+		}
+	}
+}
+
 // WithStore injects a custom storage engine implementing store.MessageStore.
 func WithStore(s store.MessageStore) Option {
 	return func(c *brokerConfig) {
@@ -131,33 +142,18 @@ func WithMemoryStore() Option {
 	}
 }
 
-// WithPebbleStore initializes high-performance Pebble LSM-Tree storage.
-func WithPebbleStore(dataDir string) Option {
+// WithFileStore initializes the built-in zero-dependency pure-Go binary FileStore at dataDir.
+func WithFileStore(dataDir string) Option {
 	return func(c *brokerConfig) {
 		if c.initErr != nil {
 			return
 		}
-		ps, err := store.NewPebbleStore(dataDir)
+		fs, err := store.NewFileStore(dataDir)
 		if err != nil {
-			c.initErr = fmt.Errorf("failed to initialize pebble store at %q: %w", dataDir, err)
+			c.initErr = fmt.Errorf("failed to initialize file store at %q: %w", dataDir, err)
 			return
 		}
-		replaceStore(c, ps)
-	}
-}
-
-// WithBadgerStore initializes BadgerDB key-value storage.
-func WithBadgerStore(dataDir string) Option {
-	return func(c *brokerConfig) {
-		if c.initErr != nil {
-			return
-		}
-		bs, err := store.NewBadgerStore(dataDir)
-		if err != nil {
-			c.initErr = fmt.Errorf("failed to initialize badger store at %q: %w", dataDir, err)
-			return
-		}
-		replaceStore(c, bs)
+		replaceStore(c, fs)
 	}
 }
 

@@ -26,28 +26,143 @@ type clientEntry struct {
 	ctx  *ConnContext
 }
 
-// gnetClientConn wraps a gnet.Conn to satisfy the ClientConn interface thread-safely.
+const maxCoalesceRetainCap = 64 * 1024
+
+// gnetClientConn wraps a gnet.Conn with a double-buffered, self-flushing coalescing writer.
+// At most one AsyncWrite is ever in flight per connection, preserving strict FIFO packet order,
+// conforming to io.Writer (never retaining caller slices), and collapsing burst writes into
+// single syscalls with zero timer latency.
 type gnetClientConn struct {
-	c gnet.Conn
+	c            gnet.Conn
+	mu           sync.Mutex
+	bufs         [2][]byte
+	writeIdx     int
+	flushing     bool
+	closePending bool
 }
 
-// NewGnetClientConn creates a thread-safe ClientConn from a gnet.Conn.
+// NewGnetClientConn creates a thread-safe coalescing ClientConn from a gnet.Conn.
 func NewGnetClientConn(c gnet.Conn) ClientConn {
 	return &gnetClientConn{c: c}
 }
 
 func (g *gnetClientConn) Write(b []byte) (int, error) {
-	err := g.c.AsyncWrite(b, nil)
-	if err != nil {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	g.mu.Lock()
+	if g.closePending {
+		g.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	g.bufs[g.writeIdx] = append(g.bufs[g.writeIdx], b...)
+	if g.flushing {
+		g.mu.Unlock()
+		return len(b), nil
+	}
+	g.flushing = true
+	idx := g.writeIdx
+	g.writeIdx ^= 1
+	batch := g.bufs[idx]
+	g.mu.Unlock()
+
+	if err := g.c.AsyncWrite(batch, g.onFlushDone); err != nil {
+		g.mu.Lock()
+		g.flushing = false
+		g.bufs[0] = nil
+		g.bufs[1] = nil
+		g.mu.Unlock()
 		return 0, err
 	}
 	return len(b), nil
 }
 
 func (g *gnetClientConn) WriteAndClose(b []byte) error {
-	return g.c.AsyncWrite(b, func(c gnet.Conn, err error) error {
-		return c.Close()
-	})
+	g.mu.Lock()
+	if g.closePending {
+		g.mu.Unlock()
+		return nil
+	}
+	g.closePending = true
+	if len(b) > 0 {
+		g.bufs[g.writeIdx] = append(g.bufs[g.writeIdx], b...)
+	}
+	if g.flushing {
+		g.mu.Unlock()
+		return nil
+	}
+	if len(g.bufs[g.writeIdx]) == 0 {
+		g.mu.Unlock()
+		return g.c.Close()
+	}
+	g.flushing = true
+	idx := g.writeIdx
+	g.writeIdx ^= 1
+	batch := g.bufs[idx]
+	g.mu.Unlock()
+
+	if err := g.c.AsyncWrite(batch, g.onFlushDone); err != nil {
+		g.mu.Lock()
+		g.flushing = false
+		g.bufs[0] = nil
+		g.bufs[1] = nil
+		g.mu.Unlock()
+		_ = g.c.Close()
+		return err
+	}
+	return nil
+}
+
+func (g *gnetClientConn) onFlushDone(c gnet.Conn, err error) error {
+	for round := 0; ; round++ {
+		g.mu.Lock()
+		sentIdx := g.writeIdx ^ 1
+		if cap(g.bufs[sentIdx]) <= maxCoalesceRetainCap {
+			g.bufs[sentIdx] = g.bufs[sentIdx][:0]
+		} else {
+			g.bufs[sentIdx] = nil
+		}
+
+		if err != nil {
+			g.bufs[g.writeIdx] = nil
+			g.flushing = false
+			shouldClose := g.closePending
+			g.mu.Unlock()
+			if shouldClose {
+				_ = c.Close()
+			}
+			return nil
+		}
+
+		if len(g.bufs[g.writeIdx]) == 0 {
+			g.flushing = false
+			shouldClose := g.closePending
+			g.mu.Unlock()
+			if shouldClose {
+				return c.Close()
+			}
+			return nil
+		}
+
+		idx := g.writeIdx
+		g.writeIdx ^= 1
+		batch := g.bufs[idx]
+		g.mu.Unlock()
+
+		if round < 3 {
+			// Already executing on the connection's eventloop goroutine: write directly.
+			_, err = c.Write(batch)
+			continue
+		}
+		if aerr := c.AsyncWrite(batch, g.onFlushDone); aerr != nil {
+			g.mu.Lock()
+			g.flushing = false
+			g.bufs[0] = nil
+			g.bufs[1] = nil
+			g.mu.Unlock()
+		}
+		return nil
+	}
 }
 
 func (g *gnetClientConn) Close() error {
@@ -98,6 +213,7 @@ type ConnContext struct {
 	closing            atomic.Bool
 	hasOfflineOverflow atomic.Bool
 	entry              *clientEntry
+	conn               ClientConn
 
 	mu                   sync.Mutex
 	TopicAliases         map[uint16]string
@@ -116,7 +232,6 @@ func NewConnContext() *ConnContext {
 		ConnectedAt:   now,
 		ProtocolLevel: protocol.V311,
 		Transport:     "tcp",
-		TopicAliases:  make(map[uint16]string),
 	}
 	ctx.protocolLevel.Store(uint32(protocol.V311))
 	ctx.lastActiveNano.Store(now.UnixNano())

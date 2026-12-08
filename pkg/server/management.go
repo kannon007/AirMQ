@@ -90,10 +90,8 @@ func paginateBounds(page, limit, total int) (int, int, bool) {
 func (s *Server) GetClients(page, limit int, query string) ([]ClientSummary, int) {
 	var all []ClientSummary
 
-	s.conns.Range(func(key, value any) bool {
-		clientID, _ := key.(string)
-		entry, ok := value.(*clientEntry)
-		if !ok || entry == nil {
+	s.conns.Range(func(clientID string, entry *clientEntry) bool {
+		if entry == nil {
 			return true
 		}
 
@@ -165,7 +163,7 @@ func (s *Server) GetClients(page, limit int, query string) ([]ClientSummary, int
 
 // GetClientDetail retrieves in-depth information about a specific client.
 func (s *Server) GetClientDetail(clientID string) (*ClientDetail, bool) {
-	entryVal, ok := s.conns.Load(clientID)
+	entry, ok := s.conns.Load(clientID)
 	if !ok {
 		// Check if persistent session exists offline
 		if sess, exists := s.sessionMgr.Get(clientID); exists && sess != nil {
@@ -193,7 +191,6 @@ func (s *Server) GetClientDetail(clientID string) (*ClientDetail, bool) {
 		return nil, false
 	}
 
-	entry := entryVal.(*clientEntry)
 	username := ""
 	transport := "tcp"
 	proto := "MQTT 3.1.1"
@@ -252,12 +249,11 @@ func (s *Server) GetClientDetail(clientID string) (*ClientDetail, bool) {
 
 // KickClient forces disconnect of an active client.
 func (s *Server) KickClient(clientID string) error {
-	entryVal, ok := s.conns.Load(clientID)
+	entry, ok := s.conns.Load(clientID)
 	if !ok {
 		return fmt.Errorf("client %q not found or not connected", clientID)
 	}
 
-	entry := entryVal.(*clientEntry)
 	if entry.conn != nil {
 		_ = entry.conn.Close()
 	}

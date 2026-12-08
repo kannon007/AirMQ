@@ -6,7 +6,7 @@ import (
 )
 
 func TestTopicTreeBasic(t *testing.T) {
-	tree := NewTopicTree(nil)
+	tree := NewTopicTree()
 
 	tree.Subscribe("sensor/temperature/living", "client1", 0)
 	tree.Subscribe("sensor/+/living", "client2", 1)
@@ -49,7 +49,7 @@ func TestTopicTreeBasic(t *testing.T) {
 }
 
 func TestSharedSubscriptions(t *testing.T) {
-	tree := NewTopicTree(nil)
+	tree := NewTopicTree()
 
 	// Two clients in the same shared group "workers"
 	tree.Subscribe("$share/workers/tasks/#", "worker-1", 1)
@@ -83,7 +83,7 @@ func TestSharedSubscriptions(t *testing.T) {
 }
 
 func TestRouter_AllDataWildcardAndShared(t *testing.T) {
-	router := NewRouter(nil)
+	router := NewRouter()
 
 	// 1. Regular subscriber to ALL data: '#'
 	router.Subscribe("#", "all-data-consumer", 1)
@@ -133,7 +133,7 @@ func TestRouter_AllDataWildcardAndShared(t *testing.T) {
 }
 
 func TestTopicTree_DollarSystemTopic_WildcardIsolation(t *testing.T) {
-	tree := NewTopicTree(nil)
+	tree := NewTopicTree()
 
 	// Sub1 subscribes to '#' (global wildcard)
 	tree.Subscribe("#", "wildcard-sub", 1)
@@ -165,7 +165,7 @@ func TestTopicTree_DollarSystemTopic_WildcardIsolation(t *testing.T) {
 }
 
 func TestTrie_OverlappingSubIDsAndSharedMerge(t *testing.T) {
-	router := NewRouter(nil)
+	router := NewRouter()
 
 	// Overlapping subscriptions for same client with different SubscriptionIDs
 	router.Subscribe("devices/+/temp", "c1", 0, SubOption{SubscriptionID: 11, NoLocal: true, RetainAsPublished: false})
@@ -201,7 +201,7 @@ func TestTrie_OverlappingSubIDsAndSharedMerge(t *testing.T) {
 }
 
 func TestTrie_SharedOnlineFilterRoundRobin(t *testing.T) {
-	tree := NewTopicTree(nil)
+	tree := NewTopicTree()
 	tree.Subscribe("$share/pool/jobs/+", "w1", 1)
 	tree.Subscribe("$share/pool/jobs/+", "w2", 1)
 	tree.Subscribe("$share/pool/jobs/+", "w3", 1)
@@ -239,7 +239,7 @@ func TestTrie_SharedOnlineFilterRoundRobin(t *testing.T) {
 }
 
 func TestRouter_WildcardFastPathRecomputeAndSharedCursorPrune(t *testing.T) {
-	r := NewRouter(nil)
+	r := NewRouter()
 	r.Subscribe("exact/topic", "c1", 1)
 	if r.hasWildSub.Load() {
 		t.Fatalf("expected hasWildSub=false for exact subscription")
@@ -294,7 +294,7 @@ func TestRouter_WildcardFastPathRecomputeAndSharedCursorPrune(t *testing.T) {
 }
 
 func BenchmarkTopicTreeMatch(b *testing.B) {
-	tree := NewTopicTree(nil)
+	tree := NewTopicTree()
 	// Seed 1000 subscriptions
 	for i := 0; i < 1000; i++ {
 		tree.Subscribe("sensor/+/reading", "c1", 1)
@@ -309,7 +309,7 @@ func BenchmarkTopicTreeMatch(b *testing.B) {
 }
 
 func BenchmarkRouterFastPath(b *testing.B) {
-	router := NewRouter(nil)
+	router := NewRouter()
 	for i := 0; i < 1000; i++ {
 		topic := fmt.Sprintf("device/sensor/%d", i)
 		router.Subscribe(topic, "sub_client_1", 0)
@@ -322,7 +322,7 @@ func BenchmarkRouterFastPath(b *testing.B) {
 }
 
 func BenchmarkRouterMatchBytes(b *testing.B) {
-	router := NewRouter(nil)
+	router := NewRouter()
 	for i := 0; i < 1000; i++ {
 		topic := fmt.Sprintf("device/sensor/%d", i)
 		router.Subscribe(topic, "sub_client_1", 0)
@@ -332,5 +332,59 @@ func BenchmarkRouterMatchBytes(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = router.MatchBytes(rawTopic)
+	}
+}
+
+func TestRouter_EdgeSlashesAndConcurrentRace(t *testing.T) {
+	r := NewRouter()
+	r.Subscribe("/#", "slash-hash", 0)
+	r.Subscribe("/+", "slash-plus", 0)
+	r.Subscribe("a/b/#", "ab-hash", 1)
+	r.Subscribe("a/", "a-trailing", 0)
+
+	if subs := r.Match("/foo"); len(subs) != 2 {
+		t.Fatalf("expected /foo to match /# and /+, got %+v", subs)
+	}
+	if subs := r.Match("a/b"); len(subs) != 1 || subs[0].ClientID != "ab-hash" {
+		t.Fatalf("expected a/b to match a/b/#, got %+v", subs)
+	}
+	if subs := r.Match("a/"); len(subs) != 1 || subs[0].ClientID != "a-trailing" {
+		t.Fatalf("expected a/ to match a/, got %+v", subs)
+	}
+	if !TopicFilterMatches("a/b/#", "a/b") || !TopicFilterMatches("/#", "/foo") || TopicFilterMatches("#", "$SYS/x") {
+		t.Fatalf("TopicFilterMatches edge check failed")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 500; i++ {
+			t := fmt.Sprintf("sensors/zone-%d/temp", i%32)
+			r.Subscribe(t, "c-race", 0)
+			r.Subscribe("sensors/+/temp", "c-wild", 1)
+			r.Unsubscribe(t, "c-race")
+			if i%10 == 0 {
+				r.Unsubscribe("sensors/+/temp", "c-wild")
+			}
+		}
+	}()
+	var scratch [16]Subscriber
+	for i := 0; i < 2000; i++ {
+		_ = r.MatchInto("sensors/zone-3/temp", scratch[:0], nil)
+	}
+	<-done
+}
+
+func BenchmarkRouter_MatchInto_Wildcard(b *testing.B) {
+	router := NewRouter()
+	router.Subscribe("sensor/+/reading", "c1", 1)
+	router.Subscribe("sensor/temperature/#", "c2", 2)
+	router.Subscribe("device/status", "c3", 0)
+
+	var scratch [16]Subscriber
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = router.MatchInto("sensor/temperature/reading", scratch[:0], nil)
 	}
 }

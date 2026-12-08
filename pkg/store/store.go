@@ -1,12 +1,6 @@
 package store
 
 import (
-	"bytes"
-	"fmt"
-	"hash/fnv"
-	"strconv"
-	"sync"
-
 	"github.com/kannon007/AirMQ/pkg/protocol"
 )
 
@@ -245,51 +239,4 @@ func clonePersistedSession(sess *PersistedSession) *PersistedSession {
 		cp.QoS2Inflight = append([]uint16(nil), sess.QoS2Inflight...)
 	}
 	return cp
-}
-
-func offlinePrefix(clientID string) []byte {
-	return []byte(fmt.Sprintf("off:%d:%s:", len(clientID), clientID))
-}
-
-func offlineKey(clientID string, seq uint64) []byte {
-	return []byte(fmt.Sprintf("off:%d:%s:%020d", len(clientID), clientID, seq))
-}
-
-func sessionKey(clientID string) []byte {
-	return []byte("sess:" + clientID)
-}
-
-func parseOfflineSeq(key []byte) (uint64, bool) {
-	idx := bytes.LastIndexByte(key, ':')
-	if idx < 0 || idx+1 >= len(key) {
-		return 0, false
-	}
-	v, err := strconv.ParseUint(string(key[idx+1:]), 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return v, true
-}
-
-type offlineShard struct {
-	mu     sync.Mutex
-	counts map[string]int
-}
-
-type offlineTracker struct {
-	shards [64]*offlineShard
-}
-
-func newOfflineTracker() *offlineTracker {
-	t := &offlineTracker{}
-	for i := range t.shards {
-		t.shards[i] = &offlineShard{counts: make(map[string]int)}
-	}
-	return t
-}
-
-func (t *offlineTracker) shard(clientID string) *offlineShard {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(clientID))
-	return t.shards[h.Sum32()%64]
 }

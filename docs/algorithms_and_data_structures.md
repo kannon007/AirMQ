@@ -1,15 +1,13 @@
-# AirMQ 核心算法与数据结构深度解析 (Algorithms & Data Structures)
+# AirMQ 核心算法与数据结构解析 (Algorithms & Data Structures)
 
-AirMQ 能够实现 **`Pipe.Execute` 内存微基准 627万+ msg/s**、**~8,210 万次/秒主题精确匹配 (`12.18ns/op`)** 以及 **1.09ns 极速原子穿透**，核心归功于底层在计算机体系结构、硬件缓存行（CPU Cache Line）、零内存分配（0-Alloc）以及无锁并发（Lock-Free）层面的深度算法与数据结构创新。
-
-本文档深度剖析 AirMQ 内部九大核心算法与关键数据结构的设计细节、内存布局与工程实现。
+本文档介绍 AirMQ 内部关键算法与数据结构的设计与实现，包括无锁 Copy-On-Write 主题树、64 分片缓存行对齐路由与连接表、位图 PacketID 分配器、零依赖二进制 `FileStore` 以及分段磁盘缓冲队列。
 
 ---
 
 ## 目录
 
-1. [路由与匹配算法：ART 基数树与 Token 字典压缩](#1-路由与匹配算法art-基数树与-token-字典压缩)
-2. [O(1) 读无锁快速路径：Copy-On-Write 与原子指针快照](#2-o1-读无锁快速路径copy-on-write-与原子指针快照)
+1. [路由与匹配算法：无锁 Copy-On-Write 不可变主题树](#1-路由与匹配算法无锁-copy-on-write-不可变主题树)
+2. [64 分片精确路由表与零分配 `MatchInto`](#2-64-分片精确路由表与零分配-matchinto)
 3. [硬件级 O(1) 报文标识分配：65536 位图与 TZCNT 汇编指令](#3-硬件级-o1-报文标识分配65536-位图与-tzcnt-汇编指令)
 4. [缓存行对齐无伪共享环形队列：Sharded RingBuffer](#4-缓存行对齐无伪共享环形队列sharded-ringbuffer)
 5. [零冗余拷贝缓冲池复用与 1-to-N 共享编码扇出](#5-零冗余拷贝缓冲池复用与-1-to-n-共享编码扇出)
@@ -20,81 +18,38 @@ AirMQ 能够实现 **`Pipe.Execute` 内存微基准 627万+ msg/s**、**~8,210 �
 
 ---
 
-## 1. 路由与匹配算法：ART 基数树与 Token 字典压缩
+## 1. 路由与匹配算法：无锁 Copy-On-Write 不可变主题树
 
 ### 1.1 传统方案的痛点
-在传统 MQTT Broker 中，主题树（Topic Tree）通常采用字符逐级分裂的 Trie 树。每一级节点存储一段 `string`，匹配时频繁进行字符串截断、哈希运算与内存分配。当面临万级订阅与复杂通配符（如 `sensor/+/temp/#`）时，CPU 频繁遭遇 L1/L2 Cache Miss，导致推流吞吐严重劣化。
+传统 MQTT Broker 的主题树通常用一把全局 `sync.RWMutex` 保护，匹配时还要 `strings.Split(topic, "/")` 分配切片，并在结果阶段用 `map[string]Subscriber` 去重。只要集群里存在哪怕一个 `#` 或 `+` 通配符订阅，所有发布请求都会在锁竞争与临时堆分配上消耗大量 CPU。
 
-### 1.2 Token Interning 字典双向映射
-AirMQ 引入了编译器级的 **Token Interning（词元驻留）** 算法（参见 [`pkg/trie/token.go`](../pkg/trie/token.go)）：
-- 将所有出现的字符串主题分段，动态映射并双向固化为一个唯一的 32 位整型（`uint32`）；
-- 保留特殊词元：`0: TokenRoot`, `1: TokenPlus (+)` , `2: TokenHash (#)`；
-- 自定义主题词元从 `3` 开始单调原子自增。
-
-```text
-主题字符串: "factory / workshop_A / sensor_01 / temperature"
-             │           │              │             │
-Token 字典: [ 102 ]     [ 103 ]        [ 104 ]       [ 105 ]
-```
-
-### 1.3 紧凑基数树结构与自适应剪枝
-在基数树节点 [`Node`](../pkg/trie/trie.go) 中，子节点索引全部退化为以 `uint32` 为键的紧凑哈希或紧凑数组：
+### 1.2 不可变节点与原子根节点替换
+AirMQ 的通配符主题树（参见 [`pkg/trie/trie.go`](../pkg/trie/trie.go)）采用 **Copy-On-Write（COW）不可变节点 + `atomic.Pointer[cowNode]`**：
 
 ```go
-type Node struct {
-    tokenID          uint32
-    hasWildcardChild bool                             // 剪枝标记：若子分支无通配符，遍历时直接短路
-    subscribers      map[string]Subscriber            // 普通订阅者 clientID -> Subscriber
-    sharedSubs       map[string]map[string]Subscriber // MQTT 5.0 共享订阅组分组
-    children         map[uint32]*Node                 // 纯整型多路分支
+type cowNode struct {
+    children   map[string]*cowNode // 精确子段映射（发布后只读）
+    plusChild  *cowNode            // '+' 单层通配符子节点
+    hashChild  *cowNode            // '#' 多层通配符子节点
+    subs       []Subscriber        // 普通订阅者只读切片
+    sharedSubs []*sharedGroup      // MQTT 5.0 共享订阅组（原子轮询游标）
 }
 ```
 
-#### 算法优势：
-1. **指令级加速**：节点查找从昂贵的 `memcmp` 字符串遍历，转变为单 CPU 周期的整数比较；
-2. **通配符短路剪枝**：如果一个分支节点的 `hasWildcardChild == false`，在遇到带有通配符的查询时可直接忽略该分支，无需进行递归下降回溯；
-3. **内存节省 70%+**：每个分段仅占用 4 字节整型，树深度遍历过程完全处于 CPU L1 缓存行中。
+- **读路径（Publish）零锁**：仅做一次 `t.root.Load()` 获取当前只读快照，随后通过零分配的 `/` 游标扫描递归遍历，全程不加任何互斥锁或读写锁。
+- **写路径（Subscribe / Unsubscribe）路径复制**：在写锁保护下，只浅拷贝从根节点到目标叶节点这一条路径（深度通常为 3~6 层），最后原子替换 `t.root.Store(newRoot)`，旧树由 Go GC 自动回收。
+- **零分配去重与合并**：当调用方传入栈上预分配切片（如 `var scratch [32]trie.Subscriber`）调用 `MatchInto(topic, scratch[:0], isOnline)` 时，匹配与去重直接在调用方栈缓冲中完成，通配符匹配也能做到 **0 B/op、0 allocs/op**（i5-12450H 实测约 83~123 ns/op）。
 
 ---
 
-## 2. O(1) 读无锁快速路径：Copy-On-Write 与原子指针快照
+## 2. 64 分片精确路由表与零分配 `MatchInto`
 
-### 2.1 读写极端不平衡模型
-物联网消息流转具有典型特征：**消息发布（读订阅关系）频率极高（每秒数百万次），而客户端订阅/退订（写订阅关系）频率极低（每分钟数十次）**。
+### 2.1 精确订阅与通配符订阅彻底分离
+在 [`pkg/trie/fastpath.go`](../pkg/trie/fastpath.go) 中，`Router` 将不含 `+`/`#` 和 `$share/` 的精确订阅放在 **64 分片、128 字节缓存行填充对齐的精确表**中，每个分片维护一个 `atomic.Pointer[map[string][]Subscriber]`；通配符与共享订阅则独立存放在 COW `TopicTree` 中。
 
-AirMQ 设计了 **Fast-Path 读写分离架构**（参见 [`pkg/trie/fastpath.go`](../pkg/trie/fastpath.go)）：
-
-```mermaid
-flowchart TD
-    Pub[客户端发布消息: topic] --> CheckWild{全局是否存在通配符订阅?\nhasWildSub.Load()}
-    CheckWild -- false (绝大多数场景) --> AtomicRead[atomic.Pointer 加载只读 Map 快照]
-    AtomicRead --> O1[O(1) 无锁直接取出订阅者切片\n0 Mutex | 0 Alloc | 12.18ns]
-    CheckWild -- true --> TrieTraverse[降级进入 ART 基数树递归遍历]
-    
-    Sub[客户端订阅/退订] --> MutexLock[写互斥锁 Lock]
-    MutexLock --> Rebuild[COW 复制构建全新 Map 副本]
-    Rebuild --> AtomicStore[atomic.Pointer.Store() 原子指针无锁替换]
-    AtomicStore --> Unlock[释放写锁 Unlock]
-```
-
-### 2.2 编译器逃逸优化深度利用
-在网络层直接收到 TCP 报文时，主题仅以字节切片 `[]byte` 形式存在。常规写法 `string(topicBytes)` 会触发一次堆内存分配（allocs）。
-
-AirMQ 利用 Go 编译器内部优化：**当且仅当把 `string(b)` 直接用作 map 查找的 key 时，Go 编译器不会为该 string 在堆上分配内存**：
-
-```go
-func (r *Router) MatchBytes(topic []byte) []Subscriber {
-    if !r.hasWildSub.Load() {
-        cache := r.fastCache.Load()
-        if cache != nil {
-            // 编译器逃逸黑科技：string(topic) 仅作为只读键，不发生内存逃逸与堆分配！
-            return (*cache)[string(topic)]
-        }
-    }
-    return r.tree.Match(string(topic))
-}
-```
-**实测结果**：在百万发布并发下，精确匹配耗时仅需 **12.18ns/op**，产生 **0 B/op** 堆内存分配！
+- **不会因单个通配符订阅而使精确订阅退化**：即使系统中有通配符订阅（如 `$SYS/#`），精确订阅依然走 64 分片原子指针查表，再叠加一次无锁 COW 通配符树遍历，互不拖累。
+- **写操作 O(1) 分片隔离**：订阅/退订精确主题只影响对应分片（1/64 桶），避免全量克隆大 map 造成的 $O(N^2)$ 抖动。
+- **零拷贝字节查表**：`MatchBytes(topic []byte)` 利用 Go 编译器对 `m[string(b)]` 的只读键优化，不触发 `[]byte -> string` 堆拷贝。实测精确匹配耗时 **~20~25 ns/op、0 B/op、0 allocs/op**。
 
 ---
 

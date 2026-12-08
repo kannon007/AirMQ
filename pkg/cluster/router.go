@@ -25,8 +25,8 @@ type ClusterRouter struct {
 func NewClusterRouter(localNodeID string, rpcClient ClusterRPC) *ClusterRouter {
 	return &ClusterRouter{
 		localNodeID:       localNodeID,
-		remoteTree:        trie.NewTopicTree(nil),
-		remoteRegularTree: trie.NewTopicTree(nil),
+		remoteTree:        trie.NewTopicTree(),
+		remoteRegularTree: trie.NewTopicTree(),
 		sharedGroupTrees:  make(map[string]*trie.TopicTree),
 		nodeTopics:        make(map[string]map[string]struct{}),
 		localTopics:       make(map[string]int),
@@ -62,7 +62,7 @@ func (cr *ClusterRouter) SetRemoteEpoch(remoteNodeID string, epoch uint64) {
 func (cr *ClusterRouter) subscribeSharedLocked(group, topic, nodeID string) {
 	gt, ok := cr.sharedGroupTrees[group]
 	if !ok {
-		gt = trie.NewTopicTree(nil)
+		gt = trie.NewTopicTree()
 		cr.sharedGroupTrees[group] = gt
 	}
 	gt.Subscribe(topic, nodeID, 1)

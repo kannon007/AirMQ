@@ -245,6 +245,14 @@ func (b *Broker) Start() error {
 		}
 	}
 
+	for _, tr := range b.cfg.extraTransports {
+		b.srv.RegisterListener(tr)
+		if err := tr.Start(b.srv); err != nil {
+			cleanupOnStartErr()
+			return fmt.Errorf("failed to start custom transport %q: %w", tr.Name(), err)
+		}
+	}
+
 	if err := b.srv.Start(); err != nil {
 		cleanupOnStartErr()
 		return err

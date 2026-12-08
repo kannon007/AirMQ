@@ -46,7 +46,7 @@ import (
 )
 
 func main() {
-	// 1. 初始化纯净的 Broker 实例 (支持 Memory / Pebble / BadgerDB)
+	// 1. 初始化纯净的 Broker 实例 (支持 Memory / FileStore)
 	b, err := core.NewBroker(
 		core.WithTCP(":1883"),
 		core.WithMemoryStore(),

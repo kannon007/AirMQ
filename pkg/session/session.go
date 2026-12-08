@@ -33,19 +33,17 @@ type Session struct {
 }
 
 // NewSession creates an active or clean session for a client.
+// Maps are allocated lazily on first use to keep idle connection memory minimal.
 func NewSession(clientID string, cleanSession bool) *Session {
 	now := time.Now()
 	return &Session{
-		ClientID:      clientID,
-		CleanSession:  cleanSession,
-		Subscriptions: make(map[string]byte),
-		subOpts:       make(map[string]trie.SubOption),
-		Inflight:      NewInflightQueue(1024),
-		PacketIDs:     NewPacketIDAllocator(),
-		QoS2Inflight:  make(map[uint16]*protocol.PublishPacket),
-		ConnectedAt:   now,
-		LastActiveAt:  now,
-		IsConnected:   true,
+		ClientID:     clientID,
+		CleanSession: cleanSession,
+		Inflight:     NewInflightQueue(1024),
+		PacketIDs:    NewPacketIDAllocator(),
+		ConnectedAt:  now,
+		LastActiveAt: now,
+		IsConnected:  true,
 	}
 }
 
@@ -163,13 +161,17 @@ func (s *Session) AddSubscription(topic string, qos byte) {
 func (s *Session) AddSubscriptionOpt(topic string, qos byte, opt trie.SubOption) {
 	s.mu.Lock()
 	if s.Subscriptions == nil {
-		s.Subscriptions = make(map[string]byte)
-	}
-	if s.subOpts == nil {
-		s.subOpts = make(map[string]trie.SubOption)
+		s.Subscriptions = make(map[string]byte, 2)
 	}
 	s.Subscriptions[topic] = qos
-	s.subOpts[topic] = opt
+	if opt != (trie.SubOption{}) {
+		if s.subOpts == nil {
+			s.subOpts = make(map[string]trie.SubOption, 2)
+		}
+		s.subOpts[topic] = opt
+	} else if s.subOpts != nil {
+		delete(s.subOpts, topic)
+	}
 	s.mu.Unlock()
 }
 

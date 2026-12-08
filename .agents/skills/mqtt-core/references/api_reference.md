@@ -38,9 +38,9 @@ func (b *Broker) Server() *server.Server
 | `WithReusePort(reusePort)` | `bool` | `true` | 是否开启系统底层套接字 `SO_REUSEPORT` 特性。 |
 | `WithStore(s)` | `store.MessageStore` | - | 注入开发者自定义实现的底层存储引擎。 |
 | `WithMemoryStore()` | - | 默认启用 | 内存级会话与 Retain 存储，纳秒级读写，重启不保留。 |
-| `WithPebbleStore(dataDir)` | `string` | - | 挂载基于 CockroachDB Pebble LSM-Tree 的纯 Go 持久化存储引擎（支持会话/订阅恢复）。 |
-| `WithBadgerStore(dataDir)` | `string` | - | 挂载 BadgerDB WiscKey Key-Value 高性能嵌入式持久化存储。 |
-| `WithSyncWrites(sync)` | `bool` | `false` | 控制 Pebble/Badger 存储是否每次写入同步 fsync 刷盘。 |
+| `WithFileStore(dataDir)` | `string` | - | 挂载内置零依赖纯 Go 二进制持久化存储（`state.wal`/`state.snap` + 分段离线队列，支持会话/订阅恢复）。 |
+| `WithSyncWrites(sync)` | `bool` | `false` | 控制 `FileStore` 是否每次写入同步 fsync 刷盘。 |
+| `WithTransport(l)` | `server.TransportListener` | - | 注入自定义传输监听器，随 `Start()` 启动并随 `Stop()` 优雅关闭。 |
 | `WithMaxOfflinePerClient(limit)` | `int` | `10000` | 配置单客户端离线消息队列上限（`<= 0` 表示不限制）。 |
 | `WithHookManager(mgr)` | `*hook.Manager` | - | 配置自定义生命周期与认证钩子管理器。 |
 | `WithHook(h)` | `Hook` | - | 注册单个认证、鉴权或消息生命周期钩子。 |

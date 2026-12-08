@@ -61,18 +61,14 @@ type InflightQueue struct {
 }
 
 // NewInflightQueue initializes an inflight queue with a maximum capacity.
+// Backing maps and slices are allocated lazily on first QoS 1/2 Push so idle/QoS 0
+// sessions incur zero heap overhead.
 func NewInflightQueue(capacity int) *InflightQueue {
 	if capacity <= 0 {
 		capacity = 65535
 	}
-	prealloc := capacity
-	if prealloc > 1024 {
-		prealloc = 1024
-	}
 	return &InflightQueue{
 		capacity: capacity,
-		byID:     make(map[uint16]*InflightMessage, prealloc),
-		order:    make([]uint16, 0, prealloc),
 	}
 }
 
@@ -84,6 +80,9 @@ func (iq *InflightQueue) Push(msg *InflightMessage) error {
 	iq.mu.Lock()
 	defer iq.mu.Unlock()
 
+	if iq.byID == nil {
+		iq.byID = make(map[uint16]*InflightMessage, 8)
+	}
 	if _, exists := iq.byID[msg.PacketID]; !exists {
 		if len(iq.byID) >= iq.capacity {
 			return ErrInflightFull
@@ -234,8 +233,13 @@ func (iq *InflightQueue) Restore(msgs []*InflightMessage) {
 	iq.mu.Lock()
 	defer iq.mu.Unlock()
 
-	clear(iq.byID)
+	if iq.byID != nil {
+		clear(iq.byID)
+	}
 	iq.order = iq.order[:0]
+	if len(msgs) > 0 && iq.byID == nil {
+		iq.byID = make(map[uint16]*InflightMessage, len(msgs))
+	}
 	nowNano := time.Now().UnixNano()
 	for _, msg := range msgs {
 		if msg == nil || msg.PacketID == 0 {
@@ -268,7 +272,9 @@ func (iq *InflightQueue) DrainAll() []*InflightMessage {
 			res = append(res, msg)
 		}
 	}
-	clear(iq.byID)
+	if iq.byID != nil {
+		clear(iq.byID)
+	}
 	iq.order = iq.order[:0]
 	return res
 }

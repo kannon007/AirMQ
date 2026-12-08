@@ -4,48 +4,68 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
-// Router combines the TopicTree with an O(1) Fast-Path Hash Table for exact subscriptions.
-// Features a Lock-Free Copy-On-Write (COW) fast-path cache for zero-allocation, zero-contention Lookups.
-type Router struct {
-	tree       *TopicTree
-	exactMu    sync.Mutex
-	exactSubs  map[string]map[string]Subscriber        // topic -> (clientID -> Subscriber)
-	wildSubs   map[string]map[string]struct{}          // wildcard/shared topic -> set of clientIDs
-	fastCache  atomic.Pointer[map[string][]Subscriber] // Lock-Free read cache for ultra-high throughput
-	hasWildSub atomic.Bool                             // if false globally, we can bypass tree traversal entirely!
+const exactShardCount = 64
+
+type exactShard struct {
+	mu    sync.Mutex
+	subs  map[string]map[string]Subscriber
+	cache atomic.Pointer[map[string][]Subscriber]
+	_     [40]byte // pad to 128 bytes (2x 64B cache lines) to prevent cross-core false sharing
 }
 
-// NewRouter creates a combined fast-path router and wildcard trie.
-func NewRouter(dict *TokenDictionary) *Router {
+// Router combines a lock-free COW TopicTree with a 64-way sharded, cache-line-padded
+// lock-free exact-match fast path. Both exact and wildcard matches perform zero locks
+// and zero heap allocations via MatchInto.
+type Router struct {
+	tree       *TopicTree
+	shards     [exactShardCount]exactShard
+	wildMu     sync.Mutex
+	wildSubs   map[string]map[string]struct{}
+	hasWildSub atomic.Bool
+}
+
+// NewRouter creates a combined sharded fast-path router and lock-free COW wildcard trie.
+func NewRouter() *Router {
 	r := &Router{
-		tree:      NewTopicTree(dict),
-		exactSubs: make(map[string]map[string]Subscriber),
-		wildSubs:  make(map[string]map[string]struct{}),
+		tree:     NewTopicTree(),
+		wildSubs: make(map[string]map[string]struct{}),
 	}
-	emptyMap := make(map[string][]Subscriber)
-	r.fastCache.Store(&emptyMap)
+	for i := range r.shards {
+		r.shards[i].subs = make(map[string]map[string]Subscriber)
+		empty := make(map[string][]Subscriber)
+		r.shards[i].cache.Store(&empty)
+	}
 	return r
 }
 
-func (r *Router) rebuildFastCacheLocked() {
-	newCache := make(map[string][]Subscriber, len(r.exactSubs))
-	for topic, clients := range r.exactSubs {
+func hashTopic(s string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+func (s *exactShard) rebuildLocked() {
+	next := make(map[string][]Subscriber, len(s.subs))
+	for topic, clients := range s.subs {
 		if len(clients) == 0 {
 			continue
 		}
-		subs := make([]Subscriber, 0, len(clients))
+		list := make([]Subscriber, 0, len(clients))
 		for _, sub := range clients {
-			subs = append(subs, sub)
+			list = append(list, sub)
 		}
-		newCache[topic] = subs
+		next[topic] = list
 	}
-	r.fastCache.Store(&newCache)
+	s.cache.Store(&next)
 }
 
-// Subscribe registers a subscription. If it has wildcards (+ or #), it is added to the TopicTree.
-// If it's an exact topic, it is added to both for complete consistency.
+// Subscribe registers a subscription into both the COW TopicTree and (if exact) its exact shard.
 func (r *Router) Subscribe(topic, clientID string, qos byte, opts ...SubOption) {
 	isWildcard := stringsContainsWildcard(topic)
 
@@ -67,11 +87,11 @@ func (r *Router) Subscribe(topic, clientID string, qos byte, opts ...SubOption) 
 		MatchedSubIDs:     matchedSubIDs,
 	}
 
-	// Tree always stores all subscriptions; update tree before fastCache / hasWildSub
+	// Update COW tree first so readers switching from fast-path to tree always see the subscription
 	r.tree.Subscribe(topic, clientID, qos, opts...)
 
-	r.exactMu.Lock()
 	if isWildcard {
+		r.wildMu.Lock()
 		clients, exists := r.wildSubs[topic]
 		if !exists {
 			clients = make(map[string]struct{})
@@ -79,24 +99,28 @@ func (r *Router) Subscribe(topic, clientID string, qos byte, opts ...SubOption) 
 		}
 		clients[clientID] = struct{}{}
 		r.hasWildSub.Store(true)
-	} else {
-		subMap, exists := r.exactSubs[topic]
-		if !exists {
-			subMap = make(map[string]Subscriber)
-			r.exactSubs[topic] = subMap
-		}
-		subMap[clientID] = subObj
-		r.rebuildFastCacheLocked()
+		r.wildMu.Unlock()
+		return
 	}
-	r.exactMu.Unlock()
+
+	sh := &r.shards[hashTopic(topic)&(exactShardCount-1)]
+	sh.mu.Lock()
+	subMap, exists := sh.subs[topic]
+	if !exists {
+		subMap = make(map[string]Subscriber)
+		sh.subs[topic] = subMap
+	}
+	subMap[clientID] = subObj
+	sh.rebuildLocked()
+	sh.mu.Unlock()
 }
 
-// Unsubscribe removes a subscription from both exact cache and topic tree.
+// Unsubscribe removes a subscription from both exact shard cache and COW topic tree.
 func (r *Router) Unsubscribe(topic, clientID string) {
 	r.tree.Unsubscribe(topic, clientID)
 
-	r.exactMu.Lock()
 	if stringsContainsWildcard(topic) {
+		r.wildMu.Lock()
 		if clients, exists := r.wildSubs[topic]; exists {
 			delete(clients, clientID)
 			if len(clients) == 0 {
@@ -104,21 +128,23 @@ func (r *Router) Unsubscribe(topic, clientID string) {
 			}
 		}
 		r.hasWildSub.Store(len(r.wildSubs) > 0)
-	} else {
-		if subMap, exists := r.exactSubs[topic]; exists {
-			delete(subMap, clientID)
-			if len(subMap) == 0 {
-				delete(r.exactSubs, topic)
-			}
-			r.rebuildFastCacheLocked()
-		}
+		r.wildMu.Unlock()
+		return
 	}
-	r.exactMu.Unlock()
+
+	sh := &r.shards[hashTopic(topic)&(exactShardCount-1)]
+	sh.mu.Lock()
+	if subMap, exists := sh.subs[topic]; exists {
+		delete(subMap, clientID)
+		if len(subMap) == 0 {
+			delete(sh.subs, topic)
+		}
+		sh.rebuildLocked()
+	}
+	sh.mu.Unlock()
 }
 
-// Match finds all matching subscribers.
-// Fast path: if there are no wildcard subscriptions anywhere in the system,
-// it does an O(1) lock-free atomic hash map lookup with zero allocations!
+// Match finds all matching subscribers for topic.
 func (r *Router) Match(topic string) []Subscriber {
 	return r.MatchWithFilter(topic, nil)
 }
@@ -126,30 +152,37 @@ func (r *Router) Match(topic string) []Subscriber {
 // MatchWithFilter finds all matching subscribers, filtering shared-subscription
 // round-robin selection to online clients when isOnline is provided.
 func (r *Router) MatchWithFilter(topic string, isOnline func(clientID string) bool) []Subscriber {
-	// 1. Lock-free exact fast path (zero mutex, zero slice allocations)
 	if !r.hasWildSub.Load() {
-		cache := r.fastCache.Load()
-		if cache != nil {
+		sh := &r.shards[hashTopic(topic)&(exactShardCount-1)]
+		if cache := sh.cache.Load(); cache != nil {
 			return (*cache)[topic]
 		}
 		return nil
 	}
-
-	// 2. Slow/Wildcard path: query full topic tree
 	return r.tree.MatchWithFilter(topic, isOnline)
 }
 
-// MatchBytes finds matching subscribers directly from raw topic bytes with zero heap allocation.
-func (r *Router) MatchBytes(topic []byte) []Subscriber {
+// MatchInto appends all matching subscribers into dst with zero locks and zero heap allocations
+// across both exact fast-path and wildcard COW tree paths.
+func (r *Router) MatchInto(topic string, dst []Subscriber, isOnline func(clientID string) bool) []Subscriber {
 	if !r.hasWildSub.Load() {
-		cache := r.fastCache.Load()
-		if cache != nil {
-			// Compiler optimization: map access with string(topic) does not allocate heap memory
-			return (*cache)[string(topic)]
+		sh := &r.shards[hashTopic(topic)&(exactShardCount-1)]
+		if cache := sh.cache.Load(); cache != nil {
+			if subs := (*cache)[topic]; len(subs) > 0 {
+				return append(dst, subs...)
+			}
 		}
+		return dst
+	}
+	return r.tree.MatchInto(topic, dst, isOnline)
+}
+
+// MatchBytes finds matching subscribers for a raw []byte topic with zero string allocation.
+func (r *Router) MatchBytes(topicBytes []byte) []Subscriber {
+	if len(topicBytes) == 0 {
 		return nil
 	}
-	return r.tree.Match(string(topic))
+	return r.Match(unsafe.String(unsafe.SliceData(topicBytes), len(topicBytes)))
 }
 
 func stringsContainsWildcard(s string) bool {

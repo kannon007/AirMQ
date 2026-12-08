@@ -420,3 +420,90 @@ func TestHardening_MQIsdpBoundsPacketIDZeroOversizeAndTrailing(t *testing.T) {
 		t.Fatalf("DecodeAuth trailing byte: expected ErrProtocolViolation, got %v", err)
 	}
 }
+
+func TestPatchPublishPacketID(t *testing.T) {
+	exp60 := uint32(60)
+	cases := []struct {
+		name string
+		pkt  *PublishPacket
+		pid  uint16
+	}{
+		{
+			name: "v311_qos1_small",
+			pkt: &PublishPacket{
+				ProtocolLevel: V311,
+				QoS:           QoS1,
+				Topic:         "sensors/room1/temp",
+				PacketID:      1,
+				Payload:       []byte("23.5"),
+			},
+			pid: 0x1234,
+		},
+		{
+			name: "v311_qos2_large_varint",
+			pkt: &PublishPacket{
+				ProtocolLevel: V311,
+				QoS:           QoS2,
+				Retain:        true,
+				Dup:           true,
+				Topic:         "factory/line1/telemetry",
+				PacketID:      1,
+				Payload:       bytes.Repeat([]byte("A"), 20000),
+			},
+			pid: 0xBEEF,
+		},
+		{
+			name: "v5_qos1_with_props",
+			pkt: &PublishPacket{
+				ProtocolLevel: V50,
+				QoS:           QoS1,
+				Topic:         "v5/topic/alpha",
+				PacketID:      1,
+				Payload:       []byte(`{"ok":true}`),
+				Properties: &Properties{
+					MessageExpiryInterval:   &exp60,
+					ContentType:             "application/json",
+					SubscriptionIdentifiers: []int{7, 42},
+				},
+			},
+			pid: 65535,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, err := tc.pkt.Encode()
+			if err != nil {
+				t.Fatalf("Encode placeholder failed: %v", err)
+			}
+			if !PatchPublishPacketID(wire, tc.pid) {
+				t.Fatalf("PatchPublishPacketID returned false")
+			}
+
+			expectedPkt := *tc.pkt
+			expectedPkt.PacketID = tc.pid
+			want, err := expectedPkt.Encode()
+			if err != nil {
+				t.Fatalf("Encode expected failed: %v", err)
+			}
+			if !bytes.Equal(wire, want) {
+				t.Fatalf("patched wire bytes mismatch:\ngot:  %x\nwant: %x", wire, want)
+			}
+		})
+	}
+
+	// QoS 0 must return false and not mutate wire bytes
+	qos0Wire, _ := (&PublishPacket{ProtocolLevel: V311, QoS: QoS0, Topic: "a/b", Payload: []byte("hi")}).Encode()
+	orig := append([]byte(nil), qos0Wire...)
+	if PatchPublishPacketID(qos0Wire, 99) {
+		t.Fatalf("expected false for QoS 0 publish")
+	}
+	if !bytes.Equal(qos0Wire, orig) {
+		t.Fatalf("QoS 0 wire bytes mutated")
+	}
+
+	// Non-PUBLISH packet must return false
+	if PatchPublishPacketID([]byte{0xC0, 0x00}, 1) {
+		t.Fatalf("expected false for PINGREQ")
+	}
+}

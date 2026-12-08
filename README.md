@@ -1,67 +1,112 @@
-# AirMQ: 极速轻量纯 Go 工业级分布式 MQTT Broker
+# AirMQ
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Go Version](https://img.shields.io/badge/Go-1.26+%20(CGO__ENABLED%3D0)-00ADD8.svg)](go.mod)
 [![CI](https://github.com/kannon007/AirMQ/actions/workflows/ci.yml/badge.svg)](https://github.com/kannon007/AirMQ/actions/workflows/ci.yml)
-[![Pipe.Execute Microbench](https://img.shields.io/badge/Pipe.Execute%20Microbench-6.27M%2Fs-success.svg)](examples/05_iot_scenarios_bench)
-[![AI Skill: mqtt-core](https://img.shields.io/badge/AI%20Skill-mqtt--core-orange.svg)](.agents/skills/mqtt-core/SKILL.md)
+[![Go Reference](https://pkg.go.dev/badge/github.com/kannon007/AirMQ/core.svg)](https://pkg.go.dev/github.com/kannon007/AirMQ/core)
+[![Go Version](https://img.shields.io/badge/Go-1.26+%20|%20CGO__ENABLED=0-00ADD8.svg)](go.mod)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-**AirMQ** 是基于社区成熟 Reactor 网络引擎（`gnet/v2`，支持 Linux epoll / Windows IOCP）研发的高性能纯 Go（`CGO_ENABLED=0`）无头工业级分布式 MQTT 消息代理服务器与可嵌入式内核库（`github.com/kannon007/AirMQ/core`）。完整支持 **MQTT 3.1.1** 与 **MQTT 5.0** 协议标准，内置纯 Go Kafka / Redpanda / NATS 二进制 Wire 协议流式数据桥接与多桥接转发规则引擎、内置 `StaticAuthHook`、HTTP Auth/ACL 插件以及多存储引擎热插拔（Memory / Pebble / BadgerDB）。
-
----
-
-## 🚀 核心架构与技术创新
-
-* **极致主题路由匹配（ART + Lock-Free COW）**：自适应基数树 + Token Interning 字典压缩 + 读写无锁 Fast-Path，实测精确匹配达 **~8,210 万次匹配/秒 (`12.18ns/op`, 0 堆分配)**。
-* **硬件级 O(1) 报文分配（65536 位图 + CPU TZCNT 指令）**：8KB 固化连续内存，利用现代 CPU 硬件单指令 `bits.TrailingZeros64` 瞬间找出空闲 PacketID，杜绝动态 Map 分配与哈希冲突。
-* **缓存行对齐无伪共享环形队列（Cache-Line Padded Sharded RingBuffer）**：每个队列分片显式物理填充至 **128 字节**（覆盖双 64B Cache Line / 硬件预取边界），100% 消除跨核 CPU 伪共享颠簸（False Sharing），配合 $2^n$ 掩码运算（`hash & mask`）高效分片。
-* **零拷贝扇出与对象池复用（`sync.Pool` + 共享编码切片）**：QoS 0 消息按协议版本（MQTT 3.1.1 / 5.0）单次编码共享下发给所有订阅者；`recordPool`、`bufferPool`、`messagePool`、`contextPool` 与 `quicBufferPool` 全链路复用缓冲切片，大幅降低 GC 压力。
-* **Zero-Alloc 裸流线缆旁路推流**：针对高吞吐 QoS 0 遥测消息，直接通过网络字节流裸分发，跳过结构体构建与二次序列化，高并发压测支持 **0.0000% 消息丢失**。
-* **纯 Go 多引擎持久化与会话/订阅恢复**：
-  * **Pebble (推荐默认)**：CockroachDB 自研纯 Go LSM-Tree，免 CGO，支持离线消息、保留消息（Retained）、持久化会话（Session）及订阅关系（Subscriptions）跨重启完整恢复，支持 `-sync-writes` 与 `-max-offline` 队列上限控制。
-  * **BadgerDB**：基于 WiscKey 键值分离 LSM-Tree，后台自动定时执行 ValueLog GC，同样支持 `-sync-writes` 与 `-max-offline`。
-  * **Memory**：极速纯内存存储，适合边缘设备或无持久化要求的超低延迟网关。
-* **MQTT 3.1.1 & 5.0 完整支持**：QoS 0/1/2 严格 4 步握手 (Exactly-Once)、LWT 遗嘱消息与遗嘱延迟 (`WillDelayInterval`)、主题别名 (`TopicAlias`)、消息过期 (`MessageExpiryInterval`)、订阅标识符 (`SubscriptionIdentifier`)、共享订阅 (`$share/{group}/{topic}`)、增强型认证 (`AUTH`)、请求-响应 (`ResponseTopic` / `CorrelationData`)、NoLocal、RetainHandling、服务端自动分配 ClientID、26+ 种强类型属性与完整 Reason Codes。
-* **安全认证与多维度防线**：
-  * **内置 `StaticAuthHook` (`core.WithStaticAuth`)**：支持 bcrypt / SHA-256 / 常量时间密码比对与可原子热更新的有序主题 ACL 规则（支持 `+`、`#`、`%c`、`%u`）；
-  * **mTLS 证书身份提取 (CN + SANs)**：在 TLS 双向认证握手后自动提取客户端叶证书 `CommonName` 与 `DNSNames`/`URIs` SANs 写入 `ClientContext`；
-  * **HTTP Auth/ACL Webhook (`auth_http`)**：支持 `-auth-url` 与 `-acl-url` 分离配置与本地有界 TTL 缓存；
-  * **全链路过载保护**：全局与按源 IP 连接速率限流（`-ip-rate`/`-ip-burst`）、发布速率限流、最大连接数（`-max-conns`）、最大订阅数（`-max-subs`）、最大主题层级（`-max-topic-levels`）及最大报文长度（`-max-packet-size`）。
-* **下一代 MQTT over QUIC (UDP 传输支持)**：支持 RFC 9000 QUIC 传输层协议；具备 **0-RTT 极速握手**、**多路复用无队头阻塞**、以及在 4G/5G/Wi-Fi 网络漫游时 **连接无感迁移 (Connection Migration)**。
-* **分布式网状集群 (P2P Cluster Mesh)**：私有高效二进制 RPC，支持 `-cluster-secret` HMAC-SHA256 握手鉴权与 `-cluster-tls-*` 集群节点 TLS/mTLS 加密通信，按需动态广播路由订阅变更、保留消息同步与跨节点客户端踢除（Session Takeover）。
-* **可观测性与云原生探针**：`/metrics` Prometheus 指标、`/healthz` 存活探针、`/readyz` 就绪探针，以及基于 stdlib `log/slog` 的结构化日志（`-log-level`、`debug`/`info`/`warn`/`error` 与 `-log-format`、`text`/`json`）。
-
-> 💡 **底层深度解析**：关于内存布局、缓存行对齐、位图与基数树的具体实现原理，详见 [《AirMQ 核心算法与数据结构深度解析》](docs/algorithms_and_data_structures.md)。
+AirMQ 是一个纯 Go（`CGO_ENABLED=0`）实现的 MQTT 3.1.1 / 5.0 消息代理服务器。它既可以编译为无外部依赖的单二进制独立运行，也可以通过 `github.com/kannon007/AirMQ/core` 直接嵌入现有 Go 服务中。
 
 ---
 
-## 📦 架构分层与核心依赖库 (`github.com/kannon007/AirMQ/core`)
+## 功能特性
 
-本项目采用纯净的纯 Go 分层解耦架构，支持将 Broker 内核直接作为 Go 依赖嵌入至外部微服务中，或编译为无头单二进制独立服务运行：
+- **MQTT 3.1.1 & 5.0 协议**：支持 QoS 0/1/2（含飞行窗口定时重传与重启恢复）、LWT 遗嘱与 `WillDelayInterval`、保留消息、共享订阅（`$share/{group}/{topic}`）、Topic Alias、消息与会话过期、`ReceiveMaximum` 流控、增强认证（`AUTH`）、`ResponseTopic`/`CorrelationData`、`NoLocal`、`RetainAsPublished`、`RetainHandling`、`SubscriptionIdentifier` 及服务端自动分配 ClientID。
+- **多传输接入**：TCP（基于 `gnet/v2` epoll/IOCP）、TLS 1.2/1.3 与 mTLS（支持证书热加载）、WebSocket / WSS、MQTT over QUIC（UDP）。
+- **零依赖持久化存储**：内置 `file`（默认，自研纯 Go 二进制 `FileStore`，CRC32 帧 `state.wal`/`state.snap` + 分段离线队列 `off_*.seg`）与 `memory` 两种后端，支持 `-sync-writes` 同步刷盘与 `-max-offline` 离线队列上限控制；全库仅 4 个直接外部依赖，静态编译后单二进制约 **10.2 MB**。
+- **认证、ACL 与限流保护**：
+  - 内置 `StaticAuthHook`：支持 `bcrypt` / SHA-256 / 常量时间密码校验，以及支持 `+`、`#`、`%c`（ClientID）、`%u`（Username）的有序主题 ACL 规则与热更新；
+  - mTLS 客户端证书 CN / SANs 提取并透传至认证钩子；
+  - HTTP Auth / ACL Webhook（`-auth-url` / `-acl-url`），带本地有界 TTL 缓存；
+  - 全局与按源 IP 建连限流、单客户端发布限流、最大连接数、单会话最大订阅数、最大主题层级与最大报文大小限制。
+- **P2P 集群**：支持静态配置或种子节点自动发现、HMAC-SHA256 握手鉴权、节点间 TLS/mTLS 加密、路由与保留消息同步、跨节点同 `ClientID` 踢线接管，以及跨节点 `$share` 协同单次投递。
+- **数据桥接与转发规则（`pkg/pipeline`）**：内置纯 Go Wire 协议的 Kafka、Redpanda、NATS 驱动（支持 TLS、认证及按桥接独立的 `.seg` 磁盘落盘削峰与断路器恢复），支持按主题通配符配置转发规则。
+- **运维与可观测性**：无 Web 前端依赖；内置 Prometheus `/metrics`、`/healthz`（存活）与 `/readyz`（就绪）HTTP 端点、`log/slog` 结构化日志（`text` / `json`），以及 `core.Broker` 程序化查询与管理接口。
 
-```mermaid
-flowchart TD
-    subgraph Core ["github.com/kannon007/AirMQ/core (独立无头 MQTT Broker 内核 SDK)"]
-        BrokerEngine["core.NewBroker(opts...) & Telemetry APIs"]
-        InProcessPubSub["进程内通信: Publish() / Subscribe('#', callback)"]
-        PipeEngine["自洽处理器管道: Pipe / Match / Process"]
-    end
+---
 
-    subgraph Runtime ["pkg/ 核心引擎与网络层"]
-        Transport["多协议监听器: TCP / TLS / WS & WSS / QUIC"]
-        RouterSession["ART+COW 路由 / 会话与飞行窗口 / 存储 (Memory, Pebble, Badger)"]
-        Integration["数据集成: 纯 Go Kafka/Redpanda/NATS Wire Sinks + RuleEngine + Spooler"]
-        ClusterMetrics["P2P Cluster Mesh (PEX/SWIM/HMAC/TLS) + Prometheus /metrics /healthz /readyz + Limiter"]
-    end
+## 快速开始
 
-    Core --> Runtime
+### 1. 编译与运行
+
+```bash
+# Linux / macOS
+make build
+./bin/airmq -addr "tcp://0.0.0.0:1883" -store file -data-dir ./data
+
+# 或直接使用 go build
+CGO_ENABLED=0 go build -o airmq ./cmd/broker
+./airmq -version
 ```
 
-* **`core` (`import "github.com/kannon007/AirMQ/core"`)**：核心 MQTT Broker 引擎与嵌入式 SDK。外部 Go 服务无需启动任何独立控制台，即可直接实例化启动 Broker，通过 `broker.Subscribe("#", 0, handler)` / `broker.Publish(...)` 进行进程内通信，并调用 `broker.GetOverview()`、`GetClients()`、`GetRules()`、`GetBridges()` 等方法获取实时遥测与治理状态；
-* **`pkg/*`**：纯 Go (`CGO_ENABLED=0`) 模块化基础设施，涵盖协议编解码 (`pkg/protocol`)、路由树 (`pkg/trie`)、会话管理 (`pkg/session`)、持久化存储 (`pkg/store`)、传输与服务端 (`pkg/server`)、流式管道与规则引擎 (`pkg/pipeline`)、集群网格 (`pkg/cluster`)、Prometheus 指标与探针 (`pkg/metrics`)、令牌桶限流 (`pkg/limiter`) 与认证钩子 (`pkg/hook`, `pkg/plugin/auth_http`)；
-* **`cmd/broker`**：纯 Go 静态编译的单二进制独立服务端入口。
+```powershell
+# Windows PowerShell
+$env:CGO_ENABLED="0"; go build -o airmq.exe ./cmd/broker
+.\airmq.exe -addr "tcp://0.0.0.0:1883" -store file -data-dir .\data
+```
 
-### 嵌入式开发示例 (直接引入 `github.com/kannon007/AirMQ/core`)
+### 2. Docker 运行
+
+```bash
+make docker
+docker run --rm -p 1883:1883 -p 8080:8080 airmq:dev \
+  -addr "tcp://0.0.0.0:1883" -metrics-addr ":8080" -store memory
+```
+
+### 3. 常见启动场景
+
+**TLS / mTLS（8883）、WSS（8443）与 QUIC（UDP 14567）**：
+
+```bash
+./bin/airmq \
+  -addr "tcp://0.0.0.0:1883" \
+  -tls-addr ":8883" -tls-cert ./certs/server.crt -tls-key ./certs/server.key \
+  -tls-ca ./certs/ca.crt -tls-verify-client \
+  -ws-addr ":8443" -ws-path "/mqtt" -ws-cert ./certs/ws.crt -ws-key ./certs/ws.key \
+  -quic-enable -quic-addr ":14567" -quic-cert ./certs/quic.crt -quic-key ./certs/quic.key
+```
+
+**多节点集群（种子发现 + HMAC + 集群 TLS）**：
+
+```bash
+# Node 1（种子节点）
+./bin/airmq -addr "tcp://0.0.0.0:1883" -data-dir ./data/node1 \
+  -cluster-node node-1 -cluster-listen 127.0.0.1:19991 \
+  -cluster-secret "replace-with-strong-secret" \
+  -cluster-tls-cert ./certs/node1.crt -cluster-tls-key ./certs/node1.key -cluster-tls-ca ./certs/cluster-ca.crt
+
+# Node 2（指向 Node 1 自动组网）
+./bin/airmq -addr "tcp://0.0.0.0:1884" -data-dir ./data/node2 \
+  -cluster-node node-2 -cluster-listen 127.0.0.1:19992 \
+  -cluster-seeds 127.0.0.1:19991 \
+  -cluster-secret "replace-with-strong-secret" \
+  -cluster-tls-cert ./certs/node2.crt -cluster-tls-key ./certs/node2.key -cluster-tls-ca ./certs/cluster-ca.crt
+```
+
+**Kafka 数据桥接与 Prometheus / 健康探针**：
+
+```bash
+./bin/airmq \
+  -addr "tcp://0.0.0.0:1883" \
+  -metrics-addr ":8080" \
+  -pipeline-enable -pipeline-sink kafka \
+  -pipeline-kafka-brokers "127.0.0.1:9092" \
+  -pipeline-topic "iot_telemetry" \
+  -pipeline-spool-dir ./data/pipeline_spool
+```
+
+开启 `-metrics-addr`（或复用 `-ws-addr`）后提供以下 HTTP 端点：
+- `GET /metrics`：Prometheus 指标
+- `GET /healthz`：存活探针（`200 OK`）
+- `GET /readyz`：就绪探针（正常运行 `200 OK`，停机排空期间 `503 Service Unavailable`）
+
+---
+
+## 作为 Go 库嵌入
+
+```bash
+go get github.com/kannon007/AirMQ
+```
 
 ```go
 package main
@@ -69,16 +114,17 @@ package main
 import (
 	"context"
 	"log"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/kannon007/AirMQ/core"
 )
 
 func main() {
-	// 1. 初始化纯净的纯 Go Broker（内置 StaticAuthHook 与防过载保护）
 	broker, err := core.NewBroker(
 		core.WithTCP(":1883"),
-		core.WithMemoryStore(), // 或 core.WithPebbleStore("./data") / core.WithBadgerStore("./badger_data")
+		core.WithMemoryStore(), // 持久化可替换为 core.WithFileStore("./data")
 		core.WithMulticore(true),
 		core.WithMaxConnections(10000),
 		core.WithStaticAuth(core.StaticAuthConfig{
@@ -87,69 +133,50 @@ func main() {
 		}),
 	)
 	if err != nil {
-		log.Fatalf("初始化 Broker 失败: %v", err)
+		log.Fatalf("init broker: %v", err)
 	}
 
-	// 2. 业务服务直接订阅全量 MQTT 消息 (支持 # / + 通配符)
-	unsub, err := broker.Subscribe("#", 0, func(topic string, payload []byte) {
-		log.Printf("[业务服务收到消息] 主题: %s, 数据: %s", topic, string(payload))
+	unsub, err := broker.Subscribe("sensors/#", 0, func(topic string, payload []byte) {
+		log.Printf("recv topic=%s payload=%s", topic, string(payload))
 	})
 	if err != nil {
-		log.Fatalf("订阅失败: %v", err)
+		log.Fatalf("subscribe: %v", err)
 	}
 	defer unsub()
 
-	// 3. 在后台启动网络监听
 	go func() {
 		if err := broker.Start(); err != nil {
-			log.Fatalf("Broker 运行异常: %v", err)
+			log.Fatalf("broker exited: %v", err)
 		}
 	}()
 
-	// 4. 业务服务可直接向 Broker 进程内极速发布消息
-	_ = broker.Publish("control/commands", []byte(`{"action":"sync"}`), 0, false)
+	_ = broker.Publish("sensors/temp", []byte(`{"v":23.5}`), 0, false)
 
-	time.Sleep(10 * time.Second)
-	_ = broker.Stop(context.Background())
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	<-ctx.Done()
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = broker.Stop(shutCtx)
 }
 ```
 
+除进程内 `Publish` / `Subscribe` 外，`core.Broker` 还提供中间件管道（`core.WithPipeline`）以及运行期查询与管理方法（`GetOverview`、`GetClients`、`KickClient`、`GetSubscriptions`、`GetBridges`、`UpdateBridge`、`GetRules`、`UpdateRule` 等），完整示例见 [examples/README.md](examples/README.md)。
+
 ---
 
-## 🛠️ 快速上手
+## 配置说明
 
-### 1. 编译构建与容器交付
+配置加载优先级：**默认值 < JSON 配置文件（`-config` / `AIRMQ_CONFIG`） < `AIRMQ_*` 环境变量 < 显式 CLI 参数**。
 
-```bash
-# Windows PowerShell
-$env:CGO_ENABLED="0"; go build -o broker.exe ./cmd/broker
-
-# Linux / macOS
-CGO_ENABLED=0 go build -o broker ./cmd/broker
-
-# 使用 Makefile 构建 / 验证 / 打包 Docker 镜像
-make build
-make test
-make docker
-```
-
-`Dockerfile` 采用多阶段静态构建（`CGO_ENABLED=0` + `gcr.io/distroless/static:nonroot`），支持通过 `--build-arg VERSION=...` 注入版本信息；`-version` 标志可输出当前构建的 `Version`、`Commit` 与 `BuildDate`：
-
-```bash
-./broker -version
-```
-
-### 2. 配置方式（CLI 参数、JSON 配置文件与 `AIRMQ_*` 环境变量）
-
-配置优先级为：**默认值 < JSON 配置文件 (`-config` / `AIRMQ_CONFIG`) < `AIRMQ_*` 环境变量 < 显式 CLI 参数**。
-
-JSON 配置文件示例（`airmq.json`）：
+### JSON 配置文件示例（`airmq.json`）
 
 ```json
 {
   "addr": "tcp://0.0.0.0:1883",
-  "store": "pebble",
-  "pebble_dir": "./pebble_data",
+  "store": "file",
+  "data_dir": "./data",
   "sync_writes": false,
   "max_offline": 10000,
   "metrics_addr": ":8080",
@@ -167,7 +194,7 @@ JSON 配置文件示例（`airmq.json`）：
     "allow_anonymous": false,
     "default_allow": false,
     "users": [
-      { "username": "sensor", "password": "secret" }
+      { "username": "sensor", "password": "replace-with-password-or-bcrypt-hash" }
     ],
     "rules": [
       { "username": "sensor", "action": "all", "topic": "devices/%c/#", "allow": true }
@@ -176,137 +203,140 @@ JSON 配置文件示例（`airmq.json`）：
 }
 ```
 
-```powershell
-# 通过 JSON 配置文件启动，并用环境变量覆盖日志级别
-$env:AIRMQ_LOG_LEVEL="debug"
-.\broker.exe -config .\airmq.json
+```bash
+AIRMQ_LOG_LEVEL=debug ./bin/airmq -config ./airmq.json
 ```
 
-### 3. 全量 CLI 参数与对应环境变量 (`AIRMQ_*`)
+### CLI 参数与环境变量速查
 
 | CLI 参数 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `-version` | - | `false` | 输出版本、Commit 与构建时间并退出 |
+| `-version` | - | `false` | 打印版本、Commit 与构建时间并退出 |
 | `-config` | `AIRMQ_CONFIG` | `""` | JSON 配置文件路径 |
 | `-addr` | `AIRMQ_ADDR` | `tcp://0.0.0.0:1883` | MQTT TCP 监听地址 |
-| `-multicore` | `AIRMQ_MULTICORE` | `true` | 启用 gnet 多核 Reactor 事件循环 |
-| `-reuseport` | `AIRMQ_REUSEPORT` | `false` | 启用 `SO_REUSEPORT` (Linux) |
-| `-store` | `AIRMQ_STORE` | `pebble` | 存储引擎：`memory` / `pebble` / `badger` |
-| `-pebble-dir` | `AIRMQ_PEBBLE_DIR` | `./pebble_data` | Pebble 数据目录 |
-| `-badger-dir` | `AIRMQ_BADGER_DIR` | `./badger_data` | BadgerDB 数据目录 |
-| `-sync-writes` | `AIRMQ_SYNC_WRITES` | `false` | 开启 Pebble/Badger 同步 fsync 刷盘 |
-| `-max-offline` | `AIRMQ_MAX_OFFLINE` | `10000` | 单客户端离线消息队列上限（0 表示不限） |
-| `-auth-url` | `AIRMQ_AUTH_URL` | `""` | HTTP 连接认证 Webhook URL |
-| `-acl-url` | `AIRMQ_ACL_URL` | `""` | HTTP 主题 ACL 鉴权 Webhook URL |
-| `-tls-addr` / `-tls-cert` / `-tls-key` | `AIRMQ_TLS_*` | `""` | MQTT over TLS 监听与服务端证书/私钥 |
-| `-tls-ca` / `-tls-verify-client` | `AIRMQ_TLS_CA` / `AIRMQ_TLS_VERIFY_CLIENT` | `""` / `false` | mTLS 客户端 CA 与强校验开关（自动提取 CN + SANs） |
-| `-ws-addr` / `-ws-path` | `AIRMQ_WS_ADDR` / `AIRMQ_WS_PATH` | `""` / `/mqtt` | WebSocket 监听地址与路径 |
-| `-ws-cert` / `-ws-key` | `AIRMQ_WS_CERT` / `AIRMQ_WS_KEY` | `""` | WSS (WebSocket over TLS) 证书与私钥 |
-| `-quic-enable` / `-quic-addr` / `-quic-cert` / `-quic-key` | `AIRMQ_QUIC_*` | `false` / `:14567` | MQTT over QUIC (UDP) 监听配置 |
+| `-multicore` / `-reuseport` | `AIRMQ_MULTICORE` / `AIRMQ_REUSEPORT` | `true` / `false` | 多核 Reactor / `SO_REUSEPORT`（Linux） |
+| `-store` | `AIRMQ_STORE` | `file` | 存储引擎：`file` / `memory` |
+| `-data-dir` | `AIRMQ_DATA_DIR` | `./data` | `file` 存储引擎持久化数据目录 |
+| `-sync-writes` / `-max-offline` | `AIRMQ_SYNC_WRITES` / `AIRMQ_MAX_OFFLINE` | `false` / `10000` | 同步 fsync 刷盘 / 单客户端离线消息上限（0 不限） |
+| `-auth-url` / `-acl-url` | `AIRMQ_AUTH_URL` / `AIRMQ_ACL_URL` | `""` | HTTP 连接认证 / 主题 ACL Webhook |
+| `-tls-addr` / `-tls-cert` / `-tls-key` | `AIRMQ_TLS_*` | `""` | MQTT over TLS 监听与证书 |
+| `-tls-ca` / `-tls-verify-client` | `AIRMQ_TLS_CA` / `AIRMQ_TLS_VERIFY_CLIENT` | `""` / `false` | mTLS 客户端 CA 与强校验 |
+| `-ws-addr` / `-ws-path` / `-ws-cert` / `-ws-key` | `AIRMQ_WS_*` | `""` / `/mqtt` | WebSocket / WSS 配置 |
+| `-quic-enable` / `-quic-addr` / `-quic-cert` / `-quic-key` | `AIRMQ_QUIC_*` | `false` / `:14567` | MQTT over QUIC（UDP）配置 |
 | `-cluster-node` / `-cluster-listen` | `AIRMQ_CLUSTER_NODE` / `AIRMQ_CLUSTER_LISTEN` | `""` | 集群节点 ID 与 RPC 监听地址 |
-| `-cluster-peers` / `-cluster-seeds` / `-cluster-secret` | `AIRMQ_CLUSTER_*` | `""` | 静态节点、动态 PEX 种子与 HMAC-SHA256 密钥 |
-| `-cluster-tls-cert` / `-cluster-tls-key` / `-cluster-tls-ca` | `AIRMQ_CLUSTER_TLS_*` | `""` | 集群节点间 TLS/mTLS 加密证书配置 |
-| `-metrics-addr` | `AIRMQ_METRICS_ADDR` | `""` | Prometheus `/metrics` 与 `/healthz` `/readyz` HTTP 地址 |
-| `-rate-limit-conn` / `-rate-limit-conn-burst` | `AIRMQ_RATE_LIMIT_CONN*` | `0` / `100` | 全局每秒建连限制与突发容量 |
-| `-ip-rate` / `-ip-burst` | `AIRMQ_IP_RATE` / `AIRMQ_IP_BURST` | `0` / `100` | 单源 IP 每秒建连限制与突发容量 |
-| `-rate-limit-pub` / `-rate-limit-pub-burst` | `AIRMQ_RATE_LIMIT_PUB*` | `0` / `500` | 单客户端每秒发布消息限流与突发容量 |
-| `-max-conns` / `-max-subs` / `-max-topic-levels` | `AIRMQ_MAX_*` | `0` | 最大并发连接数、单会话最大订阅数、最大主题层级 |
-| `-max-packet-size` | `AIRMQ_MAX_PACKET_SIZE` | `0` (4MB) | 认证后入站 MQTT 报文最大字节数 |
+| `-cluster-peers` / `-cluster-seeds` / `-cluster-secret` | `AIRMQ_CLUSTER_*` | `""` | 静态节点、种子节点与 HMAC 密钥 |
+| `-cluster-tls-cert` / `-cluster-tls-key` / `-cluster-tls-ca` | `AIRMQ_CLUSTER_TLS_*` | `""` | 集群节点间 TLS/mTLS 证书 |
+| `-metrics-addr` | `AIRMQ_METRICS_ADDR` | `""` | `/metrics`、`/healthz`、`/readyz` 监听地址 |
+| `-rate-limit-conn` / `-rate-limit-conn-burst` | `AIRMQ_RATE_LIMIT_CONN*` | `0` / `100` | 全局建连限流与突发容量 |
+| `-ip-rate` / `-ip-burst` | `AIRMQ_IP_RATE` / `AIRMQ_IP_BURST` | `0` / `100` | 单 IP 建连限流与突发容量 |
+| `-rate-limit-pub` / `-rate-limit-pub-burst` | `AIRMQ_RATE_LIMIT_PUB*` | `0` / `500` | 单客户端发布限流与突发容量 |
+| `-max-conns` / `-max-subs` / `-max-topic-levels` | `AIRMQ_MAX_*` | `0` | 最大连接数、单会话最大订阅数、最大主题层级 |
+| `-max-packet-size` | `AIRMQ_MAX_PACKET_SIZE` | `0` (4 MiB) | 认证后入站报文最大字节数 |
 | `-write-timeout` / `-shutdown-timeout` | `AIRMQ_WRITE_TIMEOUT` / `AIRMQ_SHUTDOWN_TIMEOUT` | `5s` / `5s` | TLS/WS 写超时与优雅退出超时 |
-| `-log-level` / `-log-format` | `AIRMQ_LOG_LEVEL` / `AIRMQ_LOG_FORMAT` | `info` / `text` | `log/slog` 级别 (`debug`/`info`/`warn`/`error`) 与格式 (`text`/`json`) |
-| `-pipeline-*` | `AIRMQ_PIPELINE_*` | `false` | 流式管道开关、Sink (`kafka`/`redpanda`/`nats`/`stdout`/`mock`) 与削峰参数 |
-
-### 4. 启动模式示例
-
-#### 模式 A：生产推荐 —— Pebble LSM-Tree 持久化存储
-```powershell
-.\broker.exe -addr "tcp://0.0.0.0:1883" -store=pebble -pebble-dir="./pebble_data" -multicore=true
-```
-
-#### 模式 B：TLS 1.2/1.3 与 mTLS 双向认证 (8883)
-```powershell
-.\broker.exe -addr "tcp://0.0.0.0:1883" `
-             -tls-addr=":8883" `
-             -tls-cert="./certs/server.crt" `
-             -tls-key="./certs/server.key" `
-             -tls-ca="./certs/ca.crt" `
-             -tls-verify-client=true
-```
-
-#### 模式 C：MQTT over WebSocket / WSS (8083)
-```powershell
-# 明文 WS
-.\broker.exe -addr "tcp://0.0.0.0:1883" -ws-addr=":8083" -ws-path="/mqtt"
-
-# 加密 WSS
-.\broker.exe -addr "tcp://0.0.0.0:1883" -ws-addr=":8443" -ws-path="/mqtt" -ws-cert="./certs/ws.crt" -ws-key="./certs/ws.key"
-```
-
-#### 模式 D：去中心化集群自发现与集群 TLS (PEX + HMAC + TLS)
-```powershell
-.\broker.exe -addr "tcp://0.0.0.0:1883" `
-             -pebble-dir "./data/node1" `
-             -cluster-node="node-1" `
-             -cluster-listen="127.0.0.1:19991" `
-             -cluster-secret="your-shared-cluster-secret" `
-             -cluster-tls-cert="./certs/node1.crt" `
-             -cluster-tls-key="./certs/node1.key" `
-             -cluster-tls-ca="./certs/cluster-ca.crt"
-```
-
-#### 模式 E：Prometheus 指标、健康/就绪探针与 DoS 防护
-```powershell
-.\broker.exe -addr "tcp://0.0.0.0:1883" `
-             -metrics-addr=":8080" `
-             -ip-rate=50 -ip-burst=100 `
-             -max-conns=50000 -max-subs=64 -max-topic-levels=16
-```
-* **Prometheus 指标**：`GET http://localhost:8080/metrics`（或 WebSocket 端口 `/metrics`）
-* **存活探针 (Liveness)**：`GET http://localhost:8080/healthz` -> `200 OK`
-* **就绪探针 (Readiness)**：`GET http://localhost:8080/readyz` -> 服务就绪时返回 `200 OK`，关闭排空期间返回 `503 Service Unavailable`
-
-### 5. 统一自洽管道与处理器 (`Pipe` In-Memory Microbenchmark)
-
-运行进程内 `Pipe.Execute` 微基准套件：`go run ./examples/05_iot_scenarios_bench`
-
-> 注：下表数据衡量的是 **纯内存 `Pipe.Execute` 处理器管道微基准吞吐量**（不含 TCP/MQTT 线缆收发序列化与磁盘 I/O）。
-
-| 真实业务场景 | 业务规则 | `Pipe.Execute` 内存微基准吞吐 | 管道执行耗时 | 拦截丢弃率 |
-| :--- | :--- | :--- | :--- | :--- |
-| **场景 1: 智能表计** (简单) | ClientID 格式认证 + 0 字节空包/心跳过滤 | **6,274,312 msg/s** (微基准) | P50 < 100ns, P99 < 5µs | 过滤 5% 脏包/扫描 |
-| **场景 2: 工业制造** (一般) | 网关鉴权 + JSON 格式校验 + 微秒时间戳增强 + Kafka 回调 | **2,009,619 msg/s** (微基准) | P50 < 500ns, P99 < 15µs | 拦截 10% 损坏 JSON |
-| **场景 3: 车联网 V2X** (复杂) | VIN 码鉴权 + CAN 二进制 TLV 魔数校验 + 碰撞告警紧急分流 + GPS 隐私脱敏 | **2,810,014 msg/s** (微基准) | P50 < 500ns, P99 < 18µs | 智能自洽跳过 90% 无关流 |
-
-### 6. AI-Native Skill 与使用文档融合体系
-
-* 🤖 **[MQTT Core 开发者与 AI 协同实战指南 (SKILL.md)](.agents/skills/mqtt-core/SKILL.md)**
-* 📖 **[API 完整规范与配置速查 (api_reference.md)](.agents/skills/mqtt-core/references/api_reference.md)**
-* 💡 **[物联网高频业务处理器设计范式 (processor_patterns.md)](.agents/skills/mqtt-core/references/processor_patterns.md)**
+| `-log-level` / `-log-format` | `AIRMQ_LOG_LEVEL` / `AIRMQ_LOG_FORMAT` | `info` / `text` | `log/slog` 级别与输出格式 |
+| `-pipeline-*` | `AIRMQ_PIPELINE_*` | `false` | 数据桥接开关、Sink 类型与本地落盘参数 |
 
 ---
 
-## 🧪 自动化测试与大版本全量回归
+## 目录结构
 
-```powershell
-# Windows 环境运行全量回归
-.\scripts\run_all_tests.ps1
-
-# 快速自测模式 (跳过压测)
-.\scripts\run_all_tests.ps1 -SkipBench
+```text
+.
+├── cmd/broker/          # 独立服务端入口（CLI、JSON/Env 配置、slog）
+├── core/                # 嵌入式 Broker SDK（NewBroker、Publish/Subscribe、Pipe、管理查询 API）
+├── pkg/
+│   ├── protocol/        # MQTT 3.1.1 / 5.0 报文编解码与属性校验
+│   ├── server/          # TCP (gnet)、TLS/mTLS、WebSocket/WSS、QUIC 与会话状态机
+│   ├── session/         # 分片会话管理、飞行窗口、PacketID 位图分配器
+│   ├── trie/            # 64 分片精确表 + 无锁 COW 通配符树与共享订阅轮询
+│   ├── store/           # 零依赖 Memory / 二进制 FileStore 存储实现
+│   ├── cluster/         # P2P 集群发现、RPC、路由/保留消息同步与跨节点踢线
+│   ├── pipeline/        # 纯 Go Kafka/Redpanda/NATS Wire 驱动、规则引擎与磁盘削峰
+│   ├── hook/            # 生命周期钩子与内置 StaticAuthHook
+│   ├── plugin/auth_http/# HTTP Auth/ACL Webhook 插件
+│   ├── limiter/         # 全局、单 IP 与单客户端令牌桶限流
+│   └── metrics/         # Prometheus 指标与 /healthz /readyz 探针
+├── examples/            # 嵌入、认证、校验与桥接示例
+├── tools/               # 压测工具（bench）与回归套件（testsuite）
+├── scripts/             # 自动化测试、集群验证与系统调优脚本
+└── docs/                # 算法、校验设计与演进文档
 ```
 
+---
+
+## 选型定位与同机实测对比
+
+### 1. 什么时候选 AirMQ，什么时候选其他方案
+
+- **适合 AirMQ**：需要将 MQTT 3.1.1/5.0 Broker 直接嵌入 Go 业务服务（零额外运维进程、进程内直接收发消息），或在离线工业边缘环境部署一个 `CGO_ENABLED=0` 单二进制（约 10.2 MB，仅 4 个直接依赖），同时需要 QUIC、纯 Go Kafka/NATS 桥接与轻量 P2P 集群。
+- **更适合 Mosquitto**：单机超低内存嵌入式 C 代理（如 64 MB 内存路由器），不需要 Go 嵌入、集群或 Kafka 桥接。
+- **更适合 EMQX / NanoMQ**：需要成熟企业级 Web 控制台、数十种数据库/云服务开箱连接器、SQL 规则引擎或百万级连接商业支持。
+
+### 2. 依赖与体积
+
+| 指标 | 精简前（内嵌 Pebble + Badger） | 当前版本（内置零依赖 `FileStore`） |
+| :--- | :---: | :---: |
+| `go.mod` 模块总数 | 46 | **12（4 个直接依赖）** |
+| `cmd/broker` 静态二进制（`-s -w`） | ~31 MB | **10.18 MB** |
+| 嵌入示例二进制（`examples/01..04`） | ~29.4 MB | **9.48 ~ 9.52 MB** |
+
+### 3. 同机实测对比（AirMQ vs Mochi-MQTT v2）
+
+测试环境：Windows 11 x64，Intel Core i5-12450H（12 逻辑核），Go 1.26.0，`CGO_ENABLED=0`，Broker 固定 `GOMAXPROCS=6`，压测客户端固定 `GOMAXPROCS=6`，双方均使用默认内存模式且开启相同匿名放行，压测代码独立放在 [`benchmarks/`](benchmarks/) 子模块中。
+
+| 测试项（128B 负载） | AirMQ | Mochi-MQTT v2 (`v2.7.9`) | 说明 |
+| :--- | :---: | :---: | :--- |
+| 静态二进制体积（仅 TCP 压测服务） | 9.57 MB | 7.34 MB | AirMQ 同时包含 QUIC / TLS / WS / 集群能力 |
+| 2,000 空闲订阅连接增量 RSS | 223.3 MB（114.3 KB/conn） | 160.5 MB（82.2 KB/conn） | Windows 下 `gnet` 回退为每连接 1 协程 + 64KB 读栈数组；Linux `epoll` 下为 0 协程/连接 |
+| QoS 0 点对点（50 对，Batch=1） | **153,702 msg/s** | 151,639 msg/s | 单帧即时写，双方接近 |
+| QoS 0 点对点（50 对，Batch=32） | **2,845,655 msg/s** | 570,545 msg/s | 双缓冲合并写 + 零拷贝转发，约 **5.0x** |
+| QoS 0 通配符扇出（1→100，`bench/fanout/+`） | **2,767,308 deliv/s** | 570,781 deliv/s | 无锁 COW 通配符树，约 **4.85x** |
+| 扇出延迟 P50 / P99 / P999 | **2.97 / 8.31 / 9.92 ms** | 150.12 / 303.60 / 307.18 ms | P99 尾延迟低 **36.5x** |
+| QoS 1 可靠往返（20 对，Inflight=64） | **84,252 msg/s**（P50 8.05ms / P99 62.45ms） | 74,590 msg/s（P50 23.04ms / P99 89.76ms） | 单次编码原地修补 PacketID，P50 延迟低 **2.9x** |
+
+核心微基准（`go test -run=^$ -bench=. -benchmem ./pkg/trie ./pkg/store`，同机）：
+- 精确主题匹配（`MatchBytes` / `Match`）：**20.5 ~ 24.7 ns/op**，**0 B/op，0 allocs/op**
+- 通配符匹配（`MatchInto`）：**82.8 ~ 122.6 ns/op**，**0 B/op，0 allocs/op**
+- `FileStore` 离线消息写入并弹出往返（含 CRC32 帧）：**20.9 µs/op**
+
+**复现方式**：
 ```bash
-# Linux / macOS / CI 环境运行全量回归
+# 在 Linux Docker 环境中一键复现 AirMQ vs Mochi-MQTT v2 vs Mosquitto 2.x（epoll 模式）
+docker build -f benchmarks/Dockerfile -t airmq-bench .
+docker run --rm airmq-bench
+```
+
+---
+
+## 测试与压测
+
+```bash
+# 静态检查、全量单测与竞态检测
+make vet
+make test
+make test-race
+
+# 运行完整回归脚本（Linux / macOS）
 ./scripts/run_all_tests.sh
 ```
 
+```powershell
+# Windows 回归脚本（可加 -SkipBench 跳过压测）
+.\scripts\run_all_tests.ps1 -SkipBench
+```
+
+压测工具与调优说明见 [scripts/README.md](scripts/README.md)，进程内处理器管道微基准可执行 `go run ./examples/05_iot_scenarios_bench`。
+
 ---
 
-## 📚 详细设计与演进路线
+## 相关文档
 
-* [AirMQ 核心算法与数据结构深度解析 (Algorithms & Data Structures)](docs/algorithms_and_data_structures.md)
-* [MQTT 消息数据与格式校验架构设计文档 (Schema Validation Design)](docs/schema_validation_design.md)
-* [MQTT Core 开发者与 AI 协同实战指南 (AI-Native Skill)](.agents/skills/mqtt-core/SKILL.md)
-* [系统审查报告与演进路线图 (Architecture Audit & Roadmap)](docs/architecture_audit_and_roadmap.md)
-* [示例程序说明 (Examples)](examples/README.md)
-* [百万连接与高吞吐压测调优指南](scripts/README.md)
+- [核心算法与数据结构说明](docs/algorithms_and_data_structures.md)
+- [消息校验架构设计](docs/schema_validation_design.md)
+- [架构设计与依赖边界说明](docs/architecture_audit_and_roadmap.md)
+- [示例程序说明](examples/README.md)
+- [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [变更日志](CHANGELOG.md)
+
+## License
+
+本项目采用 [Apache License 2.0](LICENSE) 开源协议。

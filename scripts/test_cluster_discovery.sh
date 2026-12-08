@@ -26,9 +26,9 @@ export CGO_ENABLED=0
 
 TMP_RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/airmq_cluster_test.XXXXXX")"
 BROKER_BIN="${TMP_RUN_DIR}/airmq"
-PEBBLE_DIR1="${TMP_RUN_DIR}/pebble_node1"
-PEBBLE_DIR2="${TMP_RUN_DIR}/pebble_node2"
-PEBBLE_DIR3="${TMP_RUN_DIR}/pebble_node3"
+DATA_DIR1="${TMP_RUN_DIR}/data_node1"
+DATA_DIR2="${TMP_RUN_DIR}/data_node2"
+DATA_DIR3="${TMP_RUN_DIR}/data_node3"
 
 P1_PID=""
 P2_PID=""
@@ -107,8 +107,8 @@ echo "  - Node-3: MQTT :${MQTT_PORT3} | Cluster RPC :${RPC_PORT3} (Seed -> Node-
   -addr="tcp://127.0.0.1:${MQTT_PORT1}" \
   -cluster-node=node-1 \
   -cluster-listen="127.0.0.1:${RPC_PORT1}" \
-  -store=pebble \
-  -pebble-dir="${PEBBLE_DIR1}" \
+  -store=file \
+  -data-dir="${DATA_DIR1}" \
   > "${TMP_RUN_DIR}/node1.log" 2>&1 &
 P1_PID=$!
 wait_for_port "${MQTT_PORT1}" "Node-1 MQTT"
@@ -119,8 +119,8 @@ wait_for_port "${RPC_PORT1}" "Node-1 Cluster RPC"
   -cluster-node=node-2 \
   -cluster-listen="127.0.0.1:${RPC_PORT2}" \
   -cluster-seeds="127.0.0.1:${RPC_PORT1}" \
-  -store=pebble \
-  -pebble-dir="${PEBBLE_DIR2}" \
+  -store=file \
+  -data-dir="${DATA_DIR2}" \
   > "${TMP_RUN_DIR}/node2.log" 2>&1 &
 P2_PID=$!
 wait_for_port "${MQTT_PORT2}" "Node-2 MQTT"
@@ -131,8 +131,8 @@ wait_for_port "${RPC_PORT2}" "Node-2 Cluster RPC"
   -cluster-node=node-3 \
   -cluster-listen="127.0.0.1:${RPC_PORT3}" \
   -cluster-seeds="127.0.0.1:${RPC_PORT2}" \
-  -store=pebble \
-  -pebble-dir="${PEBBLE_DIR3}" \
+  -store=file \
+  -data-dir="${DATA_DIR3}" \
   > "${TMP_RUN_DIR}/node3.log" 2>&1 &
 P3_PID=$!
 wait_for_port "${MQTT_PORT3}" "Node-3 MQTT"

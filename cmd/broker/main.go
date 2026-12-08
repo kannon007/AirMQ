@@ -73,8 +73,7 @@ type brokerCLIConfig struct {
 	StaticAuth *hook.StaticAuthConfig `json:"static_auth,omitempty"`
 
 	StoreType  string `json:"store"`
-	PebbleDir  string `json:"pebble_dir"`
-	BadgerDir  string `json:"badger_dir"`
+	DataDir    string `json:"data_dir"`
 	SyncWrites bool   `json:"sync_writes"`
 	MaxOffline int    `json:"max_offline"`
 
@@ -139,9 +138,8 @@ func defaultCLIConfig() brokerCLIConfig {
 		Addr:                 "tcp://0.0.0.0:1883",
 		Multicore:            true,
 		ReusePort:            false,
-		StoreType:            "pebble",
-		PebbleDir:            "./pebble_data",
-		BadgerDir:            "./badger_data",
+		StoreType:            "file",
+		DataDir:              "./data",
 		MaxOffline:           store.DefaultMaxOfflinePerClient,
 		WSPath:               "/mqtt",
 		QUICAddr:             ":14567",
@@ -184,10 +182,9 @@ func loadBrokerConfig(args []string, getenv func(string) string, stderr io.Write
 	fs.StringVar(&flagCfg.AuthURL, "auth-url", flagCfg.AuthURL, "HTTP Auth webhook endpoint (optional)")
 	fs.StringVar(&flagCfg.ACLURL, "acl-url", flagCfg.ACLURL, "HTTP ACL webhook endpoint (optional)")
 
-	fs.StringVar(&flagCfg.StoreType, "store", flagCfg.StoreType, "Storage engine: 'memory', 'pebble' (recommended), or 'badger'")
-	fs.StringVar(&flagCfg.PebbleDir, "pebble-dir", flagCfg.PebbleDir, "Pebble LSM-Tree storage directory")
-	fs.StringVar(&flagCfg.BadgerDir, "badger-dir", flagCfg.BadgerDir, "BadgerDB data directory")
-	fs.BoolVar(&flagCfg.SyncWrites, "sync-writes", flagCfg.SyncWrites, "Enable synchronous fsync writes on Pebble/Badger storage")
+	fs.StringVar(&flagCfg.StoreType, "store", flagCfg.StoreType, "Storage engine: 'file' (default) or 'memory'")
+	fs.StringVar(&flagCfg.DataDir, "data-dir", flagCfg.DataDir, "Binary FileStore data directory")
+	fs.BoolVar(&flagCfg.SyncWrites, "sync-writes", flagCfg.SyncWrites, "Enable synchronous fsync writes on FileStore")
 	fs.IntVar(&flagCfg.MaxOffline, "max-offline", flagCfg.MaxOffline, "Max queued offline messages per client (0 = unlimited)")
 
 	fs.StringVar(&flagCfg.ClusterNodeID, "cluster-node", flagCfg.ClusterNodeID, "Unique Cluster Node ID (e.g. 'node-1')")
@@ -363,8 +360,7 @@ func applyEnvOverrides(cfg *brokerCLIConfig, getenv func(string) string) error {
 	setStr("AIRMQ_AUTH_URL", &cfg.AuthURL)
 	setStr("AIRMQ_ACL_URL", &cfg.ACLURL)
 	setStr("AIRMQ_STORE", &cfg.StoreType)
-	setStr("AIRMQ_PEBBLE_DIR", &cfg.PebbleDir)
-	setStr("AIRMQ_BADGER_DIR", &cfg.BadgerDir)
+	setStr("AIRMQ_DATA_DIR", &cfg.DataDir)
 	setStr("AIRMQ_CLUSTER_NODE", &cfg.ClusterNodeID)
 	setStr("AIRMQ_CLUSTER_LISTEN", &cfg.ClusterListen)
 	setStr("AIRMQ_CLUSTER_PEERS", &cfg.ClusterPeers)
@@ -445,11 +441,8 @@ func applyExplicitFlags(cfg, flagCfg *brokerCLIConfig, explicit map[string]bool,
 	if explicit["store"] {
 		cfg.StoreType = flagCfg.StoreType
 	}
-	if explicit["pebble-dir"] {
-		cfg.PebbleDir = flagCfg.PebbleDir
-	}
-	if explicit["badger-dir"] {
-		cfg.BadgerDir = flagCfg.BadgerDir
+	if explicit["data-dir"] {
+		cfg.DataDir = flagCfg.DataDir
 	}
 	if explicit["sync-writes"] {
 		cfg.SyncWrites = flagCfg.SyncWrites
@@ -743,27 +736,19 @@ func main() {
 	// 1. Initialize Storage Engine
 	var msgStore store.MessageStore
 	switch strings.ToLower(cfg.StoreType) {
-	case "pebble":
-		slog.Info("Initializing Pebble LSM-Tree storage", "dir", cfg.PebbleDir, "sync_writes", cfg.SyncWrites, "max_offline", cfg.MaxOffline)
-		ps, err := store.NewPebbleStore(cfg.PebbleDir)
+	case "file":
+		slog.Info("Initializing binary FileStore storage", "dir", cfg.DataDir, "sync_writes", cfg.SyncWrites, "max_offline", cfg.MaxOffline)
+		fsStore, err := store.NewFileStore(cfg.DataDir)
 		if err != nil {
-			slog.Error("Failed to initialize PebbleStore", "error", err)
+			slog.Error("Failed to initialize FileStore", "error", err)
 			os.Exit(1)
 		}
-		msgStore = ps
-	case "badger":
-		slog.Info("Initializing BadgerDB storage", "dir", cfg.BadgerDir, "sync_writes", cfg.SyncWrites, "max_offline", cfg.MaxOffline)
-		bs, err := store.NewBadgerStore(cfg.BadgerDir)
-		if err != nil {
-			slog.Error("Failed to initialize BadgerStore", "error", err)
-			os.Exit(1)
-		}
-		msgStore = bs
+		msgStore = fsStore
 	case "memory":
 		slog.Info("Initializing in-memory storage", "max_offline", cfg.MaxOffline)
 		msgStore = store.NewMemoryStore()
 	default:
-		slog.Error("Unknown storage engine (supported: memory, pebble, badger)", "store", cfg.StoreType)
+		slog.Error("Unknown storage engine (supported: file, memory)", "store", cfg.StoreType)
 		os.Exit(1)
 	}
 

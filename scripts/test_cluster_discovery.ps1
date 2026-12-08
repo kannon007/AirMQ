@@ -12,9 +12,9 @@ $env:CGO_ENABLED = "0"
 $tmpRunDir = Join-Path $env:TEMP ("airmq_cluster_test_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmpRunDir -Force | Out-Null
 $brokerExe = Join-Path $tmpRunDir "broker.exe"
-$pebbleDir1 = Join-Path $tmpRunDir "pebble_node1"
-$pebbleDir2 = Join-Path $tmpRunDir "pebble_node2"
-$pebbleDir3 = Join-Path $tmpRunDir "pebble_node3"
+$dataDir1 = Join-Path $tmpRunDir "data_node1"
+$dataDir2 = Join-Path $tmpRunDir "data_node2"
+$dataDir3 = Join-Path $tmpRunDir "data_node3"
 
 Write-Host "================================================================================" -ForegroundColor Cyan
 Write-Host "   MQTT Broker Decentralized Dynamic Discovery Multi-Process Test (Windows)    " -ForegroundColor Cyan
@@ -36,19 +36,19 @@ try {
     }
     Write-Host "[OK] broker.exe build ready: $brokerExe" -ForegroundColor Green
 
-    # 2. Launch 3 separate Broker processes locally with isolated Pebble directories
+    # 2. Launch 3 separate Broker processes locally with isolated FileStore directories
     Write-Host "`n[2/4] Starting 3 independent Broker nodes locally..." -ForegroundColor Yellow
     Write-Host "  - Node-1: MQTT :1883 | Cluster RPC :19991 (Seed Node)" -ForegroundColor Gray
     Write-Host "  - Node-2: MQTT :1884 | Cluster RPC :19992 (Seed -> Node-1)" -ForegroundColor Gray
     Write-Host "  - Node-3: MQTT :1885 | Cluster RPC :19993 (Seed -> Node-2 ONLY, no Node-1 config)" -ForegroundColor Gray
 
-    $p1 = Start-Process -FilePath $brokerExe -ArgumentList "-addr=tcp://127.0.0.1:1883 -cluster-node=node-1 -cluster-listen=127.0.0.1:19991 -store=pebble -pebble-dir=`"$pebbleDir1`"" -PassThru -NoNewWindow
+    $p1 = Start-Process -FilePath $brokerExe -ArgumentList "-addr=tcp://127.0.0.1:1883 -cluster-node=node-1 -cluster-listen=127.0.0.1:19991 -store=file -data-dir=`"$dataDir1`"" -PassThru -NoNewWindow
     Start-Sleep -Milliseconds 400
 
-    $p2 = Start-Process -FilePath $brokerExe -ArgumentList "-addr=tcp://127.0.0.1:1884 -cluster-node=node-2 -cluster-listen=127.0.0.1:19992 -cluster-seeds=127.0.0.1:19991 -store=pebble -pebble-dir=`"$pebbleDir2`"" -PassThru -NoNewWindow
+    $p2 = Start-Process -FilePath $brokerExe -ArgumentList "-addr=tcp://127.0.0.1:1884 -cluster-node=node-2 -cluster-listen=127.0.0.1:19992 -cluster-seeds=127.0.0.1:19991 -store=file -data-dir=`"$dataDir2`"" -PassThru -NoNewWindow
     Start-Sleep -Milliseconds 400
 
-    $p3 = Start-Process -FilePath $brokerExe -ArgumentList "-addr=tcp://127.0.0.1:1885 -cluster-node=node-3 -cluster-listen=127.0.0.1:19993 -cluster-seeds=127.0.0.1:19992 -store=pebble -pebble-dir=`"$pebbleDir3`"" -PassThru -NoNewWindow
+    $p3 = Start-Process -FilePath $brokerExe -ArgumentList "-addr=tcp://127.0.0.1:1885 -cluster-node=node-3 -cluster-listen=127.0.0.1:19993 -cluster-seeds=127.0.0.1:19992 -store=file -data-dir=`"$dataDir3`"" -PassThru -NoNewWindow
 
     Write-Host "`n[3/4] Waiting 2 seconds for PEX gossip topology convergence..." -ForegroundColor Yellow
     Start-Sleep -Seconds 2

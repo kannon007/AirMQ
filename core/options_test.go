@@ -104,13 +104,13 @@ func TestOptions_HardeningAndNewOptions(t *testing.T) {
 	prevVer := server.BuildVersion
 	t.Cleanup(func() { server.BuildVersion = prevVer })
 
-	pebbleDir := filepath.Join(t.TempDir(), "pebble")
+	dataDir := filepath.Join(t.TempDir(), "filestore")
 	srvTLS := &tls.Config{MinVersion: tls.VersionTLS12}
 	cliTLS := &tls.Config{MinVersion: tls.VersionTLS12}
 
 	b, err := NewBroker(
 		WithTCP("tcp://127.0.0.1:0"),
-		WithPebbleStore(pebbleDir),
+		WithFileStore(dataDir),
 		WithSyncWrites(true),
 		WithMaxOfflinePerClient(7),
 		WithIPRateLimit(50, 10),
@@ -156,7 +156,7 @@ func TestOptions_HardeningAndNewOptions(t *testing.T) {
 		t.Fatalf("expected StaticAuthHook to reject wrong password, got ok=%v code=0x%x err=%v", ok, code, err)
 	}
 
-	// Verify MaxOfflinePerClient=7 was applied to PebbleStore.
+	// Verify MaxOfflinePerClient=7 was applied to FileStore.
 	for i := 0; i < 10; i++ {
 		if err := b.store.StoreOffline("c1", &protocol.PublishPacket{Topic: "t", Payload: []byte{byte(i)}, QoS: 1}); err != nil {
 			t.Fatalf("StoreOffline failed: %v", err)
@@ -182,20 +182,20 @@ func (s *trackingCloseStore) Close() error {
 }
 
 func TestBroker_NewBrokerAndStartErrorCleanup_AndSingleStoreClose(t *testing.T) {
-	// 1. NewBroker error path closes previously initialized PebbleStore (no file lock leak).
-	pebbleDir := filepath.Join(t.TempDir(), "pebble-cleanup")
+	// 1. NewBroker error path closes previously initialized FileStore (no file lock leak).
+	dataDir := filepath.Join(t.TempDir(), "filestore-cleanup")
 	_, err := NewBroker(
 		WithTCP("tcp://127.0.0.1:0"),
-		WithPebbleStore(pebbleDir),
+		WithFileStore(dataDir),
 		WithPipeline("nonexistent-driver", nil, []string{"#"}, t.TempDir()),
 	)
 	if err == nil {
 		t.Fatal("expected NewBroker to fail for invalid pipeline driver")
 	}
-	// Re-opening the same Pebble directory must succeed because NewBroker closed the store on error.
-	reopened, err := store.NewPebbleStore(pebbleDir)
+	// Re-opening the same FileStore directory must succeed because NewBroker closed the store on error.
+	reopened, err := store.NewFileStore(dataDir)
 	if err != nil {
-		t.Fatalf("expected Pebble dir to be unlocked after NewBroker error cleanup: %v", err)
+		t.Fatalf("expected FileStore dir to be unlocked after NewBroker error cleanup: %v", err)
 	}
 	_ = reopened.Close()
 
@@ -309,4 +309,48 @@ func writeSelfSignedTestCert(t *testing.T) (certPath, keyPath string) {
 		t.Fatalf("write key: %v", err)
 	}
 	return certPath, keyPath
+}
+
+type mockTransportListener struct {
+	started atomic.Bool
+	stopped atomic.Bool
+}
+
+func (m *mockTransportListener) Name() string     { return "mock-transport" }
+func (m *mockTransportListener) Protocol() string { return "mock" }
+func (m *mockTransportListener) Addr() net.Addr   { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0} }
+func (m *mockTransportListener) Start(_ server.PacketDispatcher) error {
+	m.started.Store(true)
+	return nil
+}
+func (m *mockTransportListener) Stop(_ context.Context) error {
+	m.stopped.Store(true)
+	return nil
+}
+
+func TestWithTransportOption(t *testing.T) {
+	mt := &mockTransportListener{}
+	b, err := NewBroker(
+		WithTCP("tcp://127.0.0.1:0"),
+		WithMemoryStore(),
+		WithTransport(mt),
+	)
+	if err != nil {
+		t.Fatalf("NewBroker with WithTransport failed: %v", err)
+	}
+	if len(b.cfg.extraTransports) != 1 || b.cfg.extraTransports[0] != mt {
+		t.Fatalf("expected custom transport to be registered in brokerConfig")
+	}
+	b.srv.RegisterListener(mt)
+	if err := mt.Start(b.srv); err != nil {
+		t.Fatalf("mock transport Start failed: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := b.Stop(ctx); err != nil {
+		t.Fatalf("Broker.Stop failed: %v", err)
+	}
+	if !mt.started.Load() || !mt.stopped.Load() {
+		t.Fatalf("expected mock transport started=%v stopped=%v", mt.started.Load(), mt.stopped.Load())
+	}
 }

@@ -251,7 +251,7 @@ func TestIssue2_RetainedMessageReplay_Authorization(t *testing.T) {
 }
 
 // TestIssue3_StoreError_Propagation verifies Issue 3:
-// WithPebbleStore and WithBadgerStore surface filesystem errors instead of silently swallowing them.
+// WithFileStore surfaces filesystem errors instead of silently swallowing them.
 func TestIssue3_StoreError_Propagation(t *testing.T) {
 	tmpFile, err := os.CreateTemp("", "airmq-store-file-*.tmp")
 	if err != nil {
@@ -263,24 +263,13 @@ func TestIssue3_StoreError_Propagation(t *testing.T) {
 
 	_, err = core.NewBroker(
 		core.WithTCP(":0"),
-		core.WithPebbleStore(tmpFilePath),
+		core.WithFileStore(tmpFilePath),
 	)
 	if err == nil {
-		t.Fatal("Expected NewBroker with invalid PebbleStore path to return an error, got nil")
+		t.Fatal("Expected NewBroker with invalid FileStore path to return an error, got nil")
 	}
-	if !strings.Contains(err.Error(), "pebble store") {
-		t.Fatalf("Expected error message mentioning pebble store, got: %v", err)
-	}
-
-	_, err = core.NewBroker(
-		core.WithTCP(":0"),
-		core.WithBadgerStore(tmpFilePath),
-	)
-	if err == nil {
-		t.Fatal("Expected NewBroker with invalid BadgerStore path to return an error, got nil")
-	}
-	if !strings.Contains(err.Error(), "badger store") {
-		t.Fatalf("Expected error message mentioning badger store, got: %v", err)
+	if !strings.Contains(err.Error(), "file store") {
+		t.Fatalf("Expected error message mentioning file store, got: %v", err)
 	}
 }
 
@@ -328,16 +317,16 @@ func TestIssue4_ConnectOnlyHook_PublishBypass(t *testing.T) {
 	readConnack(t, conn, protocol.V311)
 }
 
-// TestPebbleStore_BrokerPersistence_AcrossRestart verifies data persistence across server restarts.
-func TestPebbleStore_BrokerPersistence_AcrossRestart(t *testing.T) {
+// TestFileStore_BrokerPersistence_AcrossRestart verifies data persistence across server restarts.
+func TestFileStore_BrokerPersistence_AcrossRestart(t *testing.T) {
 	tempDir := t.TempDir()
-	pebbleDir := filepath.Join(tempDir, "pebble_data")
+	dataDir := filepath.Join(tempDir, "airmq_data")
 
-	// Phase 1: Start Broker 1 with PebbleStore, publish a QoS 1 retained message
+	// Phase 1: Start Broker 1 with FileStore, publish a QoS 1 retained message
 	gnetAddr1, dialAddr1 := allocFreeTCPAddr(t)
 	b1, err := core.NewBroker(
 		core.WithTCP(gnetAddr1),
-		core.WithPebbleStore(pebbleDir),
+		core.WithFileStore(dataDir),
 		core.WithMulticore(false),
 	)
 	if err != nil {
@@ -371,11 +360,11 @@ func TestPebbleStore_BrokerPersistence_AcrossRestart(t *testing.T) {
 	}
 	cancel1()
 
-	// Phase 2: Start Broker 2 on the SAME PebbleStore directory
+	// Phase 2: Start Broker 2 on the SAME FileStore directory
 	gnetAddr2, dialAddr2 := allocFreeTCPAddr(t)
 	b2, err := core.NewBroker(
 		core.WithTCP(gnetAddr2),
-		core.WithPebbleStore(pebbleDir),
+		core.WithFileStore(dataDir),
 		core.WithMulticore(false),
 	)
 	if err != nil {

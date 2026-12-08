@@ -297,7 +297,7 @@ func (ws *WSServer) serveWSConn(c *websocket.Conn) {
 			offset += consumed
 
 			act := ws.server.handlePacket(clientConn, ctx, pkt)
-			if act != 0 {
+			if act == ActionClose {
 				return
 			}
 		}

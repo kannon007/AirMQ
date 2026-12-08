@@ -11,7 +11,7 @@ A clear and concise description of what the bug is.
 
 ## To Reproduce
 Steps to reproduce the behavior:
-1. Broker flags / configuration used (e.g. `-store=pebble`, `-tls-addr`, `-cluster-node`, `-pipeline-enable`)
+1. Broker flags / configuration used (e.g. `-store=file`, `-tls-addr`, `-cluster-node`, `-pipeline-enable`)
 2. Client protocol version & QoS (e.g. MQTT 3.1.1 / 5.0, QoS 0/1/2, transport: TCP / TLS / WS / QUIC)
 3. Exact steps or minimal Go test / script to reproduce
 4. Observed error or log output

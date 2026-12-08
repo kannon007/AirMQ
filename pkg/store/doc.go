@@ -1,4 +1,5 @@
-// Package store defines persistence interfaces and implementations (in-memory,
-// Pebble, and BadgerDB) for MQTT retained messages, per-client offline message
-// queues, and durable session state.
+// Package store defines the MessageStore and OfflineBatchStore persistence
+// interfaces and provides built-in pure-Go implementations (MemoryStore and
+// the zero-dependency binary FileStore) for MQTT retained messages, per-client
+// offline message queues, and durable sessions.
 package store

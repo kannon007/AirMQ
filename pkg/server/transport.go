@@ -6,9 +6,18 @@ import (
 	"net"
 	"sync"
 
-	"github.com/panjf2000/gnet/v2"
-
 	"github.com/kannon007/AirMQ/pkg/protocol"
+)
+
+// TransportAction represents the connection lifecycle action returned by the core protocol engine.
+// Decouples transport adapters (TCP/TLS/WebSocket/QUIC) from any specific network framework.
+type TransportAction uint8
+
+const (
+	// ActionNone keeps the client connection open.
+	ActionNone TransportAction = iota
+	// ActionClose requests the transport adapter to close the client connection.
+	ActionClose
 )
 
 // PacketDispatcher defines the callback boundary from transport listeners into the broker core engine.
@@ -16,13 +25,12 @@ import (
 // the core engine executes routing, state machines, and streaming pipelines.
 type PacketDispatcher interface {
 	// ProcessPacket processes an incoming decoded MQTT packet from any transport layer.
-	ProcessPacket(conn ClientConn, ctx *ConnContext, pkt protocol.Packet) gnet.Action
+	ProcessPacket(conn ClientConn, ctx *ConnContext, pkt protocol.Packet) TransportAction
 	// OnConnClosed notifies the core engine of connection termination.
 	OnConnClosed(ctx *ConnContext, remoteAddr string, err error)
 }
 
 // TransportListener defines the lifecycle interface for all pluggable network transport drivers.
-// Future network protocols (QUIC, CoAP, MQTT-SN, WebTransport, HTTP/3) only need to implement this interface.
 type TransportListener interface {
 	// Name returns the driver name (e.g. "tcp", "tls", "websocket", "quic").
 	Name() string

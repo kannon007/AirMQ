@@ -10,21 +10,24 @@ var (
 	ErrNoAvailablePacketID = errors.New("no available packet identifier (inflight full)")
 )
 
+const (
+	maxPacketIDWords  = 1024 // 1024 * 64 = 65,536 bits (IDs 0..65535)
+	growPacketIDWords = 16   // 16 * 64 = 1,024 IDs (128 bytes) per growth step
+)
+
 // PacketIDAllocator manages MQTT 16-bit packet identifiers (1-65535).
-// It uses a bitset of [1024]uint64 (65,536 bits) and hardware trailing-zero counting
-// to achieve O(1) allocation and deallocation with zero memory allocations.
+// It uses a lazily-grown bitset ([]uint64) and hardware trailing-zero counting
+// so idle or QoS 0 sessions use 0 bytes while active QoS 1/2 sessions still get
+// O(1) allocation and deallocation.
 type PacketIDAllocator struct {
 	mu      sync.Mutex
-	bitset  [1024]uint64
+	words   []uint64
 	lastIdx int
 }
 
-// NewPacketIDAllocator initializes an allocator with ID 0 reserved (MQTT IDs are 1..65535).
+// NewPacketIDAllocator initializes a lazy allocator (ID 0 is always reserved).
 func NewPacketIDAllocator() *PacketIDAllocator {
-	a := &PacketIDAllocator{}
-	// ID 0 is reserved and marked as used
-	a.bitset[0] |= 1
-	return a
+	return &PacketIDAllocator{}
 }
 
 // Allocate acquires the next free PacketID (1-65535).
@@ -32,21 +35,44 @@ func (a *PacketIDAllocator) Allocate() (uint16, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	for i := 0; i < 1024; i++ {
-		idx := (a.lastIdx + i) % 1024
-		val := a.bitset[idx]
-		if val != ^uint64(0) { // If not all 64 bits are set
-			tz := bits.TrailingZeros64(^val)
-			id := uint16(idx*64 + tz)
-			if id == 0 {
-				continue
+	n := len(a.words)
+	if n > 0 {
+		start := a.lastIdx % n
+		for i := 0; i < n; i++ {
+			idx := (start + i) % n
+			val := a.words[idx]
+			if val != ^uint64(0) {
+				tz := bits.TrailingZeros64(^val)
+				id := uint16(idx*64 + tz)
+				if id == 0 {
+					continue
+				}
+				a.words[idx] |= 1 << tz
+				a.lastIdx = idx
+				return id, nil
 			}
-			a.bitset[idx] |= (1 << tz)
-			a.lastIdx = idx
-			return id, nil
 		}
 	}
-	return 0, ErrNoAvailablePacketID
+
+	if n >= maxPacketIDWords {
+		return 0, ErrNoAvailablePacketID
+	}
+
+	newLen := n + growPacketIDWords
+	if newLen > maxPacketIDWords {
+		newLen = maxPacketIDWords
+	}
+	a.words = append(a.words, make([]uint64, newLen-n)...)
+	if n == 0 {
+		// ID 0 is reserved by MQTT spec
+		a.words[0] |= 1
+	}
+
+	idx := n
+	tz := bits.TrailingZeros64(^a.words[idx])
+	a.words[idx] |= 1 << tz
+	a.lastIdx = idx
+	return uint16(idx*64 + tz), nil
 }
 
 // Release marks a PacketID as free again. ID 0 is reserved and ignored.
@@ -56,17 +82,20 @@ func (a *PacketIDAllocator) Release(id uint16) {
 	}
 	a.mu.Lock()
 	idx := int(id / 64)
-	bit := id % 64
-	a.bitset[idx] &^= (1 << bit)
+	if idx < len(a.words) {
+		a.words[idx] &^= 1 << (id % 64)
+	}
 	a.mu.Unlock()
 }
 
 // IsInUse checks if a specific ID is currently allocated.
 func (a *PacketIDAllocator) IsInUse(id uint16) bool {
+	if id == 0 {
+		return true
+	}
 	a.mu.Lock()
 	idx := int(id / 64)
-	bit := id % 64
-	inUse := (a.bitset[idx] & (1 << bit)) != 0
+	inUse := idx < len(a.words) && (a.words[idx]&(1<<(id%64))) != 0
 	a.mu.Unlock()
 	return inUse
 }
